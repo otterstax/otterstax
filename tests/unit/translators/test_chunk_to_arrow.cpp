@@ -174,7 +174,7 @@ TEST_CASE("to_arrow_schema(vec): vector overload works like struct overload") {
 // A column built from a bare logical_type carries no alias at all, and alias()
 // asserts on it; the schema conversion must not read it blindly.
 
-TEST_CASE("to_arrow_schema(vec): a column without an alias becomes a field with an empty name") {
+TEST_CASE("to_arrow_schema(vec): a column without an alias becomes a field named ?column?") {
     std::pmr::vector<complex_logical_type> types{std::pmr::new_delete_resource()};
     types.emplace_back(logical_type::INTEGER);
     complex_logical_type named{logical_type::TEXT};
@@ -184,12 +184,12 @@ TEST_CASE("to_arrow_schema(vec): a column without an alias becomes a field with 
     auto schema = schema_of(types);
 
     REQUIRE(schema->num_fields() == 2);
-    REQUIRE(schema->field(0)->name().empty());
+    REQUIRE(schema->field(0)->name() == "?column?");
     REQUIRE(schema->field(0)->type()->id() == arrow::Type::INT32);
     REQUIRE(schema->field(1)->name() == "name");
 }
 
-TEST_CASE("to_arrow_schema(struct): a child without an alias becomes a field with an empty name") {
+TEST_CASE("to_arrow_schema(struct): a child without an alias becomes a field named ?column?") {
     std::pmr::vector<complex_logical_type> fields(std::pmr::new_delete_resource());
     fields.emplace_back(logical_type::DOUBLE);
     auto struct_t = complex_logical_type::create_struct("", std::move(fields));
@@ -197,7 +197,7 @@ TEST_CASE("to_arrow_schema(struct): a child without an alias becomes a field wit
     auto schema = schema_of(struct_t);
 
     REQUIRE(schema->num_fields() == 1);
-    REQUIRE(schema->field(0)->name().empty());
+    REQUIRE(schema->field(0)->name() == "?column?");
     REQUIRE(schema->field(0)->type()->id() == arrow::Type::DOUBLE);
 }
 
@@ -214,7 +214,7 @@ TEST_CASE("to_arrow_schema(struct): a nested STRUCT child without an alias does 
     REQUIRE(schema->field(0)->type()->id() == arrow::Type::STRUCT);
     auto nested = std::static_pointer_cast<arrow::StructType>(schema->field(0)->type());
     REQUIRE(nested->num_fields() == 1);
-    REQUIRE(nested->field(0)->name().empty());
+    REQUIRE(nested->field(0)->name() == "?column?");
 }
 
 // ── the 128-bit width ─────────────────────────────────────────────────────────
@@ -333,6 +333,25 @@ namespace {
     }
 
 } // namespace
+
+TEST_CASE("chunk_to_record_batch: an unnamed column (SELECT 1) rides under ?column?") {
+    // The wire names what the engine leaves unnamed, as PostgreSQL does; only
+    // the file writers demand a written name (their own unnamed-column tests).
+    auto* res = std::pmr::new_delete_resource();
+    std::pmr::vector<complex_logical_type> types{res};
+    types.emplace_back(logical_type::BIGINT); // no alias: the engine's SELECT 1 column
+    data_chunk_t chunk(res, types, 1);
+    chunk.set_cardinality(1);
+    chunk.set_value(0, 0, int64_t{1});
+
+    auto batch = chunk_to_record_batch(res, chunk);
+    INFO("error: " << batch.error().what.c_str());
+    REQUIRE_FALSE(batch.has_error());
+    const auto& rb = *batch.value();
+    REQUIRE(rb.num_rows() == 1);
+    REQUIRE(rb.schema()->field(0)->name() == "?column?");
+    REQUIRE(static_cast<const arrow::Int64Array&>(*rb.column(0)).Value(0) == 1);
+}
 
 TEST_CASE("chunk_to_record_batch: a HUGEINT column carries values no 64-bit column could") {
     // The point of the 128-bit carrier: the values below do not fit int64, and the
@@ -527,7 +546,9 @@ TEST_CASE("chunk_to_record_batch: an ARRAY column is an error, not a NullArray")
     REQUIRE(batch.error().type == core::error_code_t::unimplemented_yet);
 }
 
-TEST_CASE("chunk_to_record_batch: a column without a name is undefined_column") {
+TEST_CASE("chunk_to_file_batch: a column without a name is undefined_column") {
+    // The wire names an unnamed column ?column? (the case above); a file must
+    // carry a written name, so the file batch refuses it.
     auto* res = std::pmr::new_delete_resource();
     std::pmr::vector<complex_logical_type> types{res};
     types.emplace_back(logical_type::INTEGER);
@@ -535,7 +556,7 @@ TEST_CASE("chunk_to_record_batch: a column without a name is undefined_column") 
     chunk.set_cardinality(1);
     chunk.set_value(0, 0, int32_t{1});
 
-    auto batch = chunk_to_record_batch(res, chunk);
+    auto batch = chunk_to_file_batch(res, chunk);
     REQUIRE(batch.has_error());
     REQUIRE(batch.error().type == core::error_code_t::undefined_column);
 }
@@ -543,7 +564,7 @@ TEST_CASE("chunk_to_record_batch: a column without a name is undefined_column") 
 TEST_CASE("chunk_to_record_batch: the error message lives on the caller's resource") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     std::pmr::vector<complex_logical_type> types{&arena};
-    types.emplace_back(logical_type::INTEGER);
+    types.emplace_back(logical_type::UUID); // no Arrow carrier: the refusal
     data_chunk_t chunk(&arena, types, 1);
 
     auto batch = chunk_to_record_batch(&arena, chunk);

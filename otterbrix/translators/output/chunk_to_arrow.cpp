@@ -256,8 +256,8 @@ namespace {
 // returned Status; every one is checked so a failed Append never drops a row and a failed Finish
 // never hands a null array to RecordBatch::Make.
 core::result_wrapper_t<std::shared_ptr<arrow::RecordBatch>>
-make_batch(std::pmr::memory_resource* res, const data_chunk_t& chunk, bool large_strings) {
-    auto writable = tsl::validate_writable_columns(res, chunk, "chunk_to_record_batch");
+make_batch(std::pmr::memory_resource* res, const data_chunk_t& chunk, bool large_strings, bool require_names) {
+    auto writable = tsl::validate_writable_columns(res, chunk, "chunk_to_record_batch", require_names);
     if (writable.has_error()) {
         return writable.convert_error<std::shared_ptr<arrow::RecordBatch>>();
     }
@@ -452,13 +452,17 @@ make_batch(std::pmr::memory_resource* res, const data_chunk_t& chunk, bool large
 core::result_wrapper_t<std::shared_ptr<arrow::RecordBatch>>
 chunk_to_record_batch(std::pmr::memory_resource* res, const data_chunk_t& chunk) {
     OTX_ZONE_N("tsl::chunk_to_record_batch");
-    return make_batch(res, chunk, /*large_strings=*/false);
+    // An unnamed column (SELECT 1) rides the wire under field_name's ?column?,
+    // as PostgreSQL names it.
+    return make_batch(res, chunk, /*large_strings=*/false, /*require_names=*/false);
 }
 
 core::result_wrapper_t<std::shared_ptr<arrow::RecordBatch>>
 chunk_to_file_batch(std::pmr::memory_resource* res, const data_chunk_t& chunk) {
     OTX_ZONE_N("tsl::chunk_to_file_batch");
-    return make_batch(res, chunk, /*large_strings=*/true);
+    // A file names every column itself (CSV header, parquet field): an unnamed
+    // column is refused, not carried under the wire's ?column?.
+    return make_batch(res, chunk, /*large_strings=*/true, /*require_names=*/true);
 }
 
 core::result_wrapper_t<arrow::Decimal128> to_arrow_decimal(std::pmr::memory_resource* res,

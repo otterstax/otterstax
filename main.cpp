@@ -31,6 +31,7 @@
 #include "runtime/engine.hpp"
 #include "runtime/runtime.hpp"
 #include "session/session_factory.hpp"
+#include "utility/crash_handler.hpp"
 #include "utility/logger.hpp"
 #include "utility/tracy_profiler.hpp"
 
@@ -69,6 +70,10 @@ namespace po = boost::program_options;
 // statements cancelled, the backends pool stopped, then the actors and their
 // agents) → runtime (the remaining pools, then the memory) → FinalizeS3.
 int main(int argc, char* argv[]) {
+    // Before anything else can fault: a fatal signal writes its number and a
+    // backtrace to stderr, so a crash leaves evidence in the container log.
+    otterstax::utility::install_crash_handler();
+
     // The loggers write under service.engine.log_dir, which the config file
     // names: they are created once it is read. What goes wrong before that —
     // the arguments, the file itself — is written to stderr.

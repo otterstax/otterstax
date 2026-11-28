@@ -100,6 +100,33 @@ TEST_CASE("file: a malformed statement is claimed as an error") {
     CHECK(res.has_error());
 }
 
+TEST_CASE("file: CREATE EXTERNAL TABLE IF NOT EXISTS carries the flag") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    const auto* s = file_parse_ok(
+        &arena, "CREATE EXTERNAL TABLE IF NOT EXISTS file.trades WITH (location='/data/trades.csv');");
+    CHECK(s->if_not_exists);
+    CHECK_FALSE(s->or_replace);
+    REQUIRE(s->name_parts == 2);
+    CHECK(ceq(s->name[1], "trades"));
+}
+
+TEST_CASE("file: CREATE OR REPLACE EXTERNAL TABLE carries the flag") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    const auto* s = file_parse_ok(
+        &arena, "CREATE OR REPLACE EXTERNAL TABLE file.trades WITH (location='/data/trades.csv');");
+    CHECK(s->or_replace);
+    CHECK_FALSE(s->if_not_exists);
+    REQUIRE(s->name_parts == 2);
+    CHECK(ceq(s->name[1], "trades"));
+}
+
+TEST_CASE("file: OR REPLACE and IF NOT EXISTS cannot combine") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto res = file_ext::parse(
+        &arena, "CREATE OR REPLACE EXTERNAL TABLE IF NOT EXISTS file.t WITH (location='/data/d.csv');");
+    CHECK(res.has_error());
+}
+
 TEST_CASE("file: trailing ';' is optional — no-terminator form also parses") {
     // mysql.connector / psycopg2 strip the terminator before send, so the
     // grammar must accept both forms; opt_semicolon → ( /*empty*/ | ';' ).
@@ -169,4 +196,43 @@ TEST_CASE("file transform: ExtensionNode lowers to an external_node_t") {
     CHECK(ext->op() == otterstax::external::external_op_t::create_external_table);
     CHECK_FALSE(ext->is_s3());
     CHECK(ext->location() == "/data/d.parquet");
+    CHECK_FALSE(ext->if_not_exists());
+    CHECK_FALSE(ext->or_replace());
+}
+
+TEST_CASE("file transform: the reload clauses lower onto the external node") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto registry = make_registry();
+    const auto lower = [&](const char* sql) {
+        auto* node = reinterpret_cast<Node*>(linitial(raw_parser(&arena, sql, registry).value()));
+        REQUIRE(nodeTag(node) == T_ExtensionNode);
+        components::sql::transform::transformer tr(&arena, nullptr, &registry);
+        auto finalized = tr.transform(*node).finalize();
+        REQUIRE_FALSE(finalized.has_error());
+        return static_cast<otterstax::external::external_node_t*>(finalized.value().sub_queries.back().get());
+    };
+    auto* ine = lower("CREATE EXTERNAL TABLE IF NOT EXISTS file.t WITH (location='/data/d.csv');");
+    CHECK(ine->if_not_exists());
+    CHECK_FALSE(ine->or_replace());
+    auto* repl = lower("CREATE OR REPLACE EXTERNAL TABLE file.t WITH (location='/data/d.csv');");
+    CHECK(repl->or_replace());
+    CHECK_FALSE(repl->if_not_exists());
+}
+
+TEST_CASE("s3 registry: the reload clauses route to the s3 extension with their flags") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto registry = make_registry();
+    const auto parse_s3 = [&](const char* sql) {
+        auto parsed = raw_parser(&arena, sql, registry);
+        REQUIRE_FALSE(parsed.has_error());
+        return extension_payload<s3_ext::s3_stmt>(parsed.value(), "s3");
+    };
+    const auto* ine = parse_s3(
+        "CREATE EXTERNAL TABLE IF NOT EXISTS b.t WITH (location='s3://bucket/d.csv', s3_alias='rustfstest');");
+    REQUIRE(ine != nullptr);
+    CHECK(ine->if_not_exists);
+    const auto* repl = parse_s3(
+        "CREATE OR REPLACE EXTERNAL TABLE b.t WITH (location='s3://bucket/d.csv', s3_alias='rustfstest');");
+    REQUIRE(repl != nullptr);
+    CHECK(repl->or_replace);
 }

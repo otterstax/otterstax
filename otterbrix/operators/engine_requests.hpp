@@ -84,7 +84,9 @@ namespace otterstax::engine {
     // the chunk contract, as the loaders cut them). `own_block`: the load is one transaction of its own — BEGIN
     // before, COMMIT after, ROLLBACK when a step fails; otherwise the steps run as
     // the session stands (in its open block, which a failure fails, or each in
-    // autocommit). Answers the failed step's cursor, or the last one; the cursor
+    // autocommit). `or_replace`: a DROP TABLE IF EXISTS of `target` runs before
+    // the create, inside the same block — the reload publishes whole or not at
+    // all. Answers the failed step's cursor, or the last one; the cursor
     // carries where the session stands (transaction_status()).
     [[nodiscard]] cursor_future_t load_table(std::pmr::memory_resource* resource,
                                              actor_zeta::address_t dispatcher,
@@ -92,6 +94,17 @@ namespace otterstax::engine {
                                              components::logical_plan::execution_plan_t create,
                                              qualified_name_t target,
                                              std::pmr::vector<components::vector::data_chunk_t> rows,
-                                             bool own_block);
+                                             bool own_block,
+                                             bool or_replace = false);
+
+    // Whether `target` names a table the engine can see on `session`: a
+    // SELECT 1 ... LIMIT 0 probe. Answers the probe's cursor — a success is a
+    // table there, table_not_exists a table missing; any other error (a
+    // missing schema, a failed block) is the caller's to refuse. The probe
+    // reads nothing and writes nothing.
+    [[nodiscard]] cursor_future_t table_exists(std::pmr::memory_resource* resource,
+                                               actor_zeta::address_t dispatcher,
+                                               session_id_t session,
+                                               const qualified_name_t& target);
 
 } // namespace otterstax::engine

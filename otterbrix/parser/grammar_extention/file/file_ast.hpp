@@ -35,6 +35,8 @@ namespace file_ext {
         const char*    location;  // create: WITH location=...   copy: the TO target
         const char*    format;    // resolved from options, or nullptr
         file_option*   options;   // full raw option list
+        bool           if_not_exists; // create: IF NOT EXISTS — a table there is left as it is
+        bool           or_replace;    // create: OR REPLACE — drop the old, load the new, one block
     };
 
     inline char* arena_strdup(std::pmr::memory_resource* resource, const char* s, std::size_t n) {
@@ -100,6 +102,8 @@ namespace file_ext {
         s->location = nullptr;
         s->format = nullptr;
         s->options = nullptr;
+        s->if_not_exists = false;
+        s->or_replace = false;
         return s;
     }
 

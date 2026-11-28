@@ -19,6 +19,13 @@ namespace frontend::mysql {
         ER_UNKNOWN_ERROR = 1105,
         ER_PACKET_TOO_LARGE = 1153,
         ER_OUT_OF_RESOURCES = 1041,
+        ER_BAD_NULL_ERROR = 1048, // Column cannot be null (23000)
+        ER_BAD_FIELD_ERROR = 1054, // Unknown column (42S22)
+        ER_DUP_ENTRY = 1062,       // Duplicate entry for key (23000)
+        ER_SP_DOES_NOT_EXIST = 1305, // FUNCTION does not exist (42000)
+        ER_DIVISION_BY_ZERO = 1365,  // Division by 0 (22012)
+        ER_DATA_OUT_OF_RANGE = 1690, // Value out of range (22003)
+        ER_CHECK_CONSTRAINT_VIOLATED = 3819, // Check constraint violated (HY000)
         ER_MALFORMED_PACKET = 1835,
         // 1836 is ER_READ_ONLY_MODE in MySQL 8.4 (HY000); a packet out of
         // order is ER_NET_PACKETS_OUT_OF_ORDER (1156, 08S01) there.
@@ -63,7 +70,11 @@ namespace frontend::mysql {
         static constexpr const char* SYNTAX_ERROR_OR_ACCESS_RULE = "42000";
         static constexpr const char* TABLE_EXISTS = "42S01";
         static constexpr const char* TABLE_NOT_FOUND = "42S02";
+        static constexpr const char* COLUMN_NOT_FOUND = "42S22";
         static constexpr const char* VALUE_COUNT_MISMATCH = "21S01";
+        static constexpr const char* INTEGRITY_CONSTRAINT_VIOLATION = "23000";
+        static constexpr const char* DIVISION_BY_ZERO = "22012";
+        static constexpr const char* DATA_OUT_OF_RANGE = "22003";
         static constexpr const char* INVALID_CATALOG_NAME = "3D000";
         static constexpr const char* QUERY_INTERRUPTED = "70100";
     };

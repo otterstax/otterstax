@@ -67,6 +67,7 @@ jobs:
           build-args: |
             DEPS_IMAGE=${{ steps.deps.outputs.image }}
             BUILD_JOBS=0
+            VERSION=${{ steps.version.outputs.version || 'dev' }}
           tags: ghcr.io/otterstax/otterstax:${{ steps.version.outputs.version || 'build' }}
           cache-from: type=gha,scope=image
           cache-to: type=gha,mode=max,scope=image

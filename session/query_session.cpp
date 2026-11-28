@@ -1145,6 +1145,26 @@ namespace otterstax::session {
                 scoped.contains_error()) {
                 co_return std::move(scoped);
             }
+        }
+        if (ext.if_not_exists()) {
+            // A table already under the name is left as it is: nothing read,
+            // nothing loaded. The probe runs on the connection's engine
+            // session, so inside a block it sees the block's own writes.
+            auto probe = co_await otterstax::engine::table_exists(resource(),
+                                                                  services_.engine_dispatcher,
+                                                                  engine_session_,
+                                                                  ext.target());
+            assert(probe && "the engine answers a cursor");
+            follow(probe);
+            if (!probe->is_error()) {
+                co_return command_payload(resource(), tag);
+            }
+            if (probe->get_error().type != core::error_code_t::table_not_exists) {
+                co_return forward_error(resource(), probe->get_error(), "CREATE EXTERNAL TABLE failed: ");
+            }
+        }
+        {
+            OTX_ZONE_N("query_session::load_external_table::read");
             if (ext.is_s3()) {
                 read.emplace(actor_zeta::send(services_.s3,
                                               &db::S3Manager::download,
@@ -1195,12 +1215,19 @@ namespace otterstax::session {
                                                          std::move(create.value()),
                                                          ext.target(),
                                                          std::move(rows.value()),
-                                                         own_block));
+                                                         own_block,
+                                                         ext.or_replace()));
         }
         auto cursor = co_await std::move(*loaded);
         assert(cursor && "the engine answers a cursor");
         follow(cursor);
         if (cursor->is_error()) {
+            // IF NOT EXISTS lost the race: another session created the table
+            // between the probe and the create. The load rolled back; the
+            // table that is there is left as it is, as the clause promises.
+            if (ext.if_not_exists() && cursor->get_error().type == core::error_code_t::table_already_exists) {
+                co_return command_payload(resource(), tag);
+            }
             co_return forward_error(resource(), cursor->get_error(), "CREATE EXTERNAL TABLE failed: ");
         }
         co_return command_payload(resource(), tag);

@@ -64,6 +64,7 @@ namespace frontend::mysql {
             case mysql_error::ER_NOT_SUPPORTED_YET:
             case mysql_error::ER_COLLATION_CHARSET_MISMATCH:
             case mysql_error::ER_WRONG_TYPE_FOR_VAR:
+            case mysql_error::ER_SP_DOES_NOT_EXIST:
                 sql_state = sql_state::SYNTAX_ERROR_OR_ACCESS_RULE;
                 break;
             case mysql_error::ER_TABLE_EXISTS_ERROR:
@@ -72,6 +73,19 @@ namespace frontend::mysql {
             case mysql_error::ER_NO_SUCH_TABLE:
             case mysql_error::ER_UNKNOWN_TABLE:
                 sql_state = sql_state::TABLE_NOT_FOUND;
+                break;
+            case mysql_error::ER_BAD_FIELD_ERROR:
+                sql_state = sql_state::COLUMN_NOT_FOUND;
+                break;
+            case mysql_error::ER_BAD_NULL_ERROR:
+            case mysql_error::ER_DUP_ENTRY:
+                sql_state = sql_state::INTEGRITY_CONSTRAINT_VIOLATION;
+                break;
+            case mysql_error::ER_DIVISION_BY_ZERO:
+                sql_state = sql_state::DIVISION_BY_ZERO;
+                break;
+            case mysql_error::ER_DATA_OUT_OF_RANGE:
+                sql_state = sql_state::DATA_OUT_OF_RANGE;
                 break;
             case mysql_error::ER_WRONG_VALUE_COUNT_ON_ROW:
                 sql_state = sql_state::VALUE_COUNT_MISMATCH;
@@ -97,6 +111,7 @@ namespace frontend::mysql {
             case mysql_error::ER_PROTOCOL_ERROR:
             case mysql_error::ER_PARAM_NOT_A_DECIMAL:
             case mysql_error::ER_PARAM_PAST_PRECISION:
+            case mysql_error::ER_CHECK_CONSTRAINT_VIOLATED:
                 sql_state = sql_state::GENERAL_ERROR;
                 break;
         }

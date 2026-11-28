@@ -782,10 +782,10 @@ TEST_CASE("mysql protocol over the wire: a prepare that does not parse fails an 
 }
 
 // One errno mapping (send_statement_error) for a statement the session
-// refuses: ER_NOT_SUPPORTED_YET for what the engine does not support
-// (unimplemented_yet), ER_SYNTAX_ERROR for every other refusal — a text that
-// does not parse and one that names no table alike — on COM_STMT_PREPARE and
-// on COM_STMT_EXECUTE.
+// refuses: the engine code's own MySQL errno where the wire has one
+// (ER_NOT_SUPPORTED_YET for unimplemented_yet, ER_NO_SUCH_TABLE for a missing
+// table), ER_SYNTAX_ERROR for every other refusal — a text that does not
+// parse — on COM_STMT_PREPARE and on COM_STMT_EXECUTE.
 TEST_CASE("mysql protocol over the wire: a refused statement's errno on COM_STMT_PREPARE and COM_STMT_EXECUTE") {
     fixture f("otterstax_mysql_protocol_statement_errno");
     const auto refused_with = [&](const std::string& sql) {
@@ -798,10 +798,14 @@ TEST_CASE("mysql protocol over the wire: a refused statement's errno on COM_STMT
         return err_code(err);
     };
     CHECK(refused_with("SELECT id FROM wp.nowhere WHERE id = ?") ==
-          static_cast<uint16_t>(frontend::mysql::mysql_error::ER_SYNTAX_ERROR));
+          static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NO_SUCH_TABLE));
     CHECK(refused_with("CREATE SOURCE s (name VARCHAR(255)) WITH (KAFKA_TOPIC='t')") ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NOT_SUPPORTED_YET));
     CHECK(refused_with("SELEKT id FROM wp.t") == static_cast<uint16_t>(frontend::mysql::mysql_error::ER_SYNTAX_ERROR));
+    CHECK(refused_with("SELECT nope FROM wp.t") ==
+          static_cast<uint16_t>(frontend::mysql::mysql_error::ER_BAD_FIELD_ERROR));
+    CHECK(refused_with("SELECT ROUND(1.5)") ==
+          static_cast<uint16_t>(frontend::mysql::mysql_error::ER_SP_DOES_NOT_EXIST));
 
     // The execution refused: the table went between the prepare and the
     // execute. Every execution parses the stored text again, and each is
@@ -814,7 +818,7 @@ TEST_CASE("mysql protocol over the wire: a refused statement's errno on COM_STMT
         const auto executed = execute(f.client, stmt, {1});
         INFO(err_text(executed));
         REQUIRE(executed[0] == ERR_HEADER);
-        CHECK(err_code(executed) == static_cast<uint16_t>(frontend::mysql::mysql_error::ER_SYNTAX_ERROR));
+        CHECK(err_code(executed) == static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NO_SUCH_TABLE));
     }
     CHECK(query_rows(f.client, "SELECT count(*) FROM wp.t").rows[0][0] == "3");
 }

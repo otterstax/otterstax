@@ -4,6 +4,7 @@
 #pragma once
 
 #include "otterbrix/translators/error.hpp"
+#include "otterbrix/translators/output/decimal_carrier.hpp"
 
 #include <components/types/types.hpp>
 #include <components/vector/data_chunk.hpp>
@@ -54,12 +55,16 @@ namespace tsl {
         }
     }
 
+    // require_names: a file format needs a written name per column; a wire
+    // (Arrow) names an unnamed column itself (field_name's ?column?) and asks
+    // for the scalar check alone.
     inline core::result_wrapper_t<bool> validate_writable_columns(std::pmr::memory_resource* res,
                                                                   const components::vector::data_chunk_t& chunk,
-                                                                  std::string_view scope) {
+                                                                  std::string_view scope,
+                                                                  bool require_names = true) {
         const auto types = chunk.types();
         for (size_t c = 0; c < types.size(); ++c) {
-            if (!types[c].has_alias()) {
+            if (require_names && !types[c].has_alias()) {
                 std::pmr::string message{res};
                 message.append(scope.data(), scope.size());
                 message.append(": column ");
@@ -71,7 +76,7 @@ namespace tsl {
                 std::pmr::string message{res};
                 message.append(scope.data(), scope.size());
                 message.append(": unsupported column type for '");
-                message.append(types[c].alias().c_str());
+                message.append(field_name(types[c]).c_str());
                 message.append("' (physical type ");
                 message.append(std::to_string(static_cast<unsigned>(types[c].to_physical_type())).c_str());
                 message.append(")");

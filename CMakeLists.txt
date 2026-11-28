@@ -117,6 +117,7 @@ add_subdirectory(backends)
 
 set(${PROJECT_NAME}_HEADERS
 
+        utility/crash_handler.hpp
         utility/timer.hpp
         utility/tsan_helper.hpp
         utility/tracy_profiler.hpp

@@ -154,7 +154,7 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | Compound `ON` predicate | `ON <a>.<c> = <b>.<c> AND <pred>` | ✅ |
 | Derived table / subquery in `FROM` | `FROM ( SELECT ... ) <a>` | ✅ |
 | Comparisons | `= <> < > <= >=` | ✅ |
-| Membership / pattern | `IN (...)`, `LIKE`, `NOT LIKE` | ✅ |
+| Membership / pattern | `IN (...)`, `LIKE`, `NOT LIKE` | ⚠️ works, but the engine's LIKE never matches across a `\n` in the value (`LIKE '%'` misses multi-line rows), a bound pattern (`LIKE $1`) is refused, and the left side must be a bare column. For multi-line text use `strpos`/`position` or compare on the backend |
 | Null tests | `IS NULL`, `IS NOT NULL` | ✅ |
 | Boolean combinators | `AND`, `OR` | ✅ |
 | Date/time literal compare | `<ts_col> >= '<date>'` (in a pushed-down `WHERE`) | ✅ |
@@ -190,6 +190,8 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | Create ENUM type | `CREATE TYPE <name> AS ENUM(...)` | ✅ |
 | Create composite/STRUCT type | `CREATE TYPE <name> AS (<field> <type>, ...)` | ✅ |
 | Create table (scalar + custom types) | `CREATE TABLE <tbl> (<col> <type>, ...)` | ✅ |
+| Load an external table | `CREATE EXTERNAL TABLE <tbl> WITH (location='…' [, format='csv'\|'ndjson'\|'parquet'] [, s3_alias='…'])` — a local file or an `s3://` object. Gzip-compressed CSV/NDJSON is decompressed on the fly (a `.csv.gz` name resolves to CSV); zstd/bzip2/xz/lz4 input is refused with a clear error | ✅ |
+| Reload an external table | `CREATE OR REPLACE EXTERNAL TABLE …` drops the old table and loads the new one in a single transaction; `CREATE EXTERNAL TABLE IF NOT EXISTS …` leaves a table that is already there untouched (nothing read, nothing loaded). The two clauses cannot combine | ✅ |
 | Create / drop a remote table | `CREATE TABLE <alias>.<ns>.<tbl> (...)` / `DROP TABLE <alias>.<ns>.<tbl>` | ⚠️ runs on the backend in autocommit. If the connection has `table:` set, use its configured target |
 | Create index | `CREATE INDEX <ix> ON <tbl> (<col>)` — on a local table | ✅ |
 | Create index on a **remote** table | `CREATE INDEX <ix> ON <alias>.<ns>.<tbl> (<col>)` | ❌ refused `unimplemented_yet` (`indexes and constraints are not kept`): the engine keeps no index of a connection's table |

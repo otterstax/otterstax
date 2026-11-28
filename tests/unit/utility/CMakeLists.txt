@@ -6,6 +6,7 @@ set(${PROJECT_NAME}_SOURCES
     test_ch_connector.cpp
     test_ch_statement.cpp
     test_connector_errors.cpp
+    test_crash_handler.cpp
     test_mysql_connector.cpp
     test_parse_port.cpp
     test_wait_barrier.cpp

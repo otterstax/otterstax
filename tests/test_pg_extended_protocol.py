@@ -52,7 +52,7 @@ the exact message sequence the server answers with:
     typed an integer, a decimal literal is refused at the Bind with 42804
     naming the type, the statement itself alive — it binds a proper integer
     parameter. A parameter typed by two clauses of different types is refused
-    at Parse with 42P08 naming the parameter. And a frontend-kept statement
+    at Parse with 42804 naming the parameter. And a frontend-kept statement
     (a SET of a client parameter) has no engine types: its declared literal
     binds as its own text and the SET completes with the value of its own
     text, not the bound one.
@@ -599,13 +599,14 @@ class PgExtendedProtocolTest:
         fields = error_fields(first(messages, ERROR_RESPONSE))
         message = fields.get("M", "")
         assert "no type is common" in message, f"the message must name the conflict: {message}"
-        # otterbrix rc-5 refuses the conflicting parameter with its own "no
-        # type is common to every side of eq", answered 42601 — the branch's
-        # earlier engine answered ambiguous_parameter (42P08), and PostgreSQL
-        # itself answers 42P18. Which wire answer the contract wants is an
-        # open question for the review; pinned as the engine answers today.
-        self.assert_equal(fields.get("C"), "42601", "sqlstate of a parameter typed two ways")
-        print(f"  id = $1 AND name = $1 -> 42601 '{message}' ✓")
+        # otterbrix rc-7 refuses the conflicting parameter with its own "no
+        # type is common to every side of eq" as datatype_mismatch, which the
+        # wire answers 42804. (The branch's earlier engine answered
+        # ambiguous_parameter (42P08); every refusal was once flattened to
+        # 42601 — no longer, the wire answers the engine's own SQLSTATE.)
+        self.assert_equal(fields.get("C"), SQLSTATE_DATATYPE_MISMATCH,
+                          "sqlstate of a parameter typed two ways")
+        print(f"  id = $1 AND name = $1 -> 42804 '{message}' ✓")
 
     def test_describe_statement_expands_a_star_before_bind(self):
         """Describe('S') of `SELECT * ... WHERE id = $1`: the table's columns, and the Execute streams them."""

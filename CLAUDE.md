@@ -236,6 +236,15 @@ cmake -S . -B build/asan-deps -DENABLE_ASAN=ON -DBUILD_TESTS=ON -DCMAKE_BUILD_TY
   -DCMAKE_TOOLCHAIN_FILE=build/asan-deps/build/Release/generators/conan_toolchain.cmake
 ```
 
+The ASAN image sets `LSAN_OPTIONS=suppressions=/app/lsan.supp`. Its entries name the engine /
+actor-zeta frame of a known teardown leak: actor-zeta 2.0.1 leaves a child coroutine frame
+suspended on a future when its producer never resumes it (audit finding 10 in the actor-zeta 2.0
+guideline), so a test whose engine shuts down with an operator still awaiting the dispatcher / an
+index query / storage reports that future's `shared_state` at exit — timing-dependent, on a
+different engine-heavy test each run. The
+suppressed frames are `await_async_and_resume`, `enrich_plan` and `KafkaManager::produce`; a leak
+anywhere else still fails the run. See `lsan.supp` for the full account.
+
 ## Docker Workflows
 
 Cap the jobs (see **Build resources**).

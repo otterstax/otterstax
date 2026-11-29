@@ -38,6 +38,17 @@ If `conanfile.py` changed, remove the build directory before `conan install`.
   `frontend::{mysql, postgres, spark}`, `flight::*`; the connectors `mysql::` / `pg::` / `ch::`,
   `conn::s3` / `conn::file`; `db::S3Manager`; `sql_gen`, `tsl` (translators); `config::`.
 
+## Documentation
+
+Run the documentation reference check after touching any `CLAUDE.md`, root `readme.md` or a
+document under `docs/`: `python3 scripts/tools/doc_refs_check.py .` from the repository root (CI
+runs it too). It must exit 0 (`0 unresolved`). Every path-like inline code span must name a tracked
+file or directory, a path with a line suffix, or be a known exception. A span that is not a
+repository path — a container or host path, a run output, another project's source, a Conan package
+reference, an API or operator notation — is added to `EXCEPTIONS` in the script with a category and
+a one-line reason, never left unresolved. Do not point at a document that does not exist; when a
+document is removed, fix or drop its references in the same change.
+
 ## Anti-patterns
 
 1. `actor_zeta::spawn` outside the owner of the actor (`remote_backends_t` for the backend actors

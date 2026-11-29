@@ -209,12 +209,17 @@ TEST_CASE("file transform: the reload clauses lower onto the external node") {
         components::sql::transform::transformer tr(&arena, nullptr, &registry);
         auto finalized = tr.transform(*node).finalize();
         REQUIRE_FALSE(finalized.has_error());
-        return static_cast<otterstax::external::external_node_t*>(finalized.value().sub_queries.back().get());
+        // Return the owning pointer, not .get(): `finalized` and its plan end
+        // with this lambda, so a raw pointer into it would dangle (ASAN: the
+        // heap-use-after-free this test used to have at the CHECKs below).
+        return finalized.value().sub_queries.back();
     };
-    auto* ine = lower("CREATE EXTERNAL TABLE IF NOT EXISTS file.t WITH (location='/data/d.csv');");
+    auto ine_node = lower("CREATE EXTERNAL TABLE IF NOT EXISTS file.t WITH (location='/data/d.csv');");
+    auto* ine = static_cast<otterstax::external::external_node_t*>(ine_node.get());
     CHECK(ine->if_not_exists());
     CHECK_FALSE(ine->or_replace());
-    auto* repl = lower("CREATE OR REPLACE EXTERNAL TABLE file.t WITH (location='/data/d.csv');");
+    auto repl_node = lower("CREATE OR REPLACE EXTERNAL TABLE file.t WITH (location='/data/d.csv');");
+    auto* repl = static_cast<otterstax::external::external_node_t*>(repl_node.get());
     CHECK(repl->or_replace());
     CHECK_FALSE(repl->if_not_exists());
 }

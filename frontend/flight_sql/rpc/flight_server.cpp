@@ -4,6 +4,7 @@
 #include "flight_server.hpp"
 
 #include "../session_engine.hpp"
+#include "utility/tracy_profiler.hpp"
 
 #include <agrpc/register_awaitable_rpc_handler.hpp>
 
@@ -348,14 +349,20 @@ asio::awaitable<void> FlightServer::handle_do_get(auto& rpc, fp::Ticket& request
     // The schema goes as the first message (dissociated IPC: header in data_header)
     {
         fp::FlightData data;
-        fill_flight_data(cached->schema_message, {}, &data);
+        {
+            OTX_ZONE_N("FlightServer::handle_do_get::schema");
+            fill_flight_data(cached->schema_message, {}, &data);
+        }
         if (!co_await rpc.write(data)) {
             co_return; // the client is gone
         }
     }
     for (const auto& batch : cached->batches) {
         fp::FlightData data;
-        fill_flight_data(batch.metadata, batch.body, &data);
+        {
+            OTX_ZONE_N("FlightServer::handle_do_get::batch");
+            fill_flight_data(batch.metadata, batch.body, &data);
+        }
         if (!co_await rpc.write(data)) {
             co_return;
         }
@@ -401,6 +408,7 @@ asio::awaitable<void> FlightServer::handle_do_put(auto& rpc) {
     }
     core::BoundParams bound_rows;
     if (command.kind == core::DoPutKind::PreparedBind && command_status.ok()) {
+        OTX_ZONE_N("FlightServer::handle_do_put::bind_rows");
         try {
             bound_rows = read_bind_batches(std::move(bind_stream));
         } catch (const std::exception& e) {
@@ -487,6 +495,7 @@ asio::awaitable<void> FlightServer::handle_unimplemented(auto& rpc) {
 // --- Registration ------------------------------------------------------------
 
 void FlightServer::register_handlers(agrpc::GrpcContext& grpc_context) {
+    OTX_ZONE_N("FlightServer::register_handlers");
     using agrpc::register_awaitable_rpc_handler;
 
     {

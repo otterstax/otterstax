@@ -7,6 +7,7 @@
 #include "kafka_gram.hpp"
 #include "kafka_node.hpp"
 #include "kafka_scan.h"
+#include "utility/tracy_profiler.hpp"
 
 #include <cassert>
 #include <string>
@@ -73,6 +74,7 @@ namespace kafka_ext {
     components::logical_plan::node_ptr transform(std::pmr::memory_resource* resource,
                                                  ExtensionNode* node,
                                                  components::logical_plan::parameter_node_t* /*params*/) {
+        OTX_ZONE_N("kafka_ext::transform");
         assert(node->extension_id != nullptr && std::string_view(node->extension_id) == "kafka");
         const auto* stmt = static_cast<const kafka_grammar::kafka_stmt*>(node->data);
         return otterstax::kafka::lower_to_node(resource, *stmt);

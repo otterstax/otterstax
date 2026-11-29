@@ -4,6 +4,7 @@
 #include "connection_config_reader.hpp"
 
 #include "utility/parse_port.hpp"
+#include "utility/tracy_profiler.hpp"
 #include "yaml_scalar.hpp"
 
 #include <algorithm>
@@ -261,6 +262,7 @@ core::error_t duplicate_alias_error(const ConnectionsConfig& config, std::pmr::m
 
 core::result_wrapper_t<ConnectionsConfig> parse_connections(const YAML::Node& connections_node,
                                                             std::pmr::memory_resource* resource) {
+    OTX_ZONE_N("config::parse_connections");
     ConnectionsConfig result;
 
     if (!connections_node || !connections_node.IsMap()) {

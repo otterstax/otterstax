@@ -3,7 +3,6 @@
 
 #include "mysql_connection.hpp"
 #include "utility/logger.hpp"
-#include "utility/tracy_profiler.hpp"
 
 using namespace components;
 
@@ -152,7 +151,6 @@ namespace frontend::mysql {
     }
 
     boost::asio::awaitable<void> mysql_connection::handle_command_packet(uint8_t seq_id, std::vector<uint8_t> payload) {
-        { OTX_ZONE_N("mysql::handle_command_packet"); }
         if (command_.empty()) {
             if (payload.size() < MAX_PACKET_SIZE) {
                 // The whole command in one wire packet.

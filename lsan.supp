@@ -1,0 +1,27 @@
+# LeakSanitizer suppressions.
+#
+# Activated in ASAN builds via LSAN_OPTIONS=suppressions=/app/lsan.supp
+# (see Dockerfile.test). A suppression matches any frame of a leak's allocation
+# stack, so every entry below names the engine / actor-zeta frame that owns a
+# coroutine left suspended at teardown, never an OtterStax entry point.
+
+# actor-zeta 2.0.1 leaks the child coroutine frame still suspended on an
+# actor_zeta future when its producer never resumes it (audit finding 10,
+# .local_data/actor-zeta-2.0-guideline/08-audit.md). In the engine tests the
+# engine's shutdown stops its executors while a physical operator is awaiting a
+# dispatcher / index / storage reply (a commit's txn_publish_msg or
+# release-prepared, a resolve, ...), so the reply's shared_state is reported at
+# process exit. It is timing-dependent, so it surfaces on a different
+# engine-heavy test each run. await_async_and_resume is otterbrix's operator
+# await (components/physical_plan/operators); OtterStax defines none.
+leak:await_async_and_resume
+
+# The dispatcher's enrich coroutine sends the index queries before a statement
+# runs; a plan abandoned at shutdown leaves one of those futures behind.
+leak:enrich_plan
+
+# OtterStax's KafkaManager runs its own loop and destroys the in-flight
+# behaviors on exit; a produce still suspended on the engine at that moment
+# leaks its cursor future the same actor-zeta way. Scoped to produce, so any
+# other OtterStax actor future leak still fails the run.
+leak:KafkaManager::produce

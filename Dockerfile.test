@@ -152,6 +152,13 @@ RUN _jobs="${BUILD_JOBS}" && \
 
 WORKDIR /app/build/${BUILD_TYPE}
 
+# LSan suppressions for the engine / actor-zeta teardown-time frame leaks (see
+# lsan.supp). Only takes effect in ASAN builds; a plain Release ignores it.
+# Copied after the build so editing the file never invalidates the compile
+# layer. The runtime image keeps it too (the server is ASAN there as well).
+COPY ./lsan.supp /app/lsan.supp
+ENV LSAN_OPTIONS="suppressions=/app/lsan.supp"
+
 # Tracy-enabled builds skip tests: Tracy's profiler init crashes in a headless
 # Docker container (no profiler server attached). Non-Tracy CI builds run all tests.
 # RUN_TESTS=false skips them too: a TSAN image built on arm64, whose instrumented

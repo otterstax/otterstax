@@ -43,6 +43,9 @@ namespace frontend::postgres {
                             size_t slot,
                             connection_timeouts_t timeouts);
 
+        // A text that holds no statement (PostgreSQL's empty query: no token, or only `;`).
+        static bool is_empty_statement(std::string_view sql);
+
         // idle_session_timeout's current value (0: none).
         std::chrono::milliseconds idle_timeout() const override;
 
@@ -62,6 +65,9 @@ namespace frontend::postgres {
             // it (its text, its described schema) for every execution until the
             // statement is closed.
             otterstax::session::statement_id_t stmt_session;
+            // A text that holds no statement (empty, blanks, comments only, `;`): PostgreSQL's
+            // EmptyQueryResponse, never the engine's parse.
+            bool empty_statement{false};
             // Prepared again under a fresh id by a portal whose statement is
             // gone (portal_entry).
             std::pmr::string sql;
@@ -83,7 +89,7 @@ namespace frontend::postgres {
             // DEALLOCATE, a protocol SET or a SHOW of a client parameter: kept
             // by the frontend alone.
             bool frontend_only() const noexcept {
-                return deallocate.has_value() || protocol_setting.has_value() || show.has_value();
+                return empty_statement || deallocate.has_value() || protocol_setting.has_value() || show.has_value();
             }
         };
 

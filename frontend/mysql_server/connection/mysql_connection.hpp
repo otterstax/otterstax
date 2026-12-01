@@ -245,6 +245,8 @@ namespace frontend::mysql {
         std::string time_zone_{"SYSTEM"};
         // SET wait_timeout: this connection's idle timeout; none is the server's (default_idle_timeout()).
         std::optional<std::chrono::seconds> wait_timeout_;
+        // SET SQL_SELECT_LIMIT: the cap on a top-level SELECT result with no LIMIT of its own; none is no cap.
+        std::optional<uint64_t> sql_select_limit_;
         std::optional<std::string> database_;
         connection_state state_;
         // The pieces of a command split over wire packets: every packet but

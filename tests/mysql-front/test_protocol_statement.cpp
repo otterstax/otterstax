@@ -547,12 +547,14 @@ TEST_CASE("mysql protocol: SET NAMES SET CHARACTER SET and the MySQL SET forms")
     REQUIRE(std::get<set_variables_t>(*expression).refusal.has_value());
     CHECK(std::get<set_variables_t>(*expression).refusal->code == mysql_error::ER_NOT_SUPPORTED_YET);
 
-    // SET TRANSACTION and a user variable are no setting: the engine reads them.
-    for (const char* sql :
-         {"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED", "SET TRANSACTION READ ONLY", "SET @x = 1"}) {
+    // A SET TRANSACTION that is no isolation level, and a user variable: the engine reads them. (The isolation
+    // levels are the frontend's now — B6.)
+    for (const char* sql : {"SET TRANSACTION READ ONLY", "SET @x = 1"}) {
         INFO(sql);
         CHECK_FALSE(classify_protocol_statement(sql).has_value());
     }
+    CHECK(std::holds_alternative<set_variables_t>(
+        *classify_protocol_statement("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")));
 }
 
 // A character set the wire does not carry refuses the whole statement before
@@ -959,8 +961,7 @@ TEST_CASE("mysql protocol: driver housekeeping variables are the frontend's") {
     REQUIRE(mixed.settings.size() == 1);
     CHECK(engine_setting_statement(mixed.settings[0]) == "SET autocommit = 'off'");
     // A value that is not what the server does: refused whole, naming the variable.
-    for (const char* sql : {"SET sql_select_limit = 100",
-                            "SET sql_auto_is_null = 1",
+    for (const char* sql : {"SET sql_auto_is_null = 1",
                             "SET foreign_key_checks = 0",
                             "SET net_read_timeout = 600",
                             "SET net_write_timeout = 600",
@@ -972,8 +973,7 @@ TEST_CASE("mysql protocol: driver housekeeping variables are the frontend's") {
                             "SET sql_mode = 'STRICT_TRANS_TABLES,PIPES_AS_CONCAT'",
                             "SET sql_mode = 'STRICT_TRANS_TABLES,NO_AUTO_VALUE_ON_ZERO'",
                             "SET sql_mode = 'STRICT_TRANS_TABLES,NOT_A_MODE'",
-                            "SET sql_mode = 'ANSI'",
-                            "SET autocommit = 0, sql_select_limit = 5"}) {
+                            "SET sql_mode = 'ANSI'"}) {
         const auto set = set_of(sql);
         INFO(sql);
         REQUIRE(set.refusal.has_value());
@@ -1149,4 +1149,52 @@ TEST_CASE("mysql protocol: the catalog statements") {
     CHECK(full.names.size() == 9);
     CHECK(full.rows[1][2] == std::optional<std::string>{"utf8mb4_bin"});
     CHECK(full.rows[0][2] == std::nullopt);
+}
+
+TEST_CASE("mysql protocol: driver compatibility — isolation levels, SQL_SELECT_LIMIT, CONCAT sql_mode") {
+    const auto set_of = [](const char* sql) {
+        auto statement = classify_protocol_statement(sql);
+        INFO(sql);
+        REQUIRE(statement.has_value());
+        REQUIRE(std::holds_alternative<set_variables_t>(*statement));
+        return std::get<set_variables_t>(*statement);
+    };
+
+    // Isolation levels at or below the engine's repeatable read are accepted and dropped.
+    for (const char* sql : {"SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+                            "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
+                            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ"}) {
+        const auto set = set_of(sql);
+        INFO(sql);
+        CHECK_FALSE(set.refusal.has_value());
+        CHECK(set.settings.empty());
+    }
+    CHECK(set_of("SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE").refusal->code ==
+          mysql_error::ER_NOT_SUPPORTED_YET);
+
+    // SQL_SELECT_LIMIT is implemented, not merely accepted.
+    CHECK(set_of("SET SQL_SELECT_LIMIT = 10").sql_select_limit == std::optional<std::optional<uint64_t>>{10});
+    CHECK(set_of("SET @@session.sql_select_limit = DEFAULT").sql_select_limit ==
+          std::optional<std::optional<uint64_t>>{std::in_place, std::nullopt});
+    CHECK(set_of("SET sql_select_limit = 'abc'").refusal->code == mysql_error::ER_WRONG_TYPE_FOR_VAR);
+    {
+        auto* resource = std::pmr::new_delete_resource();
+        auto ctx = context();
+        ctx.sql_select_limit = 10;
+        auto statement = classify_protocol_statement("SELECT @@sql_select_limit, @@transaction_isolation");
+        REQUIRE(statement.has_value());
+        auto answer = answer_protocol_statement(resource, *statement, ctx);
+        REQUIRE(std::holds_alternative<components::vector::data_chunk_t>(answer));
+        auto rows = over_the_wire(std::get<components::vector::data_chunk_t>(answer));
+        REQUIRE(rows.rows.size() == 1);
+        CHECK(rows.rows[0] == std::vector<std::optional<std::string>>{"10", "REPEATABLE-READ"});
+    }
+
+    // CONCAT(@@sql_mode, …) is evaluated in the frontend and then checked by the allowlist.
+    CHECK_FALSE(set_of("SET sql_mode = concat(@@sql_mode, ',STRICT_ALL_TABLES')").refusal.has_value());
+    CHECK_FALSE(set_of("SET sql_mode = CONCAT(@@sql_mode, ',NO_ZERO_DATE', ',NO_ENGINE_SUBSTITUTION')")
+                    .refusal.has_value());
+    const auto bad = set_of("SET sql_mode = concat(@@sql_mode, ',NO_AUTO_VALUE_ON_ZERO')");
+    REQUIRE(bad.refusal.has_value());
+    CHECK(bad.refusal->message.find("NO_AUTO_VALUE_ON_ZERO") != std::string::npos);
 }

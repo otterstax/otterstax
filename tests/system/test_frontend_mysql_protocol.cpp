@@ -572,10 +572,11 @@ TEST_CASE("mysql protocol: a SET of several variables is one engine statement") 
     CHECK(plan.value()->sql.empty());
 
     // A variable the engine does not have refuses the statement whole.
-    auto unknown = frontend::mysql::engine_setting_plan(resource, settings_of("SET autocommit = 0, sql_mode = 'ANSI'"));
+    auto unknown =
+        frontend::mysql::engine_setting_plan(resource, settings_of("SET autocommit = 0, no_such_variable = 1"));
     REQUIRE(unknown.has_error());
     CHECK(unknown.error().type == core::error_code_t::sql_parse_error);
-    CHECK(std::string{unknown.error().what.c_str()} == "SET sql_mode is not supported");
+    CHECK(std::string{unknown.error().what.c_str()} == "SET no_such_variable is not supported");
 }
 
 // MySQL applies a SET of several variables whole or not at all: one refused
@@ -593,7 +594,7 @@ TEST_CASE("mysql protocol over the wire: a SET of several variables is applied w
     };
 
     // A variable the engine does not have, behind ones it has.
-    CHECK(refused_with("SET autocommit = 0, time_zone = 'UTC', sql_mode = 'ANSI'") ==
+    CHECK(refused_with("SET autocommit = 0, time_zone = 'UTC', no_such_variable = 1") ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_SYNTAX_ERROR));
     // A value the engine refuses when the statement runs, behind one it takes.
     CHECK(refused_with("SET time_zone = 'UTC', autocommit = 'maybe'") ==

@@ -220,7 +220,6 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | ClickHouse write inside a block | an INSERT / UPDATE / DELETE of a ClickHouse table between `BEGIN` and `COMMIT` | ❌ refused `unimplemented_yet` (ClickHouse has no transactions; autocommit writes work) |
 | Engine session settings | `SET` / `RESET` / `SHOW` of `timezone`, `autocommit`, `search_path` | ✅ |
 | Client parameters | `SET` / `RESET` / `SHOW` of `application_name`, `extra_float_digits`, `idle_session_timeout` — kept by the PostgreSQL frontend | ✅ |
-| Tolerated parameters | `SET` / `RESET` / `SHOW` of `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` — kept by the frontend, never sent to the engine | ✅ accepted; `statement_timeout` is **not enforced** |
 | Client encoding | `SET` / `RESET` / `SHOW` of `client_encoding` | ⚠️ Accepts `UTF8` and `SQL_ASCII` (including aliases such as `UNICODE` for UTF8), with no transcoding. Other encodings such as `LATIN1` return `22023`, including at connect. |
 | Fixed protocol parameters | `SET` / `RESET` / `SHOW` of `DateStyle` (`ISO, MDY`), `IntervalStyle` (`postgres`), `standard_conforming_strings` (`on`) | ⚠️ the frontend returns the fixed value for `SHOW` and refuses attempts to set a different value |
 | Server facts | `SHOW server_version`, `SHOW TRANSACTION ISOLATION LEVEL`, `SHOW max_identifier_length` | ✅ the frontend returns its advertised values |
@@ -249,6 +248,11 @@ Apply these to turn a `⚠️`/`❌` into a `✅`:
    If `ROUND` fails with `unrecognized function 'round'`, round in the client
    as described in *Troubleshooting* in `examples/quick_start/README.md`.
    Writes do not fall back (DML rows above).
+   String concatenation is missing: `||` answers `invalid compare operand`, and
+   `concat` / `md5` are `unrecognized function` (so `dbt_utils` surrogate keys and
+   snapshots need the upstream work). A comparison over an aggregate in the SELECT list
+   (`count(*) != 0 AS x`) is refused `unrecognized state in validate_schema`; write it as
+   `CASE WHEN count(*) != 0 THEN true ELSE false END` (dbt's test wrapper does).
 4. **Prefer `WHERE`-side struct access on remote columns**; for projecting remote
    struct fields, mirror a known-good shape rather than improvising.
 5. **Where a `CAST` runs depends on the backend.** On rc-7, casting the quick start

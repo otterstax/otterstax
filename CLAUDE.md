@@ -653,8 +653,10 @@ resolution, transactions, generated ids, types — re-runs the example and updat
 
 **Sessions and drivers**
 
-- MySQL `SET` of an unsupported engine setting is refused (`1149`), for example Connector/J's
-  `SQL_SELECT_LIMIT` or Rails' `sql_mode`. The PostgreSQL frontend answers `SHOW` for its client
+- MySQL `SET` of an unsupported engine setting is refused (`1149`), for example a variable no driver
+  sends at connect; driver housekeeping (`sql_mode`, `SQL_SELECT_LIMIT`, …) is the frontend's
+  (`frontend/CLAUDE.md`). Rails' `SET @@SESSION.sql_mode = CONCAT(@@sql_mode, ',STRICT_ALL_TABLES')`
+  is still refused: its value is no single literal. The PostgreSQL frontend answers `SHOW` for its client
   parameters, fixed protocol parameters and server facts, including `SHOW DateStyle` and
   `SHOW server_version`. It passes other `SHOW` requests to the engine, which
   answers `SHOW TimeZone`, `SHOW search_path` and `SHOW autocommit`.

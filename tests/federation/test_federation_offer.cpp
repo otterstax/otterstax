@@ -384,3 +384,46 @@ TEST_CASE("offer: a ClickHouse mutation that failed is killed and the table take
     stack.ok("UPDATE ch.shop.counts SET i = i + 1 WHERE id = 1;");
     CHECK(starting_with(stack.backend("ch").log(), "write ALTER TABLE `Shop`.`Counts` UPDATE ").size() == 1);
 }
+
+TEST_CASE("offer: a filtered aggregate with CASE is one statement of each dialect") {
+    auto owned = make_stack();
+    auto& stack = *owned;
+    stack.open();
+    for (const auto& d : dialects()) {
+        INFO(d.connection);
+        // The pushed statement is answered as a backend would (one row per group); a plain scan gets the
+        // canned rows and the engine sums them — the same rows either way: the statement decides.
+        stack.backend(d.connection)
+            .on_scan([](const std::string& sql,
+                        std::pmr::memory_resource* resource) -> std::optional<components::vector::data_chunk_t> {
+                if (sql.find("CASE WHEN") == std::string::npos) {
+                    return std::nullopt;
+                }
+                return chunk_of(resource,
+                                {column("note", logical_type::TEXT), column("s", logical_type::BIGINT)},
+                                {{std::string{"a"}, std::int64_t{0}},
+                                 {std::string{"b"}, std::int64_t{50}},
+                                 {std::string{"c"}, std::int64_t{500}}});
+            });
+        auto cursor = stack.ok("SELECT note, sum(CASE WHEN amount > 10 THEN amount ELSE 0 END) AS s FROM " +
+                               table_of(d, "orders") + " GROUP BY note ORDER BY note;");
+        CHECK(rows_of(cursor) == std::vector<std::string>{"a|0", "b|50", "c|500"});
+        const auto sql = last_read(stack, d);
+        INFO(sql);
+        CHECK(sql.find("CASE WHEN") != std::string::npos);
+        CHECK(sql.find("GROUP BY") != std::string::npos);
+    }
+}
+
+TEST_CASE("offer: a CASE the dialect cannot say stays with otterbrix") {
+    auto owned = make_stack();
+    auto& stack = *owned;
+    stack.open();
+    const auto& d = dialects()[1]; // MySQL
+    auto cursor = stack.ok("SELECT sum(CASE WHEN cbrt(amount) > 3 THEN amount ELSE 0 END) AS s FROM " +
+                           table_of(d, "orders") + ";");
+    CHECK(rows_of(cursor) == std::vector<std::string>{"550"});
+    const auto sql = last_read(stack, d);
+    INFO(sql);
+    CHECK(sql.find("CASE") == std::string::npos);
+}

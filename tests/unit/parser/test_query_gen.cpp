@@ -3227,3 +3227,79 @@ TEST_CASE("validated: an UPDATE assignment narrowed to its column is left to the
                         resource);
     }
 }
+
+TEST_CASE("characterization: CASE inside an aggregate per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(
+        parser,
+        "SELECT category, SUM(CASE WHEN price > 10 THEN price ELSE 0 END) AS total "
+        "FROM mysql.bill.schema.orders GROUP BY category;",
+        {sql_is("SELECT `category`, SUM(CASE WHEN `price` > 10 THEN `price` ELSE 0 END) AS `total` "
+                "FROM `bill`.`orders` GROUP BY `category`;"),
+         sql_is("SELECT \"category\", SUM(CASE WHEN \"price\" > 10 THEN \"price\" ELSE 0 END) AS \"total\" "
+                "FROM \"schema\".\"orders\" GROUP BY \"category\";"),
+         sql_is("SELECT `category`, SUM(CASE WHEN `price` > 10 THEN `price` ELSE 0 END) AS `total` "
+                "FROM `bill`.`orders` GROUP BY `category`;")},
+        resource);
+}
+
+TEST_CASE("characterization: CASE without ELSE and with several WHEN per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(
+        parser,
+        "SELECT SUM(CASE WHEN price > 100 THEN 2 WHEN price > 10 THEN 1 END) AS s FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT SUM(CASE WHEN `price` > 100 THEN 2 WHEN `price` > 10 THEN 1 END) AS `s` FROM `bill`.`orders`;"),
+         sql_is("SELECT SUM(CASE WHEN \"price\" > 100 THEN 2 WHEN \"price\" > 10 THEN 1 END) AS \"s\" "
+                "FROM \"schema\".\"orders\";"),
+         sql_is("SELECT SUM(CASE WHEN `price` > 100 THEN 2 WHEN `price` > 10 THEN 1 END) AS `s` FROM `bill`.`orders`;")},
+        resource);
+}
+
+TEST_CASE("characterization: simple CASE arrives as equality conditions per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(
+        parser,
+        "SELECT SUM(CASE category WHEN 'a' THEN price ELSE 0 END) AS s FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT SUM(CASE WHEN `category` = 'a' THEN `price` ELSE 0 END) AS `s` FROM `bill`.`orders`;"),
+         sql_is("SELECT SUM(CASE WHEN \"category\" = 'a' THEN \"price\" ELSE 0 END) AS \"s\" FROM \"schema\".\"orders\";"),
+         sql_is("SELECT SUM(CASE WHEN `category` = 'a' THEN `price` ELSE 0 END) AS `s` FROM `bill`.`orders`;")},
+        resource);
+}
+
+TEST_CASE("characterization: an aggregate FILTER is written as CASE per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(
+        parser,
+        "SELECT COUNT(*) FILTER (WHERE price > 10) AS n FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT COUNT(CASE WHEN `price` > 10 THEN 1 END) AS `n` FROM `bill`.`orders`;"),
+         sql_is("SELECT COUNT(CASE WHEN \"price\" > 10 THEN 1 END) AS \"n\" FROM \"schema\".\"orders\";"),
+         sql_is("SELECT COUNT(CASE WHEN `price` > 10 THEN 1 END) AS `n` FROM `bill`.`orders`;")},
+        resource);
+}
+
+TEST_CASE("characterization: a CASE whose condition the dialect cannot say is refused whole") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    // cbrt is not pushed down (function_spellings): the CASE around it must not be either.
+    const auto outcome = outcome_of(parser,
+                                    "SELECT SUM(CASE WHEN cbrt(price) > 2 THEN price ELSE 0 END) AS s "
+                                    "FROM mysql.bill.schema.orders;",
+                                    backend_type_t::MySQL,
+                                    resource);
+    CHECK(outcome.stage == stage_t::generate_refused);
+    CHECK(outcome.code == core::error_code_t::unimplemented_yet);
+}

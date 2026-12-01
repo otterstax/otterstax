@@ -237,12 +237,14 @@ namespace frontend::postgres {
         return digits;
     }
 
-    std::variant<std::int64_t, std::string> parse_idle_session_timeout(std::string_view written) {
-        OTX_ZONE_N("pg::parse_idle_session_timeout");
+    std::variant<std::int64_t, std::string> parse_milliseconds_parameter(std::string_view name,
+                                                                         std::string_view written) {
+        OTX_ZONE_N("pg::parse_milliseconds_parameter");
         constexpr std::int64_t max = 2147483647; // INT_MAX ms
         const std::string text{written};
+        const std::string parameter{name};
         const auto invalid = [&] {
-            return "invalid value for parameter \"idle_session_timeout\": \"" + text + "\"";
+            return "invalid value for parameter \"" + parameter + "\": \"" + text + "\"";
         };
         const char* begin = text.c_str();
         char* end = nullptr;
@@ -292,10 +294,14 @@ namespace frontend::postgres {
         }
         const auto ms = static_cast<std::int64_t>(value);
         if (ms < 0 || ms > max) {
-            return std::to_string(ms) + " ms is outside the valid range for parameter \"idle_session_timeout\" (0 ms .. " +
+            return std::to_string(ms) + " ms is outside the valid range for parameter \"" + parameter + "\" (0 ms .. " +
                    std::to_string(max) + " ms)";
         }
         return ms;
+    }
+
+    std::variant<std::int64_t, std::string> parse_idle_session_timeout(std::string_view written) {
+        return parse_milliseconds_parameter("idle_session_timeout", written);
     }
 
     std::string show_milliseconds(std::int64_t ms) {
@@ -310,6 +316,37 @@ namespace frontend::postgres {
             }
         }
         return std::to_string(ms) + "ms";
+    }
+
+    namespace {
+        constexpr std::array<tolerated_parameter_t, tolerated_parameter_count> tolerated{{
+            {"statement_timeout", "0", true},
+            {"lock_timeout", "0", true},
+            {"idle_in_transaction_session_timeout", "0", true},
+        }};
+    } // namespace
+
+    std::span<const tolerated_parameter_t> tolerated_parameters() noexcept { return tolerated; }
+
+    std::optional<std::size_t> find_tolerated_parameter(std::string_view name) noexcept {
+        for (std::size_t index = 0; index < tolerated.size(); ++index) {
+            if (keyword_is(name, tolerated[index].name)) {
+                return index;
+            }
+        }
+        return std::nullopt;
+    }
+
+    tolerated_value_t tolerated_value(const tolerated_parameter_t& parameter, std::string_view written) {
+        OTX_ZONE_N("pg::tolerated_value");
+        if (!parameter.milliseconds) {
+            return {true, std::string{written}};
+        }
+        auto parsed = parse_milliseconds_parameter(parameter.name, written);
+        if (auto* refusal = std::get_if<std::string>(&parsed)) {
+            return {false, std::move(*refusal)};
+        }
+        return {true, show_milliseconds(std::get<std::int64_t>(parsed))};
     }
 
     std::optional<std::string> client_encoding_value(std::string_view written) {
@@ -405,7 +442,8 @@ namespace frontend::postgres {
         setting.name = set->name;
         setting.parameter = find_protocol_parameter(set->name);
         setting.client = find_client_parameter(set->name);
-        if (setting.parameter == nullptr && !setting.client) {
+        setting.tolerated = find_tolerated_parameter(set->name);
+        if (setting.parameter == nullptr && !setting.client && !setting.tolerated) {
             return std::nullopt;
         }
         switch (set->kind) {
@@ -488,6 +526,9 @@ namespace frontend::postgres {
         }
         if (const auto client = find_client_parameter(show->name)) {
             return shown_parameter_t{client_parameter_name(*client), client, {}};
+        }
+        if (const auto tolerated = find_tolerated_parameter(show->name)) {
+            return shown_parameter_t{tolerated_parameters()[*tolerated].name, std::nullopt, {}, tolerated};
         }
         if (const auto* parameter = find_protocol_parameter(show->name)) {
             return shown_parameter_t{parameter->name, std::nullopt, parameter->value};

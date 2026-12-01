@@ -565,6 +565,7 @@ if $TRACY_SEP; then
         "Kafka Continuous STREAM (PostgreSQL wire):test_kafka_stream.py"
         "Kafka STREAM Exactly-Once (PostgreSQL wire):test_kafka_exactly_once.py"
         "Kafka STREAM Write / INSERT VALUES (PostgreSQL wire):test_kafka_stream_write.py"
+        "Semantic-layer connect (PostgreSQL wire):test_semantic_layer_connect.py"
     )
 
     SEP_PASSED=0

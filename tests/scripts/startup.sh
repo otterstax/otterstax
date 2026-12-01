@@ -130,6 +130,7 @@ run_test "Remote DML (pushed whole or refused, backend transactions)" "test_remo
 run_test "Pushed JOINs (ClickHouse Bool, shared names, DISTINCT ON)" "test_pushed_joins.py"
 # SQL functions (#898) differential pushdown & fallback across PG, MariaDB, ClickHouse
 run_test "SQL function pushdown & fallback (PG, MariaDB, ClickHouse)" "test_function_pushdown.py"
+run_test "Pushed CASE (filtered metrics)" "test_pushed_case.py"
 
 # Cross-backend JOIN tests
 run_test "Cross-backend Queries (MySQL wire)" "test_cross_backend_queries_mysql.py"

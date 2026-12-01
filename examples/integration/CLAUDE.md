@@ -174,6 +174,26 @@ The 2026-12-22 run: SQLAlchemy 14 OK, 3 REFUSED, 2 FAIL (`has_table`, `get_colum
 1 REFUSED. The same on a freshly started server. A server image built before #58 (2026-11) fails
 every step: no three-part names, no `version()`.
 
+## dbt — `examples/integration/dbt/`
+
+`examples/integration/dbt/dbt_otterstax/` is the dbt package that makes stock dbt-postgres usable: `information_schema.tables`
+for the relation cache, `CREATE OR REPLACE VIEW`, drop + `CREATE TABLE` + `INSERT … SELECT`,
+delete+insert incremental, the `CASE WHEN` test wrapper, `DELETE` for a seed truncate. The example
+project `examples/integration/dbt/example_project/` declares the package, the dispatch order and the three materialization
+shims (dbt ≥ 1.8 ignores a package override of a built-in materialization). Verified live on the
+quick-start stack: `dbt build` 15/15 twice and `--full-refresh` 15/15; the negative check fails the
+two deliberately broken tests with counts 316 and 684.
+
+`examples/integration/dbt/run_dbt_suite.sh` is the harness (uv venv Python 3.12, dbt-postgres 1.11, drop schema `dbt`,
+builds, negative check, full-refresh). It is not in the Docker test image — it needs the quick-start
+stack and `dbt`. The server-side pins of what the package emits (and the engine gaps it works around)
+are `tests/test_dbt_sql_shapes.py`, in both suite lists.
+
+The package's limits are the engine gaps the plan records (E1–E10): CTAS, RENAME, MERGE, TRUNCATE,
+`||` / `concat` / `md5`, a view body with a sub-query, `dbt docs generate`. A change to one of them
+flips a pin in `tests/test_dbt_sql_shapes.py` from a refusal to a value check, and the package's
+override can go in the same change.
+
 ## Invariants — keep them when editing
 
 - **The quick start's seed tables stay read-only.** An example writes only its own tables

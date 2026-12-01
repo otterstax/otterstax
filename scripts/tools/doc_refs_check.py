@@ -182,7 +182,6 @@ EXCEPTIONS = [
     ("CLAUDE.md", "components/sql/transformer/impl/transfrom_common.cpp", "engine source", "otterbrix, the engine (tag 1.0.0b2-rc-11, conanfile.py)"),
     ("config/CLAUDE.md", "core/result_wrapper.hpp", "engine source", "otterbrix, the engine (tag 1.0.0b2-rc-11, conanfile.py)"),
     ("frontend/CLAUDE.md", "apply_operator.cpp", "engine source", "otterbrix, the engine (tag 1.0.0b2-rc-11, conanfile.py)"),
-    ("frontend/CLAUDE.md", "catalog/settings.cpp", "engine source", "otterbrix, the engine (tag 1.0.0b2-rc-11, conanfile.py)"),
     ("otterbrix/parser/grammar_extention/CLAUDE.md", "components/sql/parser/extension.hpp", "engine source", "otterbrix, the engine (tag 1.0.0b2-rc-11, conanfile.py)"),
     ("otterbrix/parser/grammar_extention/CLAUDE.md", "components/sql/demo_extension", "engine source", "the engine's demo extension"),
     ("otterbrix/parser/grammar_extention/CLAUDE.md", "lib/cmake/otterbrix/otterbrix_parser_extension.cmake", "engine source", "installed with the otterbrix conan package"),

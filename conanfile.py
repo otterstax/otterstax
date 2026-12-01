@@ -79,7 +79,9 @@ class OtterStax(ConanFile):
         self.requires("benchmark/1.6.1", transitive_headers=True)
         self.requires("zlib/1.3.1", transitive_headers=True)
         self.requires("bzip2/1.0.8", transitive_headers=True)
-        self.requires("otterbrix/1.0.0b2-rc-7#01a9e7c6173c1b2f198da8efa2887499", transitive_headers=True)
+        # Experimental: a local export of the otterbrix branch feat/information-schema-tables
+        # (`conan export <otterbrix checkout> --version 1.0.0b2-sl`). Not on any remote: CI cannot build this.
+        self.requires("otterbrix/1.0.0b2-sl", transitive_headers=True)
         self.requires("magic_enum/0.8.1", transitive_headers=True)
         self.requires("actor-zeta/2.0.1#b72880c342fcff50f62cc8c16d460cd1", transitive_headers=True)
         self.requires("libpq/15.4", transitive_headers=True)

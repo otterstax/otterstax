@@ -521,8 +521,20 @@ TEST_CASE("mysql protocol over the wire: the MySQL SET forms reach the engine as
     CHECK(err_code(query(f.client, "SET NAMES latin1")) ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NOT_SUPPORTED_YET));
     CHECK(query(f.client, "SET sql_mode = 'ANSI'")[0] == ERR_HEADER);
-    CHECK(err_code(query(f.client, "SET SESSION sql_mode = concat(@@sql_mode, ',STRICT_ALL_TABLES')")) ==
+    // B6: the Rails/MariaDB CONCAT form is evaluated in the frontend.
+    query_ok(f.client, "SET SESSION sql_mode = concat(@@sql_mode, ',STRICT_ALL_TABLES')");
+    // Isolation levels up to repeatable read are accepted; SERIALIZABLE refused.
+    query_ok(f.client, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    CHECK(err_code(query(f.client, "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE")) ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NOT_SUPPORTED_YET));
+    // SQL_SELECT_LIMIT caps a top-level SELECT result with no LIMIT of its own.
+    query_ok(f.client, "SET SQL_SELECT_LIMIT = 2");
+    CHECK(query_rows(f.client, "SELECT @@sql_select_limit").rows[0][0] == "2");
+    CHECK(query_rows(f.client, "SELECT id FROM wp.t ORDER BY id").rows.size() == 2);
+    CHECK(query_rows(f.client, "SELECT id FROM wp.t ORDER BY id LIMIT 3").rows.size() == 3);
+    query_ok(f.client, "SET SQL_SELECT_LIMIT = DEFAULT");
+    CHECK(query_rows(f.client, "SELECT @@sql_select_limit").rows[0][0] == "18446744073709551615");
+    CHECK(query_rows(f.client, "SELECT id FROM wp.t").rows.size() == 5);
 
     // Inside a block a SET the engine accepts keeps it open; a refused one
     // fails it, as every refusal does, and driver housekeeping (a variable

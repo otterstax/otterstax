@@ -1,0 +1,4 @@
+otx_example:
+  target: pg
+  outputs:
+    pg: { type: postgres, host: 127.0.0.1, port: 8817, user: dbt, password: x, dbname: local, schema: dbt, threads: 1 }

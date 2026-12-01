@@ -568,6 +568,7 @@ if $TRACY_SEP; then
         "Kafka STREAM Write / INSERT VALUES (PostgreSQL wire):test_kafka_stream_write.py"
         "Semantic-layer connect (PostgreSQL wire):test_semantic_layer_connect.py"
         "information_schema (both wires):test_information_schema.py"
+        "dbt SQL shapes (pinned):test_dbt_sql_shapes.py"
     )
 
     SEP_PASSED=0

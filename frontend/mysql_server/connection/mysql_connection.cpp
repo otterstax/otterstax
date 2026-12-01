@@ -32,6 +32,7 @@ namespace frontend::mysql {
                                                              uint32_t parameter_count)
         : stmt_session(stmt_session)
         , parameter_count(parameter_count)
+        , sql(resource)
         , param_wire_types(resource)
         , engine_types(resource) {}
 

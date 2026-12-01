@@ -545,6 +545,7 @@ if $TRACY_SEP; then
         "FlightSQL Client (GetTables, BEGIN refused):test_flightsql_client_tables_and_transactions.py"
         "Remote DML (pushed whole or refused, backend transactions):test_remote_row_dml.py"
         "Pushed JOINs (ClickHouse Bool, shared names, DISTINCT ON):test_pushed_joins.py"
+        "Pushed CASE (filtered metrics):test_pushed_case.py"
         "Cross-backend Queries (MySQL wire):test_cross_backend_queries_mysql.py"
         "Cross-backend Queries (PostgreSQL wire):test_cross_backend_queries_pg.py"
         "Concurrency:test_concurrency.py"

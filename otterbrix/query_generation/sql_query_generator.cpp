@@ -2095,6 +2095,36 @@ namespace {
         write_infix(stream, params, " DIV ", ctx);
     }
 
+    // CASE WHEN c1 THEN r1 [WHEN c2 THEN r2 …] [ELSE d] END, from the transformer's params
+    // [c1, r1, c2, r2, …, d?] (odd count: an ELSE). Every CASE arrives searched: a simple CASE is lowered
+    // to `operand = value` conditions and an aggregate's FILTER (WHERE p) to CASE WHEN p THEN arg END.
+    // Every dialect spells it the same; a condition or result the dialect cannot say refuses the whole
+    // CASE, so the block stays with otterbrix.
+    void write_case(std::stringstream& stream, const std::pmr::vector<param_storage>& params, gen_ctx_t& ctx) {
+        if (params.size() < 2) {
+            ctx.fail_clause(core::error_code_t::invalid_parameter, " CASE has no WHEN");
+            return;
+        }
+        stream << "CASE";
+        const std::size_t whens = params.size() / 2;
+        for (std::size_t at = 0; at < whens && !ctx.failed(); ++at) {
+            const auto& condition = params[2 * at];
+            if (!is_expr(condition) || !as_expr(condition)) {
+                ctx.fail_unsupported();
+                return;
+            }
+            stream << " WHEN ";
+            write_predicate(stream, *as_expr(condition), ctx);
+            stream << " THEN ";
+            write_operand(stream, params[2 * at + 1], ctx);
+        }
+        if (params.size() % 2 == 1) {
+            stream << " ELSE ";
+            write_operand(stream, params.back(), ctx);
+        }
+        stream << " END";
+    }
+
     // Operators that are PostgreSQL spellings (`#` xor, `~` not, `&`, `|`, the
     // shifts) are mapped per dialect: MySQL reads `^` as XOR, ClickHouse has no
     // bitwise operators at all — only functions.
@@ -2226,6 +2256,9 @@ namespace {
                 return;
             case scalar_type::coalesce:
                 write_whitelisted_call(stream, "coalesce", params, false, false, ctx);
+                return;
+            case scalar_type::case_expr:
+                write_case(stream, params, ctx);
                 return;
             default:
                 ctx.fail_unsupported();

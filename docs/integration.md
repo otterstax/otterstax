@@ -216,11 +216,26 @@ model to one of them; relations stay within one side, and an application joins a
 | SQLAlchemy's psycopg 3 dialect | fails at connect; use psycopg2 |
 | TLS | not supported |
 | `COPY … FROM STDIN` | not supported; use `INSERT` batches |
-| `DISCARD ALL` (pgbouncer's default reset) | refused; set `server_reset_query = 'RESET ALL; DEALLOCATE ALL'` |
+| `DISCARD ALL` (pgbouncer's default reset) | refused; set `server_reset_query = RESET ALL` or `DEALLOCATE ALL` — one statement (note below) |
 | `SHOW <setting>` other than client parameters | refused |
 | `SET GLOBAL`, `ALTER SYSTEM`, `ALTER ROLE … SET` | refused |
 | Query cancel | answers, but the statement runs to its end |
 | MySQL wire: generated id of a non-MySQL table | 0 |
+
+**Note — a pooler's reset query must be one statement.** OtterStax takes one statement per Query message and
+refuses a text holding two (`0A000` `multiple statements in one query are not supported`). pgbouncer sends
+`server_reset_query` as a single Query, so the combined `RESET ALL; DEALLOCATE ALL` an earlier version of this
+guide suggested is refused whole. Pick the one statement your pool needs:
+
+- `server_reset_query = RESET ALL` — client parameters (`application_name`, `client_encoding`, …) go back to the
+  connection's startup values; engine settings (`TimeZone`, `search_path`) go back to the **engine's** default, not
+  the startup's. `search_path` — the session's place, which the startup `database` set — becomes empty, so a short
+  name (`t`, `s.t`) fails until the client sets a place again; a full name (`alias.ns.t`, `local.ns.t`) is
+  unaffected. Prepared statements stay. Use it when clients change settings and write full names.
+- `server_reset_query = DEALLOCATE ALL` — drops the prepared statements; every setting, the place included, stays.
+  Use it when clients prepare statements and rely on the place.
+
+In pgbouncer's transaction pooling the reset query runs only with `server_reset_query_always = 1`.
 
 ## 13. Troubleshooting
 

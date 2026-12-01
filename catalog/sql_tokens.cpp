@@ -28,6 +28,40 @@ namespace otterstax::catalog {
             return sql.size();
         }
 
+
+        // The same scans, but a token left open at end of text is reported (npos) rather than
+        // swallowed: the PostgreSQL empty-query test must not call `'abc` or `/* forgot` empty.
+        std::size_t literal_end_checked(std::string_view sql, std::size_t open, bool escapes) {
+            for (std::size_t i = open + 1; i < sql.size(); ++i) {
+                if (escapes && sql[i] == '\\') {
+                    ++i;
+                } else if (sql[i] == '\'') {
+                    if (i + 1 < sql.size() && sql[i + 1] == '\'') {
+                        ++i;
+                    } else {
+                        return i + 1;
+                    }
+                }
+            }
+            return std::string_view::npos;
+        }
+
+        std::size_t block_comment_end_checked(std::string_view sql, std::size_t open) {
+            int depth = 0;
+            for (std::size_t i = open; i + 1 < sql.size(); ++i) {
+                if (sql[i] == '/' && sql[i + 1] == '*') {
+                    ++depth;
+                    ++i;
+                } else if (sql[i] == '*' && sql[i + 1] == '/') {
+                    ++i;
+                    if (--depth == 0) {
+                        return i + 1;
+                    }
+                }
+            }
+            return std::string_view::npos;
+        }
+
         // The end of a dollar-quoted literal opened at `open` ($tag$), or npos when `$` opens none there ($1).
         std::size_t dollar_end(std::string_view sql, std::size_t open) {
             std::size_t i = open + 1;
@@ -81,6 +115,79 @@ namespace otterstax::catalog {
             }
         }
     } // namespace
+
+    bool lexically_complete(std::string_view sql) {
+        std::size_t i = 0;
+        while (i < sql.size()) {
+            const auto c = static_cast<unsigned char>(sql[i]);
+            if (blank(c)) {
+                ++i;
+            } else if (c == '\'') {
+                const auto end = literal_end_checked(sql, i, false);
+                if (end == std::string_view::npos) {
+                    return false;
+                }
+                i = end;
+            } else if (c == '-' && sql.substr(i, 2) == "--") {
+                const auto eol = sql.find('\n', i);
+                i = eol == std::string_view::npos ? sql.size() : eol + 1;
+            } else if (c == '/' && sql.substr(i, 2) == "/*") {
+                const auto end = block_comment_end_checked(sql, i);
+                if (end == std::string_view::npos) {
+                    return false;
+                }
+                i = end;
+            } else if (c == '$') {
+                const auto end = dollar_end(sql, i);
+                if (end == std::string_view::npos) {
+                    ++i; // $n: the digits follow, never a name
+                    while (i < sql.size() && std::isdigit(static_cast<unsigned char>(sql[i]))) {
+                        ++i;
+                    }
+                } else if (end == sql.size() && sql.back() != '$') {
+                    return false; // an unclosed $tag$… (a closed one ends in its tag's $)
+                } else {
+                    i = end;
+                }
+            } else if (ident_start(c)) {
+                std::size_t end = i;
+                while (end < sql.size() && ident_char(static_cast<unsigned char>(sql[end]))) {
+                    ++end;
+                }
+                const auto word = sql.substr(i, end - i);
+                const bool one_letter = word.size() == 1;
+                const char letter = static_cast<char>(std::tolower(static_cast<unsigned char>(word.front())));
+                if (one_letter && end < sql.size() && sql[end] == '\'') {
+                    const auto close = literal_end_checked(sql, end, letter == 'e');
+                    if (close == std::string_view::npos) {
+                        return false;
+                    }
+                    i = close;
+                } else if (one_letter && letter == 'u' && sql.substr(end, 1) == "&" && end + 1 < sql.size() &&
+                           (sql[end + 1] == '"' || sql[end + 1] == '\'')) {
+                    bool escaped = false;
+                    const auto close = sql[end + 1] == '\'' ? literal_end_checked(sql, end + 1, false)
+                                                            : identifier_end(sql, end + 1, escaped);
+                    if (close == std::string_view::npos) {
+                        return false;
+                    }
+                    i = close;
+                } else {
+                    i = end;
+                }
+            } else if (c == '"') {
+                bool escaped = false;
+                const auto end = identifier_end(sql, i, escaped);
+                if (end == std::string_view::npos) {
+                    return false;
+                }
+                i = end;
+            } else {
+                ++i;
+            }
+        }
+        return true;
+    }
 
     std::vector<sql_token_t> engine_tokens(std::string_view sql) {
         std::vector<sql_token_t> tokens;

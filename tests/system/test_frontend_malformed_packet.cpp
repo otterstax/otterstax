@@ -1099,6 +1099,15 @@ TEST_CASE("pg empty query: empty, whitespace, comments and ; answer EmptyQueryRe
         pg_expect_ready_for_query(client, 'I');
     }
 
+    SECTION("an open literal, comment or quoted identifier is a syntax error, not empty") {
+        for (const std::string& text : {std::string{"/* forgot"}, std::string{"'abc"}, std::string{"\"abc"}}) {
+            INFO("simple query [" << text << "]");
+            client.write(pg_frame('Q', cstr(text)));
+            REQUIRE(pg_read_message(client).type == 'E');
+            pg_expect_ready_for_query(client, 'I');
+        }
+    }
+
     pg_expect_query_served(client);
     raw_client next(server.local_port());
     pg_startup(next);

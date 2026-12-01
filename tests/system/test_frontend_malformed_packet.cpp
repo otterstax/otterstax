@@ -1030,3 +1030,77 @@ TEST_CASE("malformed packet: postgres RowDescription of an executed column witho
     pg_expect_query_served(client);
     server.stop();
 }
+
+// B7: a text that holds no statement answers EmptyQueryResponse, never the engine's parse error.
+TEST_CASE("pg empty query: empty, whitespace, comments and ; answer EmptyQueryResponse on both protocols") {
+    otterstax::test::session_stack_owner owner("/tmp/otterstax_frontend_pg_empty_query");
+    frontend::postgres::postgres_server server(make_config<frontend::postgres::postgres_server>(owner.stack()));
+    server.start();
+
+    raw_client client(server.local_port());
+    pg_startup(client);
+
+    client.write(pg_frame('Q', {0x00})); // the empty text, NUL-terminated
+    REQUIRE(pg_read_message(client).type == 'I');
+    pg_expect_ready_for_query(client, 'I');
+    for (const std::string& text : {std::string{" "}, std::string{"-- c\n"}, std::string{";"}, std::string{" ; ; "}}) {
+        INFO("simple query [" << text << "]");
+        client.write(pg_frame('Q', cstr(text)));
+        REQUIRE(pg_read_message(client).type == 'I'); // EmptyQueryResponse
+        pg_expect_ready_for_query(client, 'I');
+    }
+    pg_expect_query_served(client);
+
+    SECTION("inside a block the status is unchanged") {
+        client.write(pg_frame('Q', cstr("BEGIN")));
+        REQUIRE(pg_read_message(client).type == 'C');
+        pg_expect_ready_for_query(client, 'T');
+        client.write(pg_frame('Q', cstr(";")));
+        REQUIRE(pg_read_message(client).type == 'I');
+        pg_expect_ready_for_query(client, 'T');
+        client.write(pg_frame('Q', cstr("ROLLBACK")));
+        REQUIRE(pg_read_message(client).type == 'C');
+        pg_expect_ready_for_query(client, 'I');
+    }
+
+    SECTION("extended protocol: ParseComplete, NoData, EmptyQueryResponse") {
+        auto parse = parse_body("", "", {});
+        client.write(concat({pg_frame('P', parse), pg_frame('D', {'S', 0x00}), pg_frame('S', {})}));
+        REQUIRE(pg_read_message(client).type == '1'); // ParseComplete
+        REQUIRE(pg_read_message(client).type == 't'); // ParameterDescription
+        REQUIRE(pg_read_message(client).type == 'n'); // NoData
+        pg_expect_ready_for_query(client, 'I');
+    }
+
+    SECTION("extended protocol: Bind then Execute answers EmptyQueryResponse") {
+        auto parse = parse_body("", ";", {});
+        auto bind = concat({cstr(""), cstr("")});
+        append_be(bind, 0, 2); // no parameter format codes
+        append_be(bind, 0, 2); // no parameters
+        append_be(bind, 0, 2); // no result format codes
+        client.write(concat({pg_frame('P', parse), pg_frame('B', bind), pg_frame('E', {0, 0, 0, 0, 0}), pg_frame('S', {})}));
+        REQUIRE(pg_read_message(client).type == '1'); // ParseComplete
+        REQUIRE(pg_read_message(client).type == '2'); // BindComplete
+        auto msg = pg_read_message(client);
+        if (msg.type == 'E') {
+            std::string dbg;
+            for (std::size_t i = 0; i + 1 < msg.payload.size(); ++i) {
+                if (msg.payload[i] == 'M') {
+                    std::size_t j = i + 1;
+                    while (j < msg.payload.size() && msg.payload[j] != 0) {
+                        dbg += static_cast<char>(msg.payload[j++]);
+                    }
+                    break;
+                }
+            }
+            INFO(dbg);
+        }
+        REQUIRE(msg.type == 'I'); // EmptyQueryResponse
+        pg_expect_ready_for_query(client, 'I');
+    }
+
+    pg_expect_query_served(client);
+    raw_client next(server.local_port());
+    pg_startup(next);
+    server.stop();
+}

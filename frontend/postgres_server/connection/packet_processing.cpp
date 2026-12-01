@@ -1014,7 +1014,10 @@ namespace frontend::postgres {
 
             id = session_->next_statement();
             setting = protocol_setting_statement(resource_, query);
-            if (auto deallocate = deallocate_statement(resource_, query)) {
+            if (is_empty_statement(query)) {
+                kept.emplace(resource_, id, query, types::complex_logical_type{}, T_Invalid);
+                kept->empty_statement = true;
+            } else if (auto deallocate = deallocate_statement(resource_, query)) {
                 kept.emplace(resource_, id, query, types::complex_logical_type{}, T_DeallocateStmt);
                 kept->deallocate = std::move(*deallocate);
             } else if (setting && !setting->all) {
@@ -1460,6 +1463,11 @@ namespace frontend::postgres {
 
         auto& portal = it->second;
         const auto& run = portal.run;
+        if (run.empty_statement || is_empty_statement(run.sql)) {
+            portal.done = true;
+            send_packet(build_empty_query_response(writer_));
+            co_return;
+        }
         if (run.deallocate) {
             // run_deallocate may drop statements, never the portal this runs.
             const bool all = !run.deallocate->name.has_value();

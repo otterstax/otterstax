@@ -1,0 +1,9 @@
+version: 2
+models:
+  - name: stg_orders
+    columns:
+      - { name: order_id, tests: [unique, not_null] }
+      - { name: status, tests: [{ accepted_values: { values: ['paid', 'pending', 'refunded', 'cancelled', 'shipped'] } }] }
+      - { name: customer_id, tests: [{ relationships: { to: "source('shop', 'customers')", field: customer_id } }] }
+  - name: revenue_by_country
+    columns: [{ name: country, tests: [unique, not_null] }]

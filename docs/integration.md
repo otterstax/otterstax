@@ -237,8 +237,26 @@ model to one of them; relations stay within one side, and an application joins a
 | `transaction already wrote to connection …` | two backends written in one transaction | one backend per transaction |
 | `connection "<alias>" is unreachable` | backend down; retried after 10 s | check the backend |
 
-## 14. Examples
+## 14. dbt
 
-[`examples/integration/`](../examples/integration/CLAUDE.md): Django and SQLAlchemy code following
-this guide, and `examples/integration/python_orm/`, a runnable SQLAlchemy script and Django app over the quick start's
-four backends that reports each step `OK`, `FAIL` or `REFUSED`.
+A dbt project connects over the PostgreSQL wire with `dbname: local`; a source's `database` is a
+connection alias and its `schema` a namespace. Stock dbt-postgres fails before the first model
+(`pg_tables`, `ALTER … RENAME`, `TRUNCATE`, the test wrapper), so use the `dbt_otterstax` package:
+`examples/integration/dbt/example_project/packages.yml` (`- local: ../dbt_otterstax`), a `dispatch` block in `examples/integration/dbt/example_project/dbt_project.yml`
+(`search_order: ['<project>', 'dbt_otterstax', 'dbt']`), and a shim file declaring the `view`,
+`table` and `incremental` materializations against the package's macros (dbt ≥ 1.8 ignores a
+package's override of a built-in materialization). The full instructions and the support matrix are
+in [`examples/integration/dbt/dbt_otterstax/README.md`](../examples/integration/dbt/dbt_otterstax/README.md).
+
+| Works with the package | Refused by the engine (needs the upstream work) |
+|---|---|
+| connect, relation cache, `view`, `table` (cross-backend joins), `incremental` append / delete+insert / merge, `dbt test`, `dbt seed` | `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE`, `COMMENT ON`, `\|\|` / `concat` / `md5`, a view body with a sub-query, `dbt docs generate` |
+
+`examples/integration/dbt/run_dbt_suite.sh` runs the example project against the quick-start stack
+(`dbt build` twice, the failing-test negative check, `--full-refresh`).
+
+## 15. Examples
+
+[`examples/integration/`](../examples/integration/CLAUDE.md): Django, SQLAlchemy and dbt code
+following this guide, and `examples/integration/python_orm/`, a runnable SQLAlchemy script and Django
+app over the quick start's four backends that reports each step `OK`, `FAIL` or `REFUSED`.

@@ -64,6 +64,9 @@ namespace frontend::postgres {
     // A text that holds no statement: no token at all, or only `;` punctuation (PostgreSQL's
     // empty query, and what a JDBC isValid() probe sends).
     bool postgres_connection::is_empty_statement(std::string_view sql) {
+        if (!otterstax::catalog::lexically_complete(sql)) {
+            return false; // an open literal / comment / identifier is a syntax error, not empty
+        }
         const auto tokens = otterstax::catalog::engine_tokens(sql);
         for (const auto& token : tokens) {
             if (token.kind != otterstax::catalog::sql_token_t::kind_t::punct || sql[token.begin] != ';') {

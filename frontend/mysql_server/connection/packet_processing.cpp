@@ -24,7 +24,15 @@ namespace {
     // A top-level SELECT with no LIMIT of its own (the statement SQL_SELECT_LIMIT caps).
     bool top_level_select_without_limit(std::string_view sql) {
         const auto tokens = otterstax::catalog::engine_tokens(sql);
-        bool first = true;
+        std::size_t query_depth = 0;
+        for (const auto& token : tokens) {
+            if (token.kind == otterstax::catalog::sql_token_t::kind_t::punct && sql[token.begin] == '(') {
+                ++query_depth;
+            } else {
+                break;
+            }
+        }
+        bool saw_select = false;
         int depth = 0;
         for (const auto& token : tokens) {
             if (token.kind == otterstax::catalog::sql_token_t::kind_t::punct) {
@@ -36,20 +44,25 @@ namespace {
                 }
                 continue;
             }
-            if (first) {
-                if (token.kind != otterstax::catalog::sql_token_t::kind_t::word ||
-                    !otterstax::catalog::word_is(sql, token, "select")) {
-                    return false;
-                }
-                first = false;
+            if (depth < static_cast<int>(query_depth)) {
+                break;
+            }
+            if (depth != static_cast<int>(query_depth)) {
                 continue;
             }
-            if (depth == 0 && token.kind == otterstax::catalog::sql_token_t::kind_t::word &&
+            if (!saw_select) {
+                if (token.kind == otterstax::catalog::sql_token_t::kind_t::word &&
+                    otterstax::catalog::word_is(sql, token, "select")) {
+                    saw_select = true;
+                }
+                continue;
+            }
+            if (token.kind == otterstax::catalog::sql_token_t::kind_t::word &&
                 otterstax::catalog::word_is(sql, token, "limit")) {
                 return false;
             }
         }
-        return !first;
+        return saw_select;
     }
 } // namespace
 
@@ -211,6 +224,7 @@ namespace frontend::mysql {
                 otterstax::session::statement_id_t stmt_session{};
                 std::optional<protocol_statement_t> protocol;
                 std::pmr::vector<components::vector::vector_t> param_values(resource_);
+                bool apply_select_limit = false;
                 {
                     OTX_ZONE_N("mysql::handle_command::stmt_execute");
                     packet_reader reader(std::move(payload));
@@ -249,8 +263,14 @@ namespace frontend::mysql {
                     }
                     stmt_session = it_stmt->second.stmt_session;
                     protocol = it_stmt->second.protocol;
+                    apply_select_limit =
+                        !protocol && sql_select_limit_.has_value() &&
+                        top_level_select_without_limit(it_stmt->second.sql);
                 }
-                co_await handle_execute_stmt(stmt_session, std::move(protocol), std::move(param_values));
+                co_await handle_execute_stmt(stmt_session,
+                                             std::move(protocol),
+                                             std::move(param_values),
+                                             apply_select_limit);
                 break;
             }
             case COM_STMT_CLOSE: {
@@ -964,6 +984,7 @@ namespace frontend::mysql {
         session_future fut;
         otterstax::session::statement_id_t id{};
         uint32_t written_placeholders = 0; // the `?` the client binds
+        std::string prepared_sql;
         {
             OTX_ZONE_N("mysql::handle_prepared_stmt");
             // What drivers prepare on their own (SELECT @@x, SET @@x = ?) never
@@ -996,6 +1017,7 @@ namespace frontend::mysql {
                 co_return;
             }
             written_placeholders = rewritten.placeholders;
+            prepared_sql = rewritten.sql;
             id = session_->next_statement();
             // a query session schedules itself: needs_sched is always false
             [[maybe_unused]] auto [needs_sched, sent] =
@@ -1063,6 +1085,7 @@ namespace frontend::mysql {
             // parameter types: the engine type of every `$n` a decimal bind
             // reads.
             prepared_stmt_meta meta(resource_, id, result.parameter_count);
+            meta.sql = prepared_sql;
             meta.engine_types = std::move(result.engine_types);
             statement_id_map_.emplace(next_statement_id_++, std::move(meta));
 
@@ -1464,7 +1487,8 @@ namespace frontend::mysql {
     boost::asio::awaitable<void>
     mysql_connection::handle_execute_stmt(otterstax::session::statement_id_t stmt_session,
                                           std::optional<protocol_statement_t> protocol,
-                                          std::pmr::vector<components::vector::vector_t> param_values) {
+                                          std::pmr::vector<components::vector::vector_t> param_values,
+                                          bool apply_select_limit) {
         if (protocol) {
             co_await execute_protocol_statement(std::move(*protocol));
             co_return;
@@ -1509,9 +1533,18 @@ namespace frontend::mysql {
             mysql_resultset result(writer_, result_encoding::BINARY);
             result.set_time_zone(session_time_zone());
             result.add_chunk_columns(sdata_result.chunks.front());
+            const uint64_t cap = sql_select_limit_.value_or(UINT64_MAX);
+            uint64_t added = 0;
             for (auto& ch : sdata_result.chunks) {
                 for (size_t i = 0; i < ch.size(); ++i) {
+                    if (apply_select_limit && added >= cap) {
+                        break;
+                    }
                     result.add_row(ch, i);
+                    ++added;
+                }
+                if (apply_select_limit && added >= cap) {
+                    break;
                 }
             }
 

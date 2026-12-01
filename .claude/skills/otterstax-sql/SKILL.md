@@ -166,7 +166,8 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | Arithmetic expression | `<col> * <n>`, etc. | ✅ |
 | `LIMIT` | `LIMIT <n>` (pushed down on a single-backend query) | ✅ |
 | `CASE` inside an aggregate / `FILTER` | `SUM(CASE WHEN <pred> THEN <e> ELSE 0 END)`, `COUNT(*) FILTER (WHERE <pred>)` | ✅ pushed down as one statement |
-| Return a date/time column | selecting a `date` / `time` / `timestamp` / `datetime` column, local or remote | ✅ the engine's temporal types, sent as PostgreSQL's own |
+| Window function (`OVER`, `WINDOW`) | `rank() OVER (...)`, `row_number() OVER (...)`, `sum(x) OVER (...)` | ❌ `window function OVER is not supported yet: <name>(...) would have been computed as a plain aggregate` (not pushed; the engine has no window operator) |
+| Ordered aggregate (`WITHIN GROUP`, `ORDER BY` inside an aggregate) | `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`, `sum(x ORDER BY y)` | ❌ `aggregate ORDER BY / WITHIN GROUP is not supported yet: the ordering would have been dropped` || Return a date/time column | selecting a `date` / `time` / `timestamp` / `datetime` column, local or remote | ✅ the engine's temporal types, sent as PostgreSQL's own |
 | Return an `uhugeint` column | selecting a column of that type | ❌ refused `column '<col>' has type UHUGEINT (…), which the PostgreSQL wire cannot encode in text format`; leave the column out (Rule 2) |
 
 ### Types: ENUM / STRUCT / composite

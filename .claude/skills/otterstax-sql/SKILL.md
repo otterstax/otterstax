@@ -95,8 +95,8 @@ Example, from the quick start stack: `sales.ops.orders` (MariaDB, database `ops`
 (ClickHouse). Find quick start names in `examples/quick_start/README.md`. For
 another deployment, get the connection aliases and namespaces from its config.
 `federation.public.remote_names` records original remote spellings, including
-table entries with `attoid = 0`. On rc-7, querying `information_schema.tables`
-on this stack returns a missing-relation error.
+table entries with `attoid = 0`. `information_schema.tables` answers on this
+stack (main's and every local database's views are registered at startup).
 
 An unresolved two- or three-part relation can return `42601` on the PostgreSQL
 wire with a message such as `relation "nope.x" does not exist`. An invalid
@@ -165,7 +165,7 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | `DISTINCT` | `SELECT DISTINCT ...` | ✅ |
 | Arithmetic expression | `<col> * <n>`, etc. | ✅ |
 | `LIMIT` | `LIMIT <n>` (pushed down on a single-backend query) | ✅ |
-| `CASE` inside an aggregate / `FILTER` | `SUM(CASE WHEN <pred> THEN <e> ELSE 0 END)`, `COUNT(*) FILTER (WHERE <pred>)` | ✅ pushed down as one statement |
+| `CASE` inside an aggregate | `SUM(CASE WHEN <pred> THEN <e> ELSE 0 END)` | ⚠️ engine path only |
 | Return a date/time column | selecting a `date` / `time` / `timestamp` / `datetime` column, local or remote | ✅ the engine's temporal types, sent as PostgreSQL's own |
 | Return an `uhugeint` column | selecting a column of that type | ❌ refused `column '<col>' has type UHUGEINT (…), which the PostgreSQL wire cannot encode in text format`; leave the column out (Rule 2) |
 
@@ -190,6 +190,11 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | Create ENUM type | `CREATE TYPE <name> AS ENUM(...)` | ✅ |
 | Create composite/STRUCT type | `CREATE TYPE <name> AS (<field> <type>, ...)` | ✅ |
 | Create table (scalar + custom types) | `CREATE TABLE <tbl> (<col> <type>, ...)` | ✅ |
+| Create or replace a view | `CREATE OR REPLACE VIEW <v> AS <select>` | ✅ a dbt `view` model |
+| `CREATE TABLE AS` | `CREATE TABLE <t> AS <select>` | ❌ `CREATE TABLE AS is not supported yet (#675)`; use `CREATE TABLE` + `INSERT … SELECT` (dbt's `table` materialization) |
+| Rename a table or view | `ALTER TABLE <t> RENAME TO <name>` | ❌ `... RENAME TO ... is not implemented`; `CREATE OR REPLACE VIEW` / drop + create |
+| `MERGE` | `MERGE INTO ...` | ❌ `syntax error at or near "merge"`; delete+insert on the key |
+| `TRUNCATE` | `TRUNCATE TABLE <t>` | ❌ `TRUNCATE is not supported`; `DELETE FROM <t>` |
 | Create / drop a remote table | `CREATE TABLE <alias>.<ns>.<tbl> (...)` / `DROP TABLE <alias>.<ns>.<tbl>` | ⚠️ runs on the backend in autocommit. If the connection has `table:` set, use its configured target |
 | Create index | `CREATE INDEX <ix> ON <tbl> (<col>)` — on a local table | ✅ |
 | Create index on a **remote** table | `CREATE INDEX <ix> ON <alias>.<ns>.<tbl> (<col>)` | ❌ refused `unimplemented_yet` (`indexes and constraints are not kept`): the engine keeps no index of a connection's table |
@@ -220,7 +225,6 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | ClickHouse write inside a block | an INSERT / UPDATE / DELETE of a ClickHouse table between `BEGIN` and `COMMIT` | ❌ refused `unimplemented_yet` (ClickHouse has no transactions; autocommit writes work) |
 | Engine session settings | `SET` / `RESET` / `SHOW` of `timezone`, `autocommit`, `search_path` | ✅ |
 | Client parameters | `SET` / `RESET` / `SHOW` of `application_name`, `extra_float_digits`, `idle_session_timeout` — kept by the PostgreSQL frontend | ✅ |
-| Tolerated parameters | `SET` / `RESET` / `SHOW` of `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` — kept by the frontend, never sent to the engine | ✅ accepted; `statement_timeout` is **not enforced** |
 | Client encoding | `SET` / `RESET` / `SHOW` of `client_encoding` | ⚠️ Accepts `UTF8` and `SQL_ASCII` (including aliases such as `UNICODE` for UTF8), with no transcoding. Other encodings such as `LATIN1` return `22023`, including at connect. |
 | Fixed protocol parameters | `SET` / `RESET` / `SHOW` of `DateStyle` (`ISO, MDY`), `IntervalStyle` (`postgres`), `standard_conforming_strings` (`on`) | ⚠️ the frontend returns the fixed value for `SHOW` and refuses attempts to set a different value |
 | Server facts | `SHOW server_version`, `SHOW TRANSACTION ISOLATION LEVEL`, `SHOW max_identifier_length` | ✅ the frontend returns its advertised values |

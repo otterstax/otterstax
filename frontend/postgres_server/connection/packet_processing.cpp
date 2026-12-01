@@ -1593,7 +1593,7 @@ namespace frontend::postgres {
 
         auto& portal = it->second;
         const auto& run = portal.run;
-        if (run.empty_statement || is_empty_statement(run.sql)) {
+        if (run.empty_statement) {
             portal.done = true;
             send_packet(build_empty_query_response(writer_));
             co_return;

@@ -162,6 +162,7 @@ run_test "Kafka Continuous STREAM (PostgreSQL wire)" "test_kafka_stream.py"
 run_test "Kafka STREAM Exactly-Once (PostgreSQL wire)" "test_kafka_exactly_once.py"
 run_test "Kafka STREAM Write / INSERT VALUES (PostgreSQL wire)" "test_kafka_stream_write.py"
 run_test "Semantic-layer connect (PostgreSQL wire)" "test_semantic_layer_connect.py"
+run_test "information_schema (both wires)" "test_information_schema.py"
 # NB: test_kafka_crash_recovery.py is deliberately NOT here — it is native-only
 # (owns the server via Popen kill/restart). Its docker/CI variant is a separate task.
 

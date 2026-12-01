@@ -128,6 +128,7 @@ services:
         # dependencies instrumented too (asan-deps.profile)
         ENABLE_ASAN: ${ENABLE_ASAN:-OFF}
         ASAN_DEPS: ${ASAN_DEPS:-false}
+        TSAN_DEPS: ${TSAN_DEPS:-false}
     container_name: test_otterstax_app
     depends_on:
       mariadb1:

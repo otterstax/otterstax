@@ -3303,3 +3303,31 @@ TEST_CASE("characterization: a CASE whose condition the dialect cannot say is re
     CHECK(outcome.stage == stage_t::generate_refused);
     CHECK(outcome.code == core::error_code_t::unimplemented_yet);
 }
+
+TEST_CASE("characterization: concat and md5 per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(
+        parser,
+        "SELECT note || 'x' FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT CONCAT(`note`, 'x') FROM `bill`.`orders`;"),
+         sql_is("SELECT (\"note\" || 'x') FROM \"schema\".\"orders\";"),
+         sql_is("SELECT concat(`note`, 'x') FROM `bill`.`orders`;")},
+        resource);
+    check_dialects(
+        parser,
+        "SELECT concat(note, 'x') FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT CONCAT_WS('', `note`, 'x') AS `concat` FROM `bill`.`orders`;"),
+         sql_is("SELECT concat(\"note\", 'x') AS \"concat\" FROM \"schema\".\"orders\";"),
+         sql_is("SELECT concat(ifNull(toString(`note`), ''), ifNull(toString('x'), '')) AS `concat` FROM `bill`.`orders`;")},
+        resource);
+    check_dialects(
+        parser,
+        "SELECT md5(note) FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT MD5(`note`) AS `md5` FROM `bill`.`orders`;"),
+         sql_is("SELECT md5(\"note\") AS \"md5\" FROM \"schema\".\"orders\";"),
+         sql_is("SELECT lower(hex(MD5(`note`))) AS `md5` FROM `bill`.`orders`;")},
+        resource);
+}

@@ -1432,6 +1432,55 @@ namespace {
             write_like(stream, call, ctx);
             return;
         }
+        if (name == components::compute::concat_op_name) {
+            // `a || b`: NULL when either side is NULL. MySQL's `||` is OR, so it must be CONCAT.
+            if (pg) {
+                write_infix(stream, args, " || ", ctx);
+            } else {
+                write_named_call(stream, ch ? "concat" : "CONCAT", args, 2, ctx);
+            }
+            return;
+        }
+        if (name == components::compute::concat_name) {
+            // concat(): NULL arguments skipped. MySQL's CONCAT returns NULL on any NULL, so CONCAT_WS.
+            if (pg) {
+                write_named_call(stream, "concat", args, static_cast<std::size_t>(args.size()), ctx);
+            } else if (ch) {
+                stream << "concat(";
+                for (std::size_t i = 0; i < args.size(); ++i) {
+                    if (i) {
+                        stream << ", ";
+                    }
+                    stream << "ifNull(toString(";
+                    write_operand(stream, args[i], ctx);
+                    stream << "), '')";
+                }
+                stream << ")";
+            } else {
+                stream << "CONCAT_WS(''";
+                for (const auto& arg : args) {
+                    stream << ", ";
+                    write_operand(stream, arg, ctx);
+                }
+                stream << ")";
+            }
+            return;
+        }
+        if (name == components::compute::md5_name) {
+            // ClickHouse's MD5 returns 16 raw bytes; PostgreSQL / MySQL answer 32 lower-case hex digits.
+            if (ch) {
+                stream << "lower(hex(MD5(";
+                if (args.size() == 1) {
+                    write_operand(stream, args.front(), ctx);
+                } else {
+                    ctx.fail_clause(core::error_code_t::invalid_parameter, " md5 takes one argument");
+                }
+                stream << ")))";
+            } else {
+                write_named_call(stream, pg ? "md5" : "MD5", args, 1, ctx);
+            }
+            return;
+        }
         if (name == "pow") {
             if (pg) {
                 write_infix(stream, args, " ^ ", ctx);

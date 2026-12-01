@@ -1407,3 +1407,71 @@ TEST_CASE("pg binary DataRow: a DECIMAL cell is numeric_send") {
     CHECK(row.read_int32() == 7);
     CHECK(row.remaining() == 0);
 }
+
+TEST_CASE("pg tolerated parameters: the table and its lookup") {
+    REQUIRE(tolerated_parameters().size() == tolerated_parameter_count);
+    REQUIRE(find_tolerated_parameter("statement_timeout").has_value());
+    REQUIRE(find_tolerated_parameter("Statement_Timeout") == find_tolerated_parameter("statement_timeout"));
+    CHECK(tolerated_parameters()[*find_tolerated_parameter("lock_timeout")].name == "lock_timeout");
+    CHECK(find_tolerated_parameter("idle_in_transaction_session_timeout").has_value());
+    CHECK_FALSE(find_tolerated_parameter("no_such_parameter").has_value());
+    CHECK_FALSE(find_tolerated_parameter("role").has_value());
+    CHECK_FALSE(find_tolerated_parameter("session_authorization").has_value());
+}
+
+TEST_CASE("pg tolerated parameters: a milliseconds value is read and shown as PostgreSQL does") {
+    const auto& statement_timeout = tolerated_parameters()[*find_tolerated_parameter("statement_timeout")];
+    CHECK(tolerated_value(statement_timeout, "5s").ok);
+    CHECK(tolerated_value(statement_timeout, "5s").text == "5s");
+    CHECK(tolerated_value(statement_timeout, "5000").text == "5s");
+    CHECK(tolerated_value(statement_timeout, "90000").text == "90s");
+    CHECK(tolerated_value(statement_timeout, "0").text == "0");
+    CHECK(tolerated_value(statement_timeout, "1500ms").text == "1500ms");
+    auto refused = tolerated_value(statement_timeout, "soon");
+    CHECK_FALSE(refused.ok);
+    CHECK(refused.text == "invalid value for parameter \"statement_timeout\": \"soon\"");
+    auto negative = tolerated_value(statement_timeout, "-1");
+    CHECK_FALSE(negative.ok);
+    CHECK(negative.text.find("is outside the valid range for parameter \"statement_timeout\"") != std::string::npos);
+}
+
+TEST_CASE("pg tolerated parameters: idle_session_timeout keeps its own words") {
+    auto parsed = parse_idle_session_timeout("soon");
+    REQUIRE(std::holds_alternative<std::string>(parsed));
+    CHECK(std::get<std::string>(parsed) == "invalid value for parameter \"idle_session_timeout\": \"soon\"");
+}
+
+TEST_CASE("pg tolerated parameters: SET RESET and SHOW are the frontend's") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto set = protocol_setting_statement(&arena, "SET statement_timeout = '5s'");
+    REQUIRE(set.has_value());
+    REQUIRE(set->tolerated.has_value());
+    CHECK(set->parameter == nullptr);
+    CHECK_FALSE(set->client.has_value());
+    CHECK(set->value == std::optional<std::string>{"5s"});
+
+    auto local = protocol_setting_statement(&arena, "SET LOCAL lock_timeout TO 100");
+    REQUIRE(local.has_value());
+    CHECK(local->local);
+    CHECK(local->value == std::optional<std::string>{"100"});
+
+    auto reset = protocol_setting_statement(&arena, "RESET statement_timeout");
+    REQUIRE(reset.has_value());
+    CHECK(reset->reset);
+    CHECK_FALSE(reset->value.has_value());
+
+    auto to_default = protocol_setting_statement(&arena, "SET statement_timeout TO DEFAULT");
+    REQUIRE(to_default.has_value());
+    CHECK_FALSE(to_default->value.has_value());
+
+    auto shown = show_parameter(&arena, "SHOW statement_timeout");
+    REQUIRE(shown.has_value());
+    REQUIRE(shown->tolerated.has_value());
+    CHECK(shown->name == "statement_timeout");
+
+    // The allowlist is not blanket: anything else still goes to the session.
+    CHECK_FALSE(protocol_setting_statement(&arena, "SET no_such_parameter = 1").has_value());
+    CHECK_FALSE(protocol_setting_statement(&arena, "SET role = 'x'").has_value());
+    CHECK_FALSE(protocol_setting_statement(&arena, "SET SESSION AUTHORIZATION 'x'").has_value());
+    CHECK_FALSE(show_parameter(&arena, "SHOW no_such_parameter").has_value());
+}

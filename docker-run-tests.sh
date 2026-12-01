@@ -258,6 +258,11 @@ fi
 if [ "${ENABLE_ASAN:-OFF}" = "ON" ]; then
     export ENABLE_ASAN ASAN_DEPS=true
 fi
+# TSAN_DEPS=true rebuilds the atomics-using packages (otterbrix, actor-zeta, librdkafka, gRPC, abseil,
+# protobuf, re2) with -fsanitize=thread; like ASAN_DEPS it always goes with its variant.
+if [ "${ENABLE_TSAN:-OFF}" = "ON" ]; then
+    export ENABLE_TSAN TSAN_DEPS=true
+fi
 
 # CI path: the Spark client matrix image (Dockerfile.spark-test) is pre-built
 # by the workflow and its tag passed in SPARK_CLIENT_IMAGE.
@@ -265,6 +270,17 @@ SPARK_CLIENT_BUILD="test-spark-client"
 if [ -n "${SPARK_CLIENT_IMAGE}" ]; then
     echo "ℹ️  SPARK_CLIENT_IMAGE=${SPARK_CLIENT_IMAGE} set; skipping test-spark-client build"
     SPARK_CLIENT_BUILD=""
+fi
+
+# A sanitizer run needs its own instrumented dependency image: a caller's DEPS_IMAGE that is not of that
+# variant would silently build the test image over uninstrumented dependencies.
+if [ "${ENABLE_ASAN:-OFF}" = "ON" ] && [ -n "${DEPS_IMAGE:-}" ] && [[ "${DEPS_IMAGE}" != *-asan* ]]; then
+    echo "❌ ENABLE_ASAN=ON but DEPS_IMAGE=${DEPS_IMAGE} is not an ASAN dependency image (-asan)" >&2
+    exit 1
+fi
+if [ "${ENABLE_TSAN:-OFF}" = "ON" ] && [ -n "${DEPS_IMAGE:-}" ] && [[ "${DEPS_IMAGE}" != *-tsan* ]]; then
+    echo "❌ ENABLE_TSAN=ON but DEPS_IMAGE=${DEPS_IMAGE} is not a TSAN dependency image (-tsan)" >&2
+    exit 1
 fi
 
 if [ -n "${IMAGE_TAG}" ]; then
@@ -277,6 +293,7 @@ else
     # or built here once when the registry has none for this platform.
     _deps_variant=release
     [ "${ENABLE_ASAN:-OFF}" = "ON" ] && _deps_variant=asan
+    [ "${ENABLE_TSAN:-OFF}" = "ON" ] && _deps_variant=tsan
     DEPS_IMAGE="$("$SCRIPT_DIR/scripts/deps-image.sh" "$_deps_variant")"
     export DEPS_IMAGE
     echo "ℹ️  Dependency image: ${DEPS_IMAGE}"

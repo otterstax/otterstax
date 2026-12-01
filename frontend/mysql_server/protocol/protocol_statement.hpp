@@ -75,6 +75,9 @@ namespace frontend::mysql {
         // that is no integer refuses the statement (ER_WRONG_TYPE_FOR_VAR). Applied once the engine accepted the
         // rest of the statement.
         std::optional<uint64_t> wait_timeout;
+        // SET SQL_SELECT_LIMIT: present when the statement assigns it (an inner nullopt is DEFAULT / the
+        // maximum, no cap), the connection's cap on a top-level SELECT result with no LIMIT of its own.
+        std::optional<std::optional<uint64_t>> sql_select_limit;
     };
 
     // USE <database> [;] — `database` as written (`connection`, `connection.namespace`, `local`,
@@ -193,6 +196,8 @@ namespace frontend::mysql {
         bool autocommit = true;
         std::string time_zone = "SYSTEM";
         std::optional<std::string> database;
+        // The connection's SQL_SELECT_LIMIT: no value means the server's maximum (no cap).
+        std::optional<uint64_t> sql_select_limit;
         // What a new connection's wait_timeout is (@@interactive_timeout: a session sets wait_timeout, which
         // this one is not).
         std::chrono::seconds interactive_timeout{28800};

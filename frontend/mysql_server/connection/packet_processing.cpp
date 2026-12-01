@@ -7,6 +7,7 @@
 
 #include "../../common/utils.hpp"
 #include "utility/tracy_memory_resource.hpp"
+#include "catalog/sql_tokens.hpp"
 #include "utility/tracy_profiler.hpp"
 
 #include <components/casts/kernels/string_cast.hpp>
@@ -19,6 +20,37 @@ namespace {
     constexpr size_t null_bitmap_size(size_t column_count) { return (column_count + 7) / 8; }
 
     namespace decimal_parse = components::casts::kernels::detail;
+
+    // A top-level SELECT with no LIMIT of its own (the statement SQL_SELECT_LIMIT caps).
+    bool top_level_select_without_limit(std::string_view sql) {
+        const auto tokens = otterstax::catalog::engine_tokens(sql);
+        bool first = true;
+        int depth = 0;
+        for (const auto& token : tokens) {
+            if (token.kind == otterstax::catalog::sql_token_t::kind_t::punct) {
+                const char ch = sql[token.begin];
+                if (ch == '(') {
+                    ++depth;
+                } else if (ch == ')' && depth > 0) {
+                    --depth;
+                }
+                continue;
+            }
+            if (first) {
+                if (token.kind != otterstax::catalog::sql_token_t::kind_t::word ||
+                    !otterstax::catalog::word_is(sql, token, "select")) {
+                    return false;
+                }
+                first = false;
+                continue;
+            }
+            if (depth == 0 && token.kind == otterstax::catalog::sql_token_t::kind_t::word &&
+                otterstax::catalog::word_is(sql, token, "limit")) {
+                return false;
+            }
+        }
+        return !first;
+    }
 } // namespace
 
 namespace frontend::mysql {
@@ -427,6 +459,9 @@ namespace frontend::mysql {
                 wait_timeout_ = std::chrono::seconds(*set.wait_timeout);
             }
         }
+        if (set.sql_select_limit) {
+            sql_select_limit_ = *set.sql_select_limit;
+        }
         send_packet(build_ok(writer_, sequence_id_, 0, status_flags()));
     }
 
@@ -765,6 +800,7 @@ namespace frontend::mysql {
                                   .autocommit = autocommit_,
                                   .time_zone = time_zone_,
                                   .database = database_,
+                                  .sql_select_limit = sql_select_limit_,
                                   .interactive_timeout =
                                       std::chrono::duration_cast<std::chrono::seconds>(default_idle_timeout())};
     }
@@ -794,6 +830,7 @@ namespace frontend::mysql {
             co_return;
         }
         session_future fut;
+        bool apply_select_limit = false;
         {
             OTX_ZONE_N("mysql::handle_query");
             // A SELECT mixing system variables / session functions with what the engine evaluates.
@@ -810,6 +847,7 @@ namespace frontend::mysql {
                 co_return;
             }
             auto engine_text = std::move(std::get<engine_text_t>(translated).sql);
+            apply_select_limit = sql_select_limit_.has_value() && top_level_select_without_limit(engine_text);
             // Nothing but comments (or an executable comment for a newer server).
             if (engine_text.find_first_not_of(" \t\r\n\f\v") == std::string::npos) {
                 send_error(mysql_error::ER_EMPTY_QUERY, "Query was empty");
@@ -852,9 +890,18 @@ namespace frontend::mysql {
             mysql_resultset result(writer_, result_encoding::TEXT);
             result.set_time_zone(session_time_zone());
             result.add_chunk_columns(sdata_result.chunks.front());
+            const uint64_t cap = sql_select_limit_.value_or(UINT64_MAX);
+            uint64_t added = 0;
             for (auto& ch : sdata_result.chunks) {
                 for (size_t i = 0; i < ch.size(); ++i) {
+                    if (apply_select_limit && added >= cap) {
+                        break;
+                    }
                     result.add_row(ch, i);
+                    ++added;
+                }
+                if (apply_select_limit && added >= cap) {
+                    break;
                 }
             }
 

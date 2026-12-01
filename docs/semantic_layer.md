@@ -33,6 +33,24 @@ A filtered metric over a 1000-row ClickHouse table pulls **4 rows instead of 100
 answers one aggregate statement returning the four channel groups, not the table's rows
 (the evaluation's metric-rows.md).
 
+## Not supported yet
+
+Window functions and ordered aggregates are refused by the engine's transformer before any
+pushdown: `rank()` / `row_number()` / `sum(x) OVER (…)`, a `WINDOW` clause, and
+`percentile_cont(…) WITHIN GROUP (ORDER BY …)` / `sum(x ORDER BY y)` answer the exact refusals
+above. A cumulative or percentile metric therefore needs one of:
+
+- a backend view that computes it (ClickHouse views are discovered on first use; PostgreSQL / MySQL
+  views can be exposed with the connection's `table:` setting), then query the view through
+  OtterStax;
+- a rewrite as `GROUP BY` + a self-join / window-free SQL;
+- waiting for the upstream Tier A batch (single-backend `OVER` carried to one backend) or Tier B
+  (an engine window operator).
+
+CTEs run; `date_trunc` stays in the engine (session zone) and answers correctly. T08 measures which
+tool features' *default* paths emit `OVER` (W3, after the T01 capture); until then the tool impact is
+"likely" for time-series and percentile features.
+
 ## Limits
 
 - **One written backend per transaction.** Reads in a block may span backends; the second write in

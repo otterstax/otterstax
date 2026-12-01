@@ -1177,6 +1177,14 @@ TEST_CASE("mysql protocol: driver compatibility — isolation levels, SQL_SELECT
     CHECK(set_of("SET @@session.sql_select_limit = DEFAULT").sql_select_limit ==
           std::optional<std::optional<uint64_t>>{std::in_place, std::nullopt});
     CHECK(set_of("SET sql_select_limit = 'abc'").refusal->code == mysql_error::ER_WRONG_TYPE_FOR_VAR);
+    CHECK(set_of("SET SQL_SELECT_LIMIT = 000000000000000000005").sql_select_limit ==
+          std::optional<std::optional<uint64_t>>{uint64_t{5}});
+    CHECK(set_of("SET SQL_SELECT_LIMIT = 18446744073709551615").sql_select_limit ==
+          std::optional<std::optional<uint64_t>>{std::numeric_limits<uint64_t>::max()});
+    CHECK(set_of("SET SQL_SELECT_LIMIT = 18446744073709551616").sql_select_limit ==
+          std::optional<std::optional<uint64_t>>{std::in_place, std::nullopt});
+    CHECK(set_of("SET SQL_SELECT_LIMIT = 99999999999999999999").sql_select_limit ==
+          std::optional<std::optional<uint64_t>>{std::in_place, std::nullopt});
     {
         auto* resource = std::pmr::new_delete_resource();
         auto ctx = context();

@@ -49,6 +49,8 @@ namespace frontend::mysql {
             // it for every COM_STMT_EXECUTE until COM_STMT_CLOSE.
             otterstax::session::statement_id_t stmt_session;
             uint32_t parameter_count;
+            // The engine text the prepare stored (`?` already `$n`), for SQL_SELECT_LIMIT.
+            std::pmr::string sql;
             std::pmr::vector<uint16_t> param_wire_types;
             // The prepare's describe of the engine type of every `$n`
             // (`$<i+1>` at i); a decimal bind reads its (p, s) here. Empty for
@@ -217,7 +219,8 @@ namespace frontend::mysql {
         // protocol statement `protocol` (the frontend's answer).
         boost::asio::awaitable<void> handle_execute_stmt(otterstax::session::statement_id_t stmt_session,
                                                          std::optional<protocol_statement_t> protocol,
-                                                         std::pmr::vector<components::vector::vector_t> param_values);
+                                                         std::pmr::vector<components::vector::vector_t> param_values,
+                                                         bool apply_select_limit);
 
         void send_resultset(mysql_resultset&& result);
         void send_error(mysql_error error_code, std::string message);

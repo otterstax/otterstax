@@ -532,6 +532,12 @@ TEST_CASE("mysql protocol over the wire: the MySQL SET forms reach the engine as
     CHECK(query_rows(f.client, "SELECT @@sql_select_limit").rows[0][0] == "2");
     CHECK(query_rows(f.client, "SELECT id FROM wp.t ORDER BY id").rows.size() == 2);
     CHECK(query_rows(f.client, "SELECT id FROM wp.t ORDER BY id LIMIT 3").rows.size() == 3);
+    CHECK(query_rows(f.client, "WITH c AS (SELECT id FROM wp.t) SELECT id FROM c ORDER BY id").rows.size() == 2);
+    CHECK(query_rows(f.client, "(SELECT id FROM wp.t ORDER BY id LIMIT 3)").rows.size() == 3);
+    {
+        const auto stmt = prepare_ok(f.client, "SELECT id FROM wp.t ORDER BY id");
+        CHECK(read_bigint_rows(f.client, execute(f.client, stmt, {})).size() == 2);
+    }
     query_ok(f.client, "SET SQL_SELECT_LIMIT = DEFAULT");
     CHECK(query_rows(f.client, "SELECT @@sql_select_limit").rows[0][0] == "18446744073709551615");
     CHECK(query_rows(f.client, "SELECT id FROM wp.t").rows.size() == 5);

@@ -642,7 +642,20 @@ namespace frontend::mysql {
                     }
                     continue;
                 }
-                set.sql_select_limit = digits.size() > 20 ? std::optional<uint64_t>{} : std::stoull(text);
+                const auto first_digit = digits.find_first_not_of('0');
+                if (first_digit == std::string_view::npos) {
+                    set.sql_select_limit = std::optional<uint64_t>{uint64_t{0}};
+                    continue;
+                }
+                const auto significant = digits.substr(first_digit);
+                uint64_t value = 0;
+                const auto [end, ec] =
+                    std::from_chars(significant.data(), significant.data() + significant.size(), value);
+                if (ec != std::errc{} || end != significant.data() + significant.size()) {
+                    set.sql_select_limit = std::optional<uint64_t>{}; // above UINT64_MAX: no cap
+                } else {
+                    set.sql_select_limit = std::optional<uint64_t>{value};
+                }
             }
             std::erase_if(set.settings, [](const setting_t& setting) { return setting.name == "sql_select_limit"; });
             // wait_timeout is the connection's idle timeout: the frontend's. The last assignment wins.

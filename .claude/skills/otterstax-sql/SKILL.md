@@ -166,7 +166,7 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | `DISTINCT` | `SELECT DISTINCT ...` | ✅ |
 | Arithmetic expression | `<col> * <n>`, etc. | ✅ |
 | `LIMIT` | `LIMIT <n>` (pushed down on a single-backend query) | ✅ |
-| `CASE` inside an aggregate / `FILTER` | `SUM(CASE WHEN <pred> THEN <e> ELSE 0 END)`, `COUNT(*) FILTER (WHERE <pred>)` | ✅ pushed down as one statement |
+| `CASE` inside an aggregate | `SUM(CASE WHEN <pred> THEN <e> ELSE 0 END)` | ⚠️ engine path only |
 | Return a date/time column | selecting a `date` / `time` / `timestamp` / `datetime` column, local or remote | ✅ the engine's temporal types, sent as PostgreSQL's own |
 | Return an `uhugeint` column | selecting a column of that type | ❌ refused `column '<col>' has type UHUGEINT (…), which the PostgreSQL wire cannot encode in text format`; leave the column out (Rule 2) |
 
@@ -193,6 +193,11 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | Create table (scalar + custom types) | `CREATE TABLE <tbl> (<col> <type>, ...)` | ✅ |
 | Load an external table | `CREATE EXTERNAL TABLE <tbl> WITH (location='…' [, format='csv'\|'ndjson'\|'parquet'] [, s3_alias='…'])` — a local file or an `s3://` object. Gzip-compressed CSV/NDJSON is decompressed on the fly (a `.csv.gz` name resolves to CSV); zstd/bzip2/xz/lz4 input is refused with a clear error | ✅ |
 | Reload an external table | `CREATE OR REPLACE EXTERNAL TABLE …` drops the old table and loads the new one in a single transaction; `CREATE EXTERNAL TABLE IF NOT EXISTS …` leaves a table that is already there untouched (nothing read, nothing loaded). The two clauses cannot combine | ✅ |
+| Create or replace a view | `CREATE OR REPLACE VIEW <v> AS <select>` | ✅ a dbt `view` model |
+| `CREATE TABLE AS` | `CREATE TABLE <t> AS <select>` | ❌ `CREATE TABLE AS is not supported yet (#675)`; use `CREATE TABLE` + `INSERT … SELECT` (dbt's `table` materialization) |
+| Rename a table or view | `ALTER TABLE <t> RENAME TO <name>` | ❌ `... RENAME TO ... is not implemented`; `CREATE OR REPLACE VIEW` / drop + create |
+| `MERGE` | `MERGE INTO ...` | ❌ `syntax error at or near "merge"`; delete+insert on the key |
+| `TRUNCATE` | `TRUNCATE TABLE <t>` | ❌ `TRUNCATE is not supported`; `DELETE FROM <t>` |
 | Create / drop a remote table | `CREATE TABLE <alias>.<ns>.<tbl> (...)` / `DROP TABLE <alias>.<ns>.<tbl>` | ⚠️ runs on the backend in autocommit. If the connection has `table:` set, use its configured target |
 | Create index | `CREATE INDEX <ix> ON <tbl> (<col>)` — on a local table | ✅ |
 | Create index on a **remote** table | `CREATE INDEX <ix> ON <alias>.<ns>.<tbl> (<col>)` | ❌ refused `unimplemented_yet` (`indexes and constraints are not kept`): the engine keeps no index of a connection's table |
@@ -223,7 +228,6 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | ClickHouse write inside a block | an INSERT / UPDATE / DELETE of a ClickHouse table between `BEGIN` and `COMMIT` | ❌ refused `unimplemented_yet` (ClickHouse has no transactions; autocommit writes work) |
 | Engine session settings | `SET` / `RESET` / `SHOW` of `timezone`, `autocommit`, `search_path` | ✅ |
 | Client parameters | `SET` / `RESET` / `SHOW` of `application_name`, `extra_float_digits`, `idle_session_timeout` — kept by the PostgreSQL frontend | ✅ |
-| Tolerated parameters | `SET` / `RESET` / `SHOW` of `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` — kept by the frontend, never sent to the engine | ✅ accepted; `statement_timeout` is **not enforced** |
 | Client encoding | `SET` / `RESET` / `SHOW` of `client_encoding` | ⚠️ Accepts `UTF8` and `SQL_ASCII` (including aliases such as `UNICODE` for UTF8), with no transcoding. Other encodings such as `LATIN1` return `22023`, including at connect. |
 | Fixed protocol parameters | `SET` / `RESET` / `SHOW` of `DateStyle` (`ISO, MDY`), `IntervalStyle` (`postgres`), `standard_conforming_strings` (`on`) | ⚠️ the frontend returns the fixed value for `SHOW` and refuses attempts to set a different value |
 | Server facts | `SHOW server_version`, `SHOW TRANSACTION ISOLATION LEVEL`, `SHOW max_identifier_length` | ✅ the frontend returns its advertised values |

@@ -81,14 +81,12 @@ namespace {
                 }
                 continue;
             }
-            if (depth < static_cast<int>(query_depth)) {
-                break;
-            }
-            if (depth != static_cast<int>(query_depth)) {
-                continue;
+            if (depth > static_cast<int>(query_depth)) {
+                continue; // a sub-query / CTE body: its own LIMIT is not the statement's
             }
             if (!saw_select) {
-                if (token.kind == otterstax::catalog::sql_token_t::kind_t::word &&
+                if (depth == static_cast<int>(query_depth) &&
+                    token.kind == otterstax::catalog::sql_token_t::kind_t::word &&
                     otterstax::catalog::word_is(sql, token, "select")) {
                     saw_select = true;
                 }

@@ -142,6 +142,11 @@ only if registration succeeds, the statement can be rebuilt and the session is
 outside a transaction block. Inside a block a miss may register the table and
 still return an error. Run `ROLLBACK` before retrying the statement.
 
+`(current_schemas(true))[1]` is `pg_catalog` (the engine has no temporary
+schemas); `(current_schemas(false))[1]` is the first existing schema, the
+session's place. Any other subscript is refused
+`current_schemas(...)[n] is not supported yet: only [1]`.
+
 ### SELECT / read
 
 | Feature | Syntax | Status |

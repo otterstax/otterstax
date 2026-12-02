@@ -86,19 +86,6 @@
   {{ return(dbt_otterstax.postgres__get_incremental_delete_insert_sql(arg_dict)) }}
 {% endmacro %}
 
-{# A comparison over an aggregate in the SELECT list ("count(*) != 0 as should_warn") fails in the engine
-   ("unrecognized state in validate_schema"); the same test as CASE WHEN. #}
-{% macro postgres__get_test_sql(main_sql, fail_calc, warn_if, error_if, limit) -%}
-    select
-      {{ fail_calc }} as failures,
-      case when {{ fail_calc }} {{ warn_if }} then true else false end as should_warn,
-      case when {{ fail_calc }} {{ error_if }} then true else false end as should_error
-    from (
-      {{ main_sql }}
-      {{ "limit " ~ limit if limit != none }}
-    ) dbt_internal_test
-{%- endmacro %}
-
 {# TRUNCATE is not supported: a seed reload deletes the rows instead. #}
 {% macro postgres__truncate_relation(relation) -%}
   {% call statement('truncate_relation') -%}

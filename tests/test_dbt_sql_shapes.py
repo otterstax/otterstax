@@ -112,6 +112,19 @@ class DbtShapesTest:
         self.assert_equal(rows[0][1] > 0, True)
         print("  insert select constant + aggregate ✓")
 
+    def test_insert_select_double_to_int_matches_local(self):
+        """A DOUBLE source into an INT target converts once, in the insert, not in conform_to_result."""
+        self.run(f"create table {SCHEMA}.d (v double)")
+        self.run(f"insert into {SCHEMA}.d select budget from {REMOTE_MYSQL}")
+        self.run(f"create table {SCHEMA}.i_remote (v int)")
+        self.run(f"insert into {SCHEMA}.i_remote select budget from {REMOTE_MYSQL}")
+        self.run(f"create table {SCHEMA}.i_local (v int)")
+        self.run(f"insert into {SCHEMA}.i_local select v from {SCHEMA}.d")
+        remote = self.run(f"select v from {SCHEMA}.i_remote order by v", fetch=True)
+        local = self.run(f"select v from {SCHEMA}.i_local order by v", fetch=True)
+        self.assert_equal(remote, local, "remote DOUBLE -> INT differs from the local path")
+        print("  insert select DOUBLE -> INT matches local ✓")
+
     def test_drop_create_rollback_keeps_the_old_table(self):
         self.run(f"create table {SCHEMA}.keep (id bigint)")
         self.run(f"insert into {SCHEMA}.keep values (1)")
@@ -194,6 +207,7 @@ class DbtShapesTest:
             self.test_view_create_or_replace()
             self.test_table_in_one_transaction()
             self.test_insert_select_constant_and_aggregate()
+            self.test_insert_select_double_to_int_matches_local()
             self.test_drop_create_rollback_keeps_the_old_table()
             self.test_temporary_table_and_delete_using()
             self.test_case_when_test_wrapper()

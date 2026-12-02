@@ -5,9 +5,9 @@
 
 The package's macro overrides (examples/integration/dbt/dbt_otterstax/) run these shapes through the
 PostgreSQL wire: the relation-cache query, a view replaced in place, a table built from a remote table
-inside one transaction, an incremental delete+insert, the CASE WHEN test wrapper, a seed truncate
-replaced by DELETE. Each engine gap is pinned as its exact refusal, so the pin fails (and is rewritten
-as a value check) when the engine lands it.
+inside one transaction, an incremental delete+insert, a seed truncate replaced by DELETE. Each engine
+gap is pinned as its exact refusal, so the pin fails (and is rewritten as a value check) when the
+engine lands it.
 """
 
 import argparse
@@ -102,6 +102,16 @@ class DbtShapesTest:
         self.assert_equal(n > 0, True)
         print("  table in one transaction ✓")
 
+    def test_insert_select_constant_and_aggregate(self):
+        """A bare literal and an aggregate from a remote table keep the target column's type."""
+        self.run(f"create table {SCHEMA}.c (k text, n bigint)")
+        self.run(f"insert into {SCHEMA}.c select 'x', count(*) from {REMOTE_MYSQL}")
+        rows = self.run(f"select k, n from {SCHEMA}.c", fetch=True)
+        self.assert_equal(len(rows), 1)
+        self.assert_equal(rows[0][0], "x")
+        self.assert_equal(rows[0][1] > 0, True)
+        print("  insert select constant + aggregate ✓")
+
     def test_drop_create_rollback_keeps_the_old_table(self):
         self.run(f"create table {SCHEMA}.keep (id bigint)")
         self.run(f"insert into {SCHEMA}.keep values (1)")
@@ -169,8 +179,8 @@ class DbtShapesTest:
             f"merge into {SCHEMA}.rename_me using {SCHEMA}.rename_me as s on false when matched then delete",
             'syntax error at or near "merge"')
         self.expect_error(f"truncate table {SCHEMA}.rename_me", "TRUNCATE is not supported")
-        self.expect_error("select 'a' || 'b'", "invalid compare operand")
-        self.expect_error(f"select count(*) != 0 as x from {REMOTE_MYSQL}", "unrecognized state in validate_schema")
+        self.assert_equal(self.run("select 'a' || 'b'", fetch=True)[0][0], "ab")
+        self.assert_equal(self.run(f"select count(*) != 0 as x from {REMOTE_MYSQL}", fetch=True)[0][0], True)
         self.expect_error(
             f"create view {SCHEMA}.vsub as select campaign_id from {REMOTE_MYSQL} "
             f"where campaign_id in (select campaign_id from {REMOTE_MYSQL})",
@@ -183,6 +193,7 @@ class DbtShapesTest:
             self.test_relation_cache_query()
             self.test_view_create_or_replace()
             self.test_table_in_one_transaction()
+            self.test_insert_select_constant_and_aggregate()
             self.test_drop_create_rollback_keeps_the_old_table()
             self.test_temporary_table_and_delete_using()
             self.test_case_when_test_wrapper()

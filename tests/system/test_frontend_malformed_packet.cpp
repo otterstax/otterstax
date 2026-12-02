@@ -1102,12 +1102,20 @@ TEST_CASE("pg empty query: empty, whitespace, comments and ; answer EmptyQueryRe
     }
 
     SECTION("an open literal, comment or quoted identifier is a syntax error, not empty") {
-        for (const std::string& text : {std::string{"/* forgot"}, std::string{"'abc"}, std::string{"\"abc"}}) {
+        for (const std::string& text : {std::string{"/* forgot"}, std::string{"'abc"}, std::string{"\"abc"},
+                                        std::string{"$tag$"}, std::string{"$$abc"}}) {
             INFO("simple query [" << text << "]");
             client.write(pg_frame('Q', cstr(text)));
             REQUIRE(pg_read_message(client).type == 'E');
             pg_expect_ready_for_query(client, 'I');
         }
+    }
+
+    SECTION("extended protocol: an open token fails Parse") {
+        auto parse = parse_body("", "/* forgot", {});
+        client.write(concat({pg_frame('P', parse), pg_frame('S', {})}));
+        REQUIRE(pg_read_message(client).type == 'E');
+        pg_expect_ready_for_query(client, 'I');
     }
 
     pg_expect_query_served(client);

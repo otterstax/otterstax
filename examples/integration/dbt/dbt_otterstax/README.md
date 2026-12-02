@@ -52,7 +52,6 @@ sources:
 | `table` (incl. cross-backend joins) | drop + `CREATE TABLE` + `INSERT … SELECT` in one transaction |
 | `incremental` `append` / `delete+insert` | `INSERT`; `DELETE … USING` then `INSERT` |
 | `incremental` `merge` | delete+insert on the `unique_key` (`merge_update_columns` / `merge_exclude_columns` refused) |
-| `dbt test` | the `CASE WHEN` test wrapper |
 | `dbt seed` (first load / reload) | `INSERT` / `DELETE` |
 
 Verified live on the quick-start stack: `dbt build` 15/15, twice from a clean schema, and

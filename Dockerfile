@@ -99,8 +99,10 @@ FROM ubuntu:22.04 AS runtime
 # libquadmath0: the server links libquadmath.so.0 on amd64 (gcc's __float128
 # runtime), which the conan packages in lib/ do not carry.
 RUN apt update && \
+    extra=""; \
+    if [ "$(dpkg --print-architecture)" = "amd64" ]; then extra="libquadmath0"; fi; \
     DEBIAN_FRONTEND=noninteractive apt install -y --no-install-recommends \
-        ca-certificates tzdata libquadmath0 && \
+        ca-certificates tzdata $extra && \
     apt clean && \
     rm -rf /var/lib/apt/lists/*
 

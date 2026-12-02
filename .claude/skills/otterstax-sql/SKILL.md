@@ -167,6 +167,9 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | Arithmetic expression | `<col> * <n>`, etc. | ✅ |
 | `LIMIT` | `LIMIT <n>` (pushed down on a single-backend query) | ✅ |
 | `CASE` inside an aggregate / `FILTER` | `SUM(CASE WHEN <pred> THEN <e> ELSE 0 END)`, `COUNT(*) FILTER (WHERE <pred>)` | ✅ pushed down as one statement |
+| String concatenation `\|\|` | `a \|\| b` (NULL when either is NULL) | ✅ pushed per dialect (MySQL `CONCAT`, ClickHouse `concat`) |
+| `concat(...)` | `concat(a, b, …)` (NULL arguments skipped) | ✅ 1–100 arguments; numbers / dates formatted as text |
+| `md5(text)` | `md5(x)` → 32 lower-case hex characters | ✅ self-contained; ClickHouse `lower(hex(MD5(x)))` |
 | Window function (`OVER`, `WINDOW`) | `rank() OVER (...)`, `row_number() OVER (...)`, `sum(x) OVER (...)` | ❌ `window function OVER is not supported yet: <name>(...) would have been computed as a plain aggregate` (not pushed; the engine has no window operator) |
 | Ordered aggregate (`WITHIN GROUP`, `ORDER BY` inside an aggregate) | `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)`, `sum(x ORDER BY y)` | ❌ `aggregate ORDER BY / WITHIN GROUP is not supported yet: the ordering would have been dropped` |
 | Return a date/time column | selecting a `date` / `time` / `timestamp` / `datetime` column, local or remote | ✅ the engine's temporal types, sent as PostgreSQL's own |
@@ -256,7 +259,10 @@ Apply these to turn a `⚠️`/`❌` into a `✅`:
    pushed down whole when the backend dialect can express it with the required
    semantics. An expression the dialect cannot express, such as a struct field
    access, can run over a scan when the engine supports that expression.
-   Writes do not fall back (DML rows above).
+   String concatenation (`||`), `concat(...)` and `md5(...)` are pushed per dialect
+   (`concat` on ClickHouse is computed by the engine), so `dbt_utils` surrogate keys and
+   snapshots can use them. A comparison over an aggregate in the SELECT list
+   (`count(*) != 0 AS x`) is supported. Writes do not fall back (DML rows above).
 4. **Prefer `WHERE`-side struct access on remote columns**; for projecting remote
    struct fields, mirror a known-good shape rather than improvising.
 5. **Where a `CAST` runs depends on the backend.** On rc-8, casting the quick start

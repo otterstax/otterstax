@@ -2105,8 +2105,68 @@ namespace {
             ctx.fail_clause(core::error_code_t::invalid_parameter, " CASE has no WHEN");
             return;
         }
-        stream << "CASE";
+        const auto family = [](components::types::logical_type type) {
+            using components::types::logical_type;
+            switch (type) {
+                case logical_type::TEXT:
+                case logical_type::STRING_LITERAL:
+                case logical_type::BLOB:
+                    return 1;
+                case logical_type::TINYINT:
+                case logical_type::UTINYINT:
+                case logical_type::SMALLINT:
+                case logical_type::USMALLINT:
+                case logical_type::INTEGER:
+                case logical_type::UINTEGER:
+                case logical_type::BIGINT:
+                case logical_type::UBIGINT:
+                case logical_type::HUGEINT:
+                case logical_type::UHUGEINT:
+                case logical_type::FLOAT:
+                case logical_type::DOUBLE:
+                case logical_type::DECIMAL:
+                    return 2;
+                case logical_type::DATE:
+                case logical_type::TIME:
+                case logical_type::TIME_TZ:
+                case logical_type::TIMESTAMP:
+                case logical_type::TIMESTAMP_TZ:
+                case logical_type::INTERVAL:
+                    return 3;
+                case logical_type::BOOLEAN:
+                    return 5;
+                default:
+                    return 4;
+            }
+        };
+        std::optional<int> branch_family;
+        auto check_branch = [&](const param_storage& operand) {
+            const auto type = operand_type(operand, ctx);
+            if (!type.has_value() || !stated(*type)) {
+                return;
+            }
+            const int current = family(type->type());
+            if (current == 4) {
+                return;
+            }
+            if (!branch_family.has_value()) {
+                branch_family = current;
+            } else if (*branch_family != current) {
+                ctx.fail_clause(core::error_code_t::unimplemented_yet,
+                                " CASE branches have different type families");
+            }
+        };
         const std::size_t whens = params.size() / 2;
+        for (std::size_t at = 0; at < whens; ++at) {
+            check_branch(params[2 * at + 1]);
+        }
+        if (params.size() % 2 == 1) {
+            check_branch(params.back());
+        }
+        if (ctx.failed()) {
+            return;
+        }
+        stream << "CASE";
         for (std::size_t at = 0; at < whens && !ctx.failed(); ++at) {
             const auto& condition = params[2 * at];
             if (!is_expr(condition) || !as_expr(condition)) {

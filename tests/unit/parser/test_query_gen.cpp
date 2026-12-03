@@ -3494,3 +3494,20 @@ TEST_CASE("characterization: concat and md5 per dialect") {
          sql_is("SELECT lower(hex(MD5(`note`))) AS `md5` FROM `bill`.`orders`;")},
         resource);
 }
+
+TEST_CASE("characterization: a CASE with mixed branch type families stays with the engine") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(parser,
+                   "SELECT CASE WHEN note = 'x' THEN 'big' ELSE 1 END FROM mysql.bill.schema.orders;",
+                   {generate_refuses_everywhere(core::error_code_t::unimplemented_yet,
+                                                "SELECT list CASE branches have different type families")},
+                   resource);
+    check_dialects(parser,
+                   "SELECT CASE WHEN note = 'x' THEN true ELSE 1 END FROM mysql.bill.schema.orders;",
+                   {generate_refuses_everywhere(core::error_code_t::unimplemented_yet,
+                                                "SELECT list CASE branches have different type families")},
+                   resource);
+}

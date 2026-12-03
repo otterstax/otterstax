@@ -172,6 +172,7 @@ session's place. Any other subscript is refused
 | Arithmetic expression | `<col> * <n>`, etc. | ✅ |
 | `LIMIT` | `LIMIT <n>` (pushed down on a single-backend query) | ✅ |
 | `CASE` inside an aggregate / `FILTER` | `SUM(CASE WHEN <pred> THEN <e> ELSE 0 END)`, `COUNT(*) FILTER (WHERE <pred>)` | ✅ pushed down as one statement |
+| Mixed-type `CASE` branches | `CASE WHEN … THEN 'big' ELSE 1 END`; `THEN true ELSE 1` | ❌ refused (`CASE branches have different type families`); PostgreSQL also errors on the text/integer shape. An untyped literal it could convert (`THEN '5' ELSE 1`) is a known limit and also refused |
 | String concatenation `\|\|` | `a \|\| b` (NULL when either is NULL) | ✅ pushed per dialect (MySQL `CONCAT`, ClickHouse `concat`) |
 | `concat(...)` | `concat(a, b, …)` (NULL arguments skipped) | ✅ 1–100 arguments; numbers / dates formatted as text |
 | `md5(text)` | `md5(x)` → 32 lower-case hex characters | ✅ self-contained; ClickHouse `lower(hex(MD5(x)))` |

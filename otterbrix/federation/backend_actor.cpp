@@ -34,14 +34,6 @@ namespace otterstax::federation {
 
         std::string savepoint_name(uint64_t sub_id) { return "s" + std::to_string(sub_id); }
 
-        bool session_is_utc(const components::execution_context_t& ctx) {
-            using namespace core::date;
-            const auto offset = [&](int64_t days) {
-                return ctx.session_tz.offset_at(timestamptz_t{microseconds{days * 86400LL * 1000000LL}}).count();
-            };
-            return offset(9486) == 0 && offset(9303) == 0; // 2025-12-21 and 2025-06-21
-        }
-
         // otterbrix numbers the commands of a transaction block from 1; a statement of its own runs
         // with command 0.
         bool in_block(const components::table::transaction_data& txn) noexcept { return txn.command_id != 0; }

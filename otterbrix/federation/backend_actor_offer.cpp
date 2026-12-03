@@ -95,14 +95,6 @@ namespace otterstax::federation {
 
     } // namespace
 
-    bool session_is_utc(const components::execution_context_t& ctx) {
-        using namespace core::date;
-        const auto offset = [&](int64_t days) {
-            return ctx.session_tz.offset_at(timestamptz_t{microseconds{days * 86400LL * 1000000LL}}).count();
-        };
-        return offset(9486) == 0 && offset(9303) == 0; // 2025-12-21 and 2025-06-21
-    }
-
     core::result_wrapper_t<std::string>
     backend_actor_t::take_sql(const take_t& take,
                               const components::vector::storage_parameters* parameters,

@@ -86,6 +86,17 @@ namespace sql_gen {
 // statement missed.
 namespace otterstax::federation {
 
+    // UTC-equivalence for the pushdown's zone checks: the session zone has offset
+    // zero at both 2025 solstices. A zone with a different historical offset but
+    // the same 2025 offsets is accepted (there is no zone-name accessor yet).
+    inline bool session_is_utc(const components::execution_context_t& ctx) {
+        using namespace core::date;
+        const auto offset = [&](int64_t days) {
+            return ctx.session_tz.offset_at(timestamptz_t{microseconds{days * 86400LL * 1000000LL}}).count();
+        };
+        return offset(9486) == 0 && offset(9303) == 0; // 2025-12-21 and 2025-06-21
+    }
+
     using components::catalog::oid_t;
 
     // The agents (backend_agent.hpp), complete where the actor sends to them.

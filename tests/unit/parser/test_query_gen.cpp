@@ -3386,7 +3386,7 @@ namespace {
                            std::pmr::memory_resource* resource) {
         const std::string sql = "SELECT date_trunc('" + unit +
                                 "', (a::timestamptz AT TIME ZONE 'UTC')) AS d, count(*) "
-                                "FROM mysql.bill.schema.orders GROUP BY 1 ORDER BY 1 LIMIT 5;";
+                                "FROM mysql.bill.schema.orders GROUP BY 1 ORDER BY d LIMIT 5;";
         const auto outcome = time_bucket_outcome(parser,
                                                  sql,
                                                  backend,
@@ -3397,7 +3397,7 @@ namespace {
         CHECK(outcome.stage == stage_t::generated);
         CHECK(outcome.text.find(expected) != std::string::npos);
         CHECK(outcome.text.find("GROUP BY") != std::string::npos);
-        CHECK(outcome.text.find("ORDER BY 1") != std::string::npos);
+        CHECK(outcome.text.find("ORDER BY") != std::string::npos);
         CHECK(outcome.text.find("LIMIT 5") != std::string::npos);
     }
 } // namespace
@@ -3473,4 +3473,81 @@ TEST_CASE("characterization: ::date is pushed per dialect") {
         CHECK(outcome.stage == stage_t::generated);
         CHECK(outcome.text.find(expected) != std::string::npos);
     }
+}
+
+
+TEST_CASE("characterization: ordinal sorts stay exact per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+    const std::string sql = "SELECT count(*) AS c, date_trunc('day', a) AS d "
+                            "FROM mysql.bill.schema.orders GROUP BY 2 ORDER BY 2;";
+
+    for (const auto backend : {backend_type_t::PostgreSQL, backend_type_t::ClickHouse}) {
+        const auto outcome = time_bucket_outcome(parser,
+                                                 sql,
+                                                 backend,
+                                                 components::types::logical_type::TIMESTAMP_TZ,
+                                                 true,
+                                                 resource);
+        INFO(outcome.text);
+        CHECK(outcome.stage == stage_t::generated);
+        CHECK(outcome.text.find("ORDER BY 2") != std::string::npos);
+    }
+    const auto mysql = time_bucket_outcome(parser,
+                                           sql,
+                                           backend_type_t::MySQL,
+                                           components::types::logical_type::TIMESTAMP_TZ,
+                                           true,
+                                           resource);
+    CHECK(mysql.stage == stage_t::generate_refused);
+}
+
+TEST_CASE("characterization: DATE buckets follow the session zone") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    const auto date_trunc_date = time_bucket_outcome(parser,
+                                                     "SELECT date_trunc('day', a) AS d FROM mysql.bill.schema.orders;",
+                                                     backend_type_t::ClickHouse,
+                                                     components::types::logical_type::DATE,
+                                                     false,
+                                                     resource);
+    CHECK(date_trunc_date.stage == stage_t::generate_refused);
+    CHECK(date_trunc_date.text.find("outside UTC") != std::string::npos);
+
+    const auto cast_date = time_bucket_outcome(parser,
+                                               "SELECT date_trunc('day', (a::timestamptz AT TIME ZONE 'UTC')) AS d "
+                                               "FROM mysql.bill.schema.orders;",
+                                               backend_type_t::ClickHouse,
+                                               components::types::logical_type::DATE,
+                                               false,
+                                               resource);
+    CHECK(cast_date.stage == stage_t::generate_refused);
+    CHECK(cast_date.text.find("outside UTC") != std::string::npos);
+
+    const auto date_only = time_bucket_outcome(parser,
+                                               "SELECT a::date AS d FROM mysql.bill.schema.orders;",
+                                               backend_type_t::ClickHouse,
+                                               components::types::logical_type::DATE,
+                                               false,
+                                               resource);
+    CHECK(date_only.stage == stage_t::generated);
+}
+
+TEST_CASE("characterization: ClickHouse explicit UTC buckets are UTC-session only") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    const auto outcome = time_bucket_outcome(parser,
+                                             "SELECT date_trunc('day', (a::timestamptz AT TIME ZONE 'UTC')) AS d "
+                                             "FROM mysql.bill.schema.orders;",
+                                             backend_type_t::ClickHouse,
+                                             components::types::logical_type::TIMESTAMP_TZ,
+                                             false,
+                                             resource);
+    CHECK(outcome.stage == stage_t::generate_refused);
+    CHECK(outcome.text.find("outside UTC") != std::string::npos);
 }

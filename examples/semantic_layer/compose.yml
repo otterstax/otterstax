@@ -90,11 +90,21 @@ services:
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
-        ch() { clickhouse-client --host qs-clickhouse --user demo --password demo --query "$$1"; }
-        last="$$(ch "SELECT max(toDate(event_ts)) FROM analytics.events")"
-        next="$$(ch "SELECT max(toDate(event_ts)) + 1 FROM analytics.events")"
+        # LATE_ACTION=insert (default): remove earlier late rows, then add one event on the
+        # last loaded day and one on the next day. LATE_ACTION=clean: only remove them.
+        # The delete is synchronous, so the days below are read from the loaded data alone.
+        ch() { clickhouse-client --host qs-clickhouse --user demo --password demo --mutations_sync 2 --query "$$1"; }
         ch "ALTER TABLE analytics.events DELETE WHERE customer_id = 'LATE-CHECK'"
-        ch "INSERT INTO analytics.events VALUES (toDateTime('$$last 12:00:00'), 'LATE-CHECK', 'web', '/late', 1), (toDateTime('$$next 12:00:00'), 'LATE-CHECK', 'web', '/late', 2)"
+        left="$$(ch "SELECT count() FROM analytics.events WHERE customer_id = 'LATE-CHECK'")"
+        [ "$$left" = "0" ] || { echo "late rows still present: $$left" >&2; exit 1; }
+        if [ "$${LATE_ACTION:-insert}" = "clean" ]; then
+          echo "late rows removed"
+          exit 0
+        fi
+        last="$$(ch "SELECT max(toDate(event_ts, 'UTC')) FROM analytics.events")"
+        next="$$(ch "SELECT max(toDate(event_ts, 'UTC')) + 1 FROM analytics.events")"
+        ch "INSERT INTO analytics.events VALUES (toDateTime('$$last 12:00:00', 'UTC'), 'LATE-CHECK', 'web', '/late', 1), (toDateTime('$$next 12:00:00', 'UTC'), 'LATE-CHECK', 'web', '/late', 2)"
+        echo "late rows added on $$last and $$next"
     networks: [quickstart]
 
   dbt:

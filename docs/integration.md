@@ -257,19 +257,16 @@ In pgbouncer's transaction pooling the reset query runs only with `server_reset_
 
 A dbt project connects over the PostgreSQL wire with `dbname: local`; a source's `database` is a
 connection alias and its `schema` a namespace. Stock dbt-postgres fails before the first model
-(`pg_tables`, `ALTER … RENAME`, `TRUNCATE`, the test wrapper), so use the `dbt_otterstax` package:
-`examples/integration/dbt/example_project/packages.yml` (`- local: ../dbt_otterstax`), a `dispatch` block in `examples/integration/dbt/example_project/dbt_project.yml`
-(`search_order: ['<project>', 'dbt_otterstax', 'dbt']`), and a shim file declaring the `view`,
-`table` and `incremental` materializations against the package's macros (dbt ≥ 1.8 ignores a
-package's override of a built-in materialization). The full instructions and the support matrix are
-in [`examples/integration/dbt/dbt_otterstax/README.md`](../examples/integration/dbt/dbt_otterstax/README.md).
+(`pg_tables`, `CREATE TABLE AS`, `ALTER … RENAME`, `TRUNCATE`), so use the `dbt_otterstax` package with
+the stock adapter. Setup, what works and the limits: [dbt.md](dbt.md).
 
-| Works with the package | Refused by the engine (needs the upstream work) |
+| Works with the package | Refused by the engine |
 |---|---|
-| connect, relation cache, `view`, `table` (cross-backend joins), `incremental` append / delete+insert / merge, `dbt test`, `dbt seed` | `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE`, `COMMENT ON`, `\|\|` / `concat` / `md5`, a view body with a sub-query, `dbt docs generate` |
+| connect, relation cache, `view`, `table` (cross-backend joins), `incremental` append / delete+insert / merge, `dbt test`, `dbt seed`, `\|\|` / `concat` / `md5` | `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE`, `COMMENT ON` (the package works around them), a view body with a sub-query; `dbt docs generate` is not tested |
 
 `examples/integration/dbt/run_dbt_suite.sh` runs the example project against the quick-start stack
-(`dbt build` twice, the failing-test negative check, `--full-refresh`).
+(`dbt build` twice, the failing-test negative check, `--full-refresh`). The dbt + Cube proof of concept
+is `examples/semantic_layer/` ([semantic_layer.md](semantic_layer.md)).
 
 ## 15. Examples
 

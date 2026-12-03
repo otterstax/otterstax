@@ -1,9 +1,9 @@
 # dbt_otterstax — a dbt package for OtterStax
 
-dbt-postgres cannot run against OtterStax out of the box: the relation cache reads `pg_tables`,
-`view` / `table` swap relations with `ALTER ... RENAME`, a seed reload runs `TRUNCATE`, and a test's
-`count(*) != 0` comparison over an aggregate reaches a validator defect. This package carries the
-macros that replace those behaviours with statements OtterStax runs. The adapter type stays
+dbt-postgres cannot run against OtterStax out of the box: the relation cache reads `pg_tables` with its
+own query shape, a `table` model runs `CREATE TABLE … AS`, `view` / `table` swap relations with
+`ALTER ... RENAME`, an incremental `merge` runs `MERGE`, and a seed reload runs `TRUNCATE`. This package
+carries the macros that replace those statements with ones OtterStax runs. User guide: `docs/dbt.md`. The adapter type stays
 `postgres`, so MetricFlow and every dbt-postgres feature accept the profile.
 
 ## Install
@@ -59,11 +59,15 @@ Verified live on the quick-start stack: `dbt build` 15/15, twice from a clean sc
 
 ## Limits (engine gaps, not the package)
 
-- `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE`, `COMMENT ON`, `||` / `concat` / `md5`
-  (surrogate keys, snapshots), and a `view` body containing a sub-query are refused by the engine.
-  The package works around the first four; the others need the upstream engine work (SL-18).
-- `dbt docs generate` needs `pg_description` and a cross-database catalog OtterStax does not have.
+- `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE` and `COMMENT ON` are refused by the engine; the
+  package works around the first four. A `view` body containing a sub-query is refused too: materialize the
+  sub-query as its own model.
+- `||`, `concat` and `md5` work (surrogate keys). Not available in models: window functions other than
+  `row_number()` with plain column keys, `now()` / `current_date`, `round` / `ceil` / `floor`, and `date - date`
+  as an integer (dbt's `datediff` / `date_spine`).
+- Not tested: snapshots, `dbt docs generate` (it needs `pg_description` and a cross-database catalog),
+  `persist_docs`, unit tests, microbatch.
 - Use `table` / `view` / `incremental` and `dbt test`; do not enable `persist_docs`.
-- `on_schema_change` must be `ignore` (the default) in Stage 1; another value is refused at compile time
+- `on_schema_change` must be `ignore` (the default); another value is refused at compile time
   (dbt's temp-table path cannot see the target's schema). A column the model drops fails loudly on the
   backend; a new one is not written — use `--full-refresh`.

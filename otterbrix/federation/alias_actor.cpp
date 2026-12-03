@@ -1572,7 +1572,7 @@ namespace otterstax::federation {
                 } else {
                     expected = "the number of rows changed";
                 }
-                auto generated = take_sql(taken, &parameters, false, returns_rows(*taken.node));
+                auto generated = take_sql(taken, &parameters, false, returns_rows(*taken.node), session_is_utc(ctx));
                 if (generated.has_error()) {
                     refused = generated.error();
                     break;
@@ -1839,7 +1839,7 @@ namespace otterstax::federation {
                                 "the backend of OtterStax has no take \"" + std::string{request} + "\"");
             }
             const auto& take = found->second;
-            auto generated = take_sql(take, &parameters, false, false);
+            auto generated = take_sql(take, &parameters, false, false, session_is_utc(ctx));
             if (generated.has_error()) {
                 co_return generated.error();
             }
@@ -1958,7 +1958,7 @@ namespace otterstax::federation {
             }
             kind = take.node->type() == components::logical_plan::node_type::delete_t ? write_kind_t::delete_
                                                                                       : write_kind_t::update;
-            auto generated = take_sql(take, &parameters, false, returning, &needs);
+            auto generated = take_sql(take, &parameters, false, returning, session_is_utc(ctx), &needs);
             if (generated.has_error()) {
                 co_return generated.error();
             }

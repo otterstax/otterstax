@@ -97,6 +97,6 @@ federated query.
 
 ## Performance
 
-A model's `GROUP BY` / filters over one backend are pushed to that backend as one statement. A time bucket
-(`date_trunc`, `::date`) is not pushed yet: a model grouping a large remote table by day reads the rows through
-OtterStax — correct, but slow on tens of millions of rows. An incremental model limits that to the new rows.
+A model's `GROUP BY` / filters over one backend are pushed to that backend as one statement. A UTC time bucket
+(`date_trunc` for day / week / month / quarter / year / hour, and `::date`) is pushed too: the backend groups and
+returns the buckets. A non-UTC session keeps the expression in OtterStax.

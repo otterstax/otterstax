@@ -92,6 +92,10 @@ namespace sql_gen {
         // declared order) is appended. PostgreSQL and MySQL (the backend answers what it does not
         // have: MySQL, a MariaDB UPDATE); unimplemented_yet on ClickHouse.
         bool returning{false};
+        // The session's TimeZone is UTC (both solstice offsets are zero). A
+        // time bucket that would otherwise read a timestamp in the session zone
+        // is pushed only then; an explicit AT TIME ZONE 'UTC' is zone-free.
+        bool session_is_utc{true};
     };
 
     // What a generated statement leaves to the session that runs it.

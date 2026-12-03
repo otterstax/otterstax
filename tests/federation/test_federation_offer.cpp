@@ -764,8 +764,8 @@ TEST_CASE("offer: a window keeps the outer filter and the window itself in the e
                                 {column("id", logical_type::BIGINT)},
                                 {{std::int64_t{1}}, {std::int64_t{2}}, {std::int64_t{3}}});
             });
-        auto cursor = stack.ok("SELECT * FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM " +
-                               table_of(d, "orders") + ") s WHERE id > 1 ORDER BY id;");
+        auto cursor = stack.ok("SELECT s.id, s.rn FROM (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM " +
+                               table_of(d, "orders") + ") s WHERE s.id > 1 ORDER BY s.id;");
         CHECK(rows_of(cursor) == std::vector<std::string>{"2|2", "3|3"});
         const auto sql = last_read(stack, d);
         INFO(sql);

@@ -1,0 +1,27 @@
+version: 2
+models:
+  - name: stg_orders
+    description: MariaDB orders with the DOUBLE amount cast to numeric(12,2).
+    columns:
+      - { name: order_id, tests: [unique, not_null] }
+      - { name: customer_id, tests: [{ relationships: { to: "source('shop', 'customers')", field: customer_id } }] }
+      - { name: amount, tests: [not_null] }
+  - name: stg_customers
+    description: PostgreSQL customers.
+    columns:
+      - { name: customer_id, tests: [unique, not_null] }
+      - { name: country, tests: [not_null] }
+  - name: stg_events
+    description: ClickHouse events.
+  - name: int_orders_enriched
+    description: Cross-backend orders joined to customers and the country-region seed.
+    columns:
+      - { name: order_id, tests: [unique, not_null] }
+  - name: fct_customer_revenue
+    description: Revenue by customer, region and month; built as a local table.
+    columns:
+      - { name: customer_id, tests: [{ relationships: { to: "ref('stg_customers')", field: customer_id } }] }
+  - name: fct_daily_events
+    description: Daily ClickHouse event counts, incremental append.
+    columns:
+      - { name: event_date, tests: [not_null] }

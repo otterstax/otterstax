@@ -94,9 +94,10 @@ answers one aggregate statement returning the four channel groups, not the table
 - **Tables from queries:** `CREATE TABLE AS` (Cube pre-aggregations), a view body with a sub-query.
 - **Keys:** primary / foreign keys of backend tables are not visible (`pg_constraint` is empty).
 - **Time buckets** (`date_trunc`, `::date`) are pushed for day / week / month / quarter / year / hour on a single
-  backend table. An explicit `AT TIME ZONE 'UTC'` over a timezone-aware column is pushed in any session; a plain
-  bucket over a session-zone timestamp only in a UTC session; another zone stays in OtterStax. Minute / second
-  remain in the engine.
+  backend table when the session's time zone is UTC. Outside UTC, only Cube's form, an explicit
+  `AT TIME ZONE 'UTC'` over a timezone-aware column, is pushed, and only to PostgreSQL and MySQL. A bucket of a
+  DATE column, any other zone, and minute / second stay in OtterStax. A sort by position (`ORDER BY 1`) on
+  MySQL also stays in OtterStax, because MySQL places NULLs differently.
 
 ## Limits
 

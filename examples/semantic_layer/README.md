@@ -27,7 +27,8 @@ Then the stack (the first run pulls the backend, Cube and loader images unless
 ```bash
 cd examples/semantic_layer
 ./up.sh          # backends + OtterStax + Cube; seeds 20M ClickHouse rows;
-                 # dbt deps, full-refresh build, then an incremental build
+                 # dbt deps, full-refresh build, then an incremental build;
+                 # late events + incremental build + check; cleanup + check
 ./check.sh       # Cube answers vs the backend oracle
 ./down.sh
 ```
@@ -44,7 +45,8 @@ directory's compose file on the same Docker network.
   `web.analytics.events` cube.
 - Cube playground: <http://localhost:4000> (dev mode, API secret `sl-secret`).
 - Pushed aggregate: the loader creates 20M ClickHouse rows; `examples/semantic_layer/check.sh` asserts
-  a `count()` over `analytics.events` appears in `system.query_log`.
+  a `count()` over `analytics.events` appears in `system.query_log`, and that a time bucket
+  (`toStartOfDay` / `toStartOfWeek` / `toStartOfMonth`) answers one row per bucket, not 20M rows.
 - The MariaDB `amount` is cast to `numeric(12,2)` in `examples/semantic_layer/dbt/models/stg_orders.sql`; revenue no
   longer shows binary floating-point tails.
 
@@ -71,12 +73,20 @@ The MCP server calls Cube's REST API, so it uses the same checked numbers as
 ## Checks
 
 `examples/semantic_layer/check.sh` compares Cube totals and dimension rollups against direct queries on
-MariaDB, PostgreSQL and ClickHouse. It currently checks order count/revenue,
-customer-region revenue, day/channel event counts, and the live ClickHouse
-pushdown in `system.query_log`.
+MariaDB, PostgreSQL and ClickHouse: order count and revenue, revenue by customer
+region / country / month, events by channel and page, every daily bucket of the
+incremental `fct_daily_events`, every day / week / month bucket of the live
+events cube against ClickHouse's own UTC buckets, and the pushdown in
+`system.query_log`.
+
+`examples/semantic_layer/up.sh` runs it twice. The first run is after one late event is
+added on the last loaded day and one on a new day, followed by an incremental
+build. The second run is after those events are removed and `fct_daily_events`
+is rebuilt.
 
 ## Known limits
 
-This is a PoC slice. No auth, no windows, no Metabase, no time-bucketed
-pushdown, and no dbt semantic-layer/MetricFlow. Cube reads the local marts and
+This is a PoC slice. No auth, no windows beyond `row_number()`, no Metabase,
+and no dbt semantic-layer/MetricFlow. Time buckets are pushed to ClickHouse only
+in a UTC session (Cube's default). Cube reads the local marts and
 one live ClickHouse table; additional backends/features are parked.

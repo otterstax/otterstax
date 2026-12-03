@@ -35,8 +35,8 @@ docker compose -f "$HERE/compose.yml" run --rm loader
 COMPOSE_PROJECT_NAME=quick_start docker compose -f "$QUICK_START/compose.yml" restart qs-otterstax
 OTTERSTAX_IMAGE="$OTTERSTAX_IMAGE" COMPOSE_PROJECT_NAME=quick_start docker compose -f "$QUICK_START/compose.yml" up -d --pull never --wait qs-otterstax
 
-echo "== late events for the last and a new day =="
-docker compose -f "$HERE/compose.yml" run --rm late
+echo "== remove late events an interrupted run left =="
+docker compose -f "$HERE/compose.yml" run --rm -e LATE_ACTION=clean late
 
 echo "== dbt deps, reset local schema, full refresh, then incremental =="
 docker compose -f "$HERE/compose.yml" run --rm dbt dbt deps
@@ -44,5 +44,14 @@ docker compose -f "$HERE/compose.yml" run --rm dbt python /dbt/reset.py
 docker compose -f "$HERE/compose.yml" run --rm dbt dbt build --full-refresh
 docker compose -f "$HERE/compose.yml" run --rm dbt dbt build
 
-echo "== Cube vs backend oracle =="
+echo "== late events for the last loaded day and a new day, then an incremental build =="
+docker compose -f "$HERE/compose.yml" run --rm late
+docker compose -f "$HERE/compose.yml" run --rm dbt dbt build --select fct_daily_events
+
+echo "== Cube vs backend oracle, with the late events =="
+"$HERE/check.sh"
+
+echo "== remove the late events, rebuild fct_daily_events, check the clean data =="
+docker compose -f "$HERE/compose.yml" run --rm -e LATE_ACTION=clean late
+docker compose -f "$HERE/compose.yml" run --rm dbt dbt build --select fct_daily_events --full-refresh
 "$HERE/check.sh"

@@ -1295,7 +1295,9 @@ namespace {
         bool zone_dependent{false};
     };
 
-    std::optional<time_bucket_source_t> time_bucket_source(const param_storage& operand, gen_ctx_t& ctx) {
+    std::optional<time_bucket_source_t> time_bucket_source(const param_storage& operand,
+                                                           gen_ctx_t& ctx,
+                                                           bool date_only = false) {
         time_bucket_source_t out;
         const param_storage* source = &operand;
         if (is_expr(operand) && as_expr(operand) && as_expr(operand)->group() == expression_group::function) {
@@ -1324,6 +1326,7 @@ namespace {
         if (!type) {
             return std::nullopt;
         }
+        bool timestamptz_cast = false;
         if (is_expr(*source) && as_expr(*source) &&
             as_expr(*source)->group() == expression_group::cast) {
             const auto& cast = static_cast<const cast_expression_t&>(*as_expr(*source));
@@ -1334,6 +1337,7 @@ namespace {
                 }
                 type = child_type;
                 out.source = cast.child();
+                timestamptz_cast = true;
             } else {
                 out.source = *source;
             }
@@ -1344,11 +1348,15 @@ namespace {
             out.zone_dependent = !out.explicit_utc;
         } else if (type->type() == logical_type::TIMESTAMP) {
             out.zone_dependent = true;
-        } else if (type->type() != logical_type::DATE) {
+        } else if (type->type() == logical_type::DATE) {
+            // A DATE has no zone; ::date of one is zone-free. date_trunc / a
+            // DATE->timestamptz cast reads its midnight in the session zone.
+            out.zone_dependent = !date_only || timestamptz_cast;
+        } else {
             return std::nullopt;
         }
-        if (out.explicit_utc) {
-            out.zone_dependent = type->type() == logical_type::TIMESTAMP;
+        if (out.explicit_utc && type->type() == logical_type::TIMESTAMP) {
+            out.zone_dependent = true;
         }
         return out;
     }
@@ -1366,6 +1374,15 @@ namespace {
         if (bucket.zone_dependent && !ctx.options.session_is_utc) {
             ctx.fail(core::error_code_t::unimplemented_yet,
                      "a time bucket over a session-zone timestamp is not pushed down outside UTC");
+            return;
+        }
+        if (ctx.backend == backend_type_t::ClickHouse && bucket.explicit_utc &&
+            !ctx.options.session_is_utc) {
+            // The ClickHouse bucket functions return DateTime (TIMESTAMPTZ); the
+            // engine's timezone(...) result is a TIMESTAMP, and a non-UTC session
+            // would shift it on conform. Keep it in the engine.
+            ctx.fail(core::error_code_t::unimplemented_yet,
+                     "an explicit UTC bucket is not pushed down to ClickHouse outside UTC");
             return;
         }
         const auto write_source = [&] { write_operand(stream, bucket.source, ctx); };
@@ -2187,7 +2204,7 @@ namespace {
         }
         const auto& target = expr.result_type();
         if (target.type() == logical_type::DATE) {
-            if (auto bucket = time_bucket_source(param_storage{expr.child()}, ctx); bucket) {
+            if (auto bucket = time_bucket_source(param_storage{expr.child()}, ctx, true); bucket) {
                 write_time_bucket(stream, "day", *bucket, true, ctx);
                 return;
             }
@@ -2838,13 +2855,18 @@ namespace {
         }
         const bool desc = sort->order() == sort_order::desc;
         if (sort->ordinal() != 0) {
-            stream << sort->ordinal() << (desc ? " DESC" : " ASC");
-            if (ctx.backend != backend_type_t::MySQL) {
-                stream << ((sort->null_order() == sort_null_order::nulls_first ||
-                            (sort->null_order() == sort_null_order::nulls_default && desc))
-                               ? " NULLS FIRST"
-                               : " NULLS LAST");
+            if (ctx.backend == backend_type_t::MySQL) {
+                // MySQL has no NULLS clause, and its default NULL placement differs
+                // from the engine's. A positional sort cannot be pinned to the
+                // expression here, so it stays in the engine.
+                ctx.fail_unsupported();
+                return;
             }
+            stream << sort->ordinal() << (desc ? " DESC" : " ASC");
+            stream << ((sort->null_order() == sort_null_order::nulls_first ||
+                        (sort->null_order() == sort_null_order::nulls_default && desc))
+                           ? " NULLS FIRST"
+                           : " NULLS LAST");
             return;
         }
         if (!is_key(sort->operand())) {

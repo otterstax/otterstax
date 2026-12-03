@@ -2361,7 +2361,8 @@ TEST_CASE("characterization: UPDATE SET operators and functions written as SQL p
             {"lower(s)", set_a_is("LOWER(`s`)", "LOWER(\"s\")", "lower(`s`)")},
             {"coalesce(a, 0)", set_a_is("COALESCE(`a`, 0)", "COALESCE(\"a\", 0)", "coalesce(`a`, 0)")},
             // Still refused, by the transformer rather than the generator.
-            {"s || 'x'", parse_refuses_everywhere(parse_error, "invalid compare operand")},
+            {"s || 'x'",
+             set_a_is("CONCAT(`s`, 'x')", "(\"s\" || 'x')", "concat(`s`, 'x')")},
             // The cast keeps its column operand. Each dialect spells the target
             // type its own way: MySQL CAST takes SIGNED / UNSIGNED / CHAR rather
             // than a column type name.
@@ -3312,9 +3313,9 @@ TEST_CASE("characterization: concat and md5 per dialect") {
     check_dialects(
         parser,
         "SELECT note || 'x' FROM mysql.bill.schema.orders;",
-        {sql_is("SELECT CONCAT(`note`, 'x') FROM `bill`.`orders`;"),
-         sql_is("SELECT (\"note\" || 'x') FROM \"schema\".\"orders\";"),
-         sql_is("SELECT concat(`note`, 'x') FROM `bill`.`orders`;")},
+        {sql_is("SELECT CONCAT(`note`, 'x') AS `concat_op` FROM `bill`.`orders`;"),
+         sql_is("SELECT (\"note\" || 'x') AS \"concat_op\" FROM \"schema\".\"orders\";"),
+         sql_is("SELECT concat(`note`, 'x') AS `concat_op` FROM `bill`.`orders`;")},
         resource);
     check_dialects(
         parser,

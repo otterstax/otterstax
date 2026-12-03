@@ -501,7 +501,8 @@ namespace otterstax::federation {
                                                      const components::vector::storage_parameters* parameters,
                                                      bool placeholders,
                                                      bool returning,
-                                                     sql_gen::statement_needs_t* needs = nullptr) const;
+                                                     sql_gen::statement_needs_t* needs = nullptr,
+                                                     bool session_is_utc = true) const;
 
         std::pmr::memory_resource* resource_;
         connection_t connection_;

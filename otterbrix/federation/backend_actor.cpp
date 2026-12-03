@@ -34,6 +34,14 @@ namespace otterstax::federation {
 
         std::string savepoint_name(uint64_t sub_id) { return "s" + std::to_string(sub_id); }
 
+        bool session_is_utc(const components::execution_context_t& ctx) {
+            using namespace core::date;
+            const auto offset = [&](int64_t days) {
+                return ctx.session_tz.offset_at(timestamptz_t{microseconds{days * 86400LL * 1000000LL}}).count();
+            };
+            return offset(9486) == 0 && offset(9303) == 0; // 2025-12-21 and 2025-06-21
+        }
+
         // otterbrix numbers the commands of a transaction block from 1; a statement of its own runs
         // with command 0.
         bool in_block(const components::table::transaction_data& txn) noexcept { return txn.command_id != 0; }
@@ -1339,7 +1347,7 @@ namespace otterstax::federation {
                                 "the backend of OtterStax has no take \"" + std::string{request} + "\"");
             }
             const auto& take = found->second;
-            auto generated = take_sql(take, &parameters, false, false);
+            auto generated = take_sql(take, &parameters, false, false, nullptr, session_is_utc(ctx));
             if (generated.has_error()) {
                 co_return generated.error();
             }
@@ -1447,7 +1455,7 @@ namespace otterstax::federation {
             }
             kind = take.node->type() == components::logical_plan::node_type::delete_t ? write_kind_t::delete_
                                                                                        : write_kind_t::update;
-            auto generated = take_sql(take, &parameters, false, returning, &needs);
+            auto generated = take_sql(take, &parameters, false, returning, &needs, session_is_utc(ctx));
             if (generated.has_error()) {
                 co_return generated.error();
             }

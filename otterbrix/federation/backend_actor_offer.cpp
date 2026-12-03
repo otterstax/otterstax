@@ -95,15 +95,27 @@ namespace otterstax::federation {
 
     } // namespace
 
+    bool session_is_utc(const components::execution_context_t& ctx) {
+        using namespace core::date;
+        const auto offset = [&](int64_t days) {
+            return ctx.session_tz.offset_at(timestamptz_t{microseconds{days * 86400LL * 1000000LL}}).count();
+        };
+        return offset(9486) == 0 && offset(9303) == 0; // 2025-12-21 and 2025-06-21
+    }
+
     core::result_wrapper_t<std::string>
     backend_actor_t::take_sql(const take_t& take,
                               const components::vector::storage_parameters* parameters,
                               bool placeholders,
                               bool returning,
-                              sql_gen::statement_needs_t* needs) const {
+                              sql_gen::statement_needs_t* needs,
+                              bool session_utc) const {
         const auto& block = *blocks_.at(take.block);
         const auto kind = connection_.kind;
-        const sql_gen::generation_options_t options{.placeholders = placeholders, .validated = true, .returning = returning};
+        const sql_gen::generation_options_t options{.placeholders = placeholders,
+                                                     .validated = true,
+                                                     .returning = returning,
+                                                     .session_is_utc = session_utc};
         spelled_t spelled;
         // The detached table `oid` in the backend's spelling: its name, its columns in the block's
         // order (a column the actor has no spelling of keeps otterbrix's name).
@@ -204,6 +216,7 @@ namespace otterstax::federation {
             return takes;
         }
         const auto& target = connection_;
+        const bool session_utc = session_is_utc(ctx);
         const auto block_id = next_block_id_++;
         blocks_.emplace(block_id, std::move(block));
         const auto& root = *blocks_.at(block_id)->root;
@@ -244,7 +257,7 @@ namespace otterstax::federation {
             take.block = block_id;
             take.node = blocks_.at(block_id)->root;
             take.write = true;
-            auto preview = take_sql(take, &parameters, true, !returning.empty());
+            auto preview = take_sql(take, &parameters, true, !returning.empty(), nullptr, session_utc);
             if (preview.has_error()) {
                 // OtterStax numbers no remote row: otterbrix's own UPDATE / DELETE cannot run here.
                 return refuse(verb + " of \"" + name + "\" cannot run as one statement of connection \"" +
@@ -268,7 +281,8 @@ namespace otterstax::federation {
             whole.block = block_id;
             whole.node = node_ptr{const_cast<node_t*>(node)};
             whole.types.assign(node->output_types().begin(), node->output_types().end());
-            if (auto preview = take_sql(whole, &parameters, true, false); !preview.has_error()) {
+            auto preview = take_sql(whole, &parameters, true, false, nullptr, session_utc);
+            if (!preview.has_error()) {
                 add(static_cast<uint32_t>(i), std::move(whole), preview.value(), std::pmr::vector<uint32_t>{resource_});
                 i += sizes[i];
                 continue;
@@ -294,7 +308,7 @@ namespace otterstax::federation {
                     const auto conjuncts = conjuncts_of(where->expressions().front());
                     for (std::size_t c = 0; c < conjuncts.size(); ++c) {
                         read.where = {conjuncts[c]};
-                        if (take_sql(read, &parameters, true, false).has_error()) {
+                        if (take_sql(read, &parameters, true, false, nullptr, session_utc).has_error()) {
                             residual.push_back(static_cast<uint32_t>(c));
                         }
                     }
@@ -318,7 +332,7 @@ namespace otterstax::federation {
                                 read.types.push_back(std::move(type));
                             }
                         }
-                        auto preview = take_sql(read, &parameters, true, false);
+                        auto preview = take_sql(read, &parameters, true, false, nullptr, session_utc);
                         if (!preview.has_error()) {
                             const auto at = std::find(order.begin() + static_cast<std::ptrdiff_t>(i), order.end(), where);
                             add(static_cast<uint32_t>(at - order.begin()), std::move(read), preview.value(), std::move(residual));

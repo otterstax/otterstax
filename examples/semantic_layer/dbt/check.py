@@ -98,7 +98,20 @@ def main():
     checks.append(("fct_daily_events.day sum",
                    sum(Decimal(str(row["fct_daily_events.events"])) for row in by_day), events, close))
 
+    # Cube's live time dimensions, and A6: the backend returns buckets, not 20M rows.
+    for gran in ("day", "week", "month"):
+        rows = load({"measures": ["events.count"],
+                     "timeDimensions": [{"dimension": "events.event_ts", "granularity": gran}],
+                     "renewQuery": True})
+        checks.append((f"events.{gran} sum",
+                       sum(Decimal(str(row["events.count"])) for row in rows), events, close))
     ch_scalar("SYSTEM FLUSH LOGS")
+    for func, expected in (("toStartOfDay", 91), ("toStartOfWeek", 14), ("toStartOfMonth", 4)):
+        bucket_rows = int(ch_scalar("SELECT argMax(result_rows, event_time) FROM system.query_log "
+                                    "WHERE event_time > now() - 600 AND query LIKE '%" + func + "%' "
+                                    "AND query NOT LIKE '%system.query_log%' AND type = 'QueryFinish'"))
+        checks.append((f"ClickHouse {func} returns buckets", bucket_rows, expected,
+                       lambda got, want: 0 < got <= max(want * 4, 32)))
     pushed = int(ch_scalar("SELECT count() FROM system.query_log "
                            "WHERE event_time > now() - 600 AND query LIKE '%analytics.events%' "
                            "AND query LIKE '%count%'"))

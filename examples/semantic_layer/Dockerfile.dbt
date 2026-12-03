@@ -1,0 +1,11 @@
+FROM python:3.12-slim
+
+RUN pip install --no-cache-dir \
+    dbt-core==1.12.7 \
+    dbt-postgres==1.11.0 \
+    PyMySQL==1.1.2 \
+    PyJWT==2.10.1 \
+    psycopg2-binary==2.9.11 \
+    requests==2.32.5
+
+WORKDIR /dbt

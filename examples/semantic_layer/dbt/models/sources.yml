@@ -1,0 +1,25 @@
+version: 2
+sources:
+  - name: sales
+    database: sales
+    schema: ops
+    tables:
+      - name: sl_orders
+        description: The stack's own copy of MariaDB orders, with created_at; amount is DOUBLE.
+        columns:
+          - { name: order_id, tests: [unique, not_null] }
+          - { name: customer_id, tests: [not_null] }
+  - name: shop
+    database: pgshop
+    schema: shop
+    tables:
+      - name: customers
+        description: PostgreSQL customer master.
+        columns:
+          - { name: customer_id, tests: [unique, not_null] }
+  - name: web
+    database: web
+    schema: analytics
+    tables:
+      - name: events
+        description: ClickHouse event stream (20M rows in the PoC stack).

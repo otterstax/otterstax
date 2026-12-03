@@ -88,6 +88,7 @@ connections:
 | template | `config.yaml` (repo root) | copy / mount / `--config` |
 | demo | `examples/demo/config.yaml` | mounted by `examples/demo/compose.yml`; `examples/demo/config_local.yaml` is the local server's (`examples/demo/up.sh --local`) |
 | quick start | `examples/quick_start/config.yaml` | mounted by `examples/quick_start/compose.yml` |
+| semantic layer PoC (dbt + Cube) | the quick start's (`examples/quick_start/config.yaml`) | `examples/semantic_layer/up.sh` starts the quick start, then `examples/semantic_layer/compose.yml` |
 | integration tests | `tests/scripts/config.yaml` | baked by `Dockerfile.test` |
 | root manual stack | `scripts/database/config.yaml` | mounted by `compose.yml` |
 | benchmarks | `benchmark/config.yaml` | mounted by `benchmark/compose_benchmark.yml` |
@@ -499,6 +500,12 @@ A change to what a client driver sees — the wire frontends, pg_catalog and the
 resolution, transactions, generated ids, types — re-runs the example and updates both documents
 (`examples/integration/CLAUDE.md`, "When the server changes").
 
+Semantic layers: `docs/semantic_layer.md` (what Cube, dbt and BI tools get, what is refused) and `docs/dbt.md`
+(stock `dbt-postgres` + the `dbt_otterstax` package, `examples/integration/dbt/CLAUDE.md`). The dbt + Cube proof
+of concept — three backends → dbt models in `local` → Cube → REST / an agent over MCP, checked against the
+backends — is `examples/semantic_layer/` (`examples/semantic_layer/CLAUDE.md`); it runs on the `otterstax:sl` image
+of the semantic-layer engine branch.
+
 ## Directory Map
 
 | Directory | CMake target | Role |
@@ -519,7 +526,7 @@ resolution, transactions, generated ids, types — re-runs the example and updat
 | `cmake/` | — | conan hooks |
 | `scripts/` | — | repository scripts: `scripts/format.sh` (the formatter, over `scripts/tools/code-fromat.py`), the root manual stack's `scripts/database/config.yaml` and `scripts/database/healthcheck.sh`, and `scripts/tools/doc_refs_check.py`, which checks that every path the documentation quotes is a tracked file or directory (CI runs `python3 scripts/tools/doc_refs_check.py .` from the repo root; exit 1 on an unresolved one) |
 | `tests/` | the 12 binaries above | Catch2 suites + the python integration suite and PySpark client matrix. `tests/CLAUDE.md` |
-| `benchmark/`, `examples/` | — | benchmark harness (`benchmark/CLAUDE.md`), demo and quick start stacks, `examples/integration/` (framework integration code and the runnable Django / SQLAlchemy example, `examples/integration/CLAUDE.md`) |
+| `benchmark/`, `examples/` | — | benchmark harness (`benchmark/CLAUDE.md`), demo and quick start stacks, `examples/integration/` (framework integration code and the runnable Django / SQLAlchemy example, `examples/integration/CLAUDE.md`; the dbt package, `examples/integration/dbt/CLAUDE.md`), `examples/semantic_layer/` (the dbt + Cube proof of concept, `examples/semantic_layer/CLAUDE.md`) |
 
 ## Known Constraints
 

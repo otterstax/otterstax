@@ -200,7 +200,8 @@ namespace otterstax::backends {
                                     state.lookup_table,
                                     &parameters,
                                     true,
-                                    !returning.empty());
+                                    !returning.empty(),
+                                    state.session_utc);
             if (preview.has_error()) {
                 return refuse_block(state,
                                     block_id,
@@ -249,7 +250,8 @@ namespace otterstax::backends {
                                 state.lookup_table,
                                 &parameters,
                                 false,
-                                false);
+                                false,
+                                state.session_utc);
             if (sql.has_error()) {
                 return sql.error();
             }
@@ -293,7 +295,8 @@ namespace otterstax::backends {
                              state.lookup_table,
                              &parameters,
                              true,
-                             false)
+                             false,
+                             state.session_utc)
                         .has_error()) {
                     residual.push_back(static_cast<std::uint32_t>(c));
                 }
@@ -317,7 +320,8 @@ namespace otterstax::backends {
                                     state.lookup_table,
                                     &parameters,
                                     true,
-                                    false);
+                                    false,
+                                    state.session_utc);
             if (preview.has_error()) {
                 return false;
             }
@@ -401,11 +405,13 @@ namespace otterstax::backends {
                                                  const components::vector::storage_parameters* parameters,
                                                  bool placeholders,
                                                  bool returning,
+                                                 bool session_utc,
                                                  sql_gen::statement_needs_t* needs) {
         const auto& block = *blocks.at(take.block);
         const sql_gen::generation_options_t options{.placeholders = placeholders,
                                                     .validated = true,
-                                                    .returning = returning};
+                                                    .returning = returning,
+                                                    .session_is_utc = session_utc};
         block_speller_t speller{block, lookup_table, kind, {}, {}, {}};
 
         if (take.table_read) {
@@ -487,6 +493,7 @@ namespace otterstax::backends {
         if (federation::fold_identifier(block->tables.front().name.connection.t) != state.folded_name) {
             return takes;
         }
+        state.session_utc = session_is_utc(ctx);
         const auto block_id = (*state.next_block_id)++;
         state.blocks->emplace(block_id, std::move(block));
         const auto& root = *state.blocks->at(block_id)->root;
@@ -521,7 +528,8 @@ namespace otterstax::backends {
                                         state.lookup_table,
                                         &parameters,
                                         true,
-                                        false);
+                                        false,
+                                        state.session_utc);
                 !preview.has_error()) {
                 add_take(state,
                          takes,

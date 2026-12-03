@@ -3511,3 +3511,128 @@ TEST_CASE("characterization: a CASE with mixed branch type families stays with t
                                                 "SELECT list CASE branches have different type families")},
                    resource);
 }
+
+namespace {
+    outcome_t time_bucket_outcome(GreenplumParser& parser,
+                                  const std::string& sql,
+                                  backend_type_t backend,
+                                  components::types::logical_type column_type,
+                                  bool session_is_utc,
+                                  std::pmr::memory_resource* resource) {
+        auto parsed = parser.parse(sql);
+        if (parsed.has_error()) {
+            return parse_refuses(parsed.error().type, std::string{parsed.error().what.c_str()});
+        }
+        auto nodes = flat_externals(parsed.value());
+        auto slot = find_by_uid(nodes, "mysql");
+        REQUIRE(slot.node);
+        sql_gen::column_map_t columns;
+        columns.emplace("a", sql_gen::remote_column_t{"a", components::types::complex_logical_type{column_type}});
+        auto target = slot.target;
+        target.columns = &columns;
+        const auto& params = parsed.value()->plan->parameters->parameters();
+        return outcome_of_generation(sql_gen::generate_query(slot.node,
+                                                             &params,
+                                                             backend,
+                                                             target,
+                                                             resource,
+                                                             sql_gen::generation_options_t{.validated = true,
+                                                                                           .session_is_utc =
+                                                                                               session_is_utc}));
+    }
+
+    void check_time_bucket(GreenplumParser& parser,
+                           backend_type_t backend,
+                           const std::string& unit,
+                           const std::string& expected,
+                           std::pmr::memory_resource* resource) {
+        const std::string sql = "SELECT date_trunc('" + unit +
+                                "', (a::timestamptz AT TIME ZONE 'UTC')) AS d, count(*) "
+                                "FROM mysql.bill.schema.orders GROUP BY 1 ORDER BY 1 LIMIT 5;";
+        const auto outcome = time_bucket_outcome(parser,
+                                                 sql,
+                                                 backend,
+                                                 components::types::logical_type::TIMESTAMP_TZ,
+                                                 true,
+                                                 resource);
+        INFO(outcome.text);
+        CHECK(outcome.stage == stage_t::generated);
+        CHECK(outcome.text.find(expected) != std::string::npos);
+        CHECK(outcome.text.find("GROUP BY") != std::string::npos);
+        CHECK(outcome.text.find("ORDER BY 1") != std::string::npos);
+        CHECK(outcome.text.find("LIMIT 5") != std::string::npos);
+    }
+} // namespace
+
+TEST_CASE("characterization: time buckets are pushed per dialect and granularity") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "day", "date_trunc('day', \"a\" AT TIME ZONE 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "week", "date_trunc('week', \"a\" AT TIME ZONE 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "month", "date_trunc('month', \"a\" AT TIME ZONE 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "quarter", "date_trunc('quarter', \"a\" AT TIME ZONE 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "year", "date_trunc('year', \"a\" AT TIME ZONE 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "hour", "date_trunc('hour', \"a\" AT TIME ZONE 'UTC')", resource);
+
+    check_time_bucket(parser, backend_type_t::ClickHouse, "day", "toStartOfDay(`a`, 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::ClickHouse, "week", "toDateTime(toStartOfWeek(`a`, 1, 'UTC'), 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::ClickHouse, "month", "toDateTime(toStartOfMonth(`a`, 'UTC'), 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::ClickHouse, "quarter", "toDateTime(toStartOfQuarter(`a`, 'UTC'), 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::ClickHouse, "year", "toDateTime(toStartOfYear(`a`, 'UTC'), 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::ClickHouse, "hour", "toStartOfHour(`a`, 'UTC')", resource);
+
+    check_time_bucket(parser, backend_type_t::MySQL, "day", "CAST(DATE(`a`) AS DATETIME)", resource);
+    check_time_bucket(parser, backend_type_t::MySQL, "week", "DATE_SUB(DATE(`a`), INTERVAL WEEKDAY(`a`) DAY)", resource);
+    check_time_bucket(parser, backend_type_t::MySQL, "month", "DATE_FORMAT(`a`, '%Y-%m-01')", resource);
+    check_time_bucket(parser, backend_type_t::MySQL, "quarter", "MAKEDATE(YEAR(`a`), 1) + INTERVAL (QUARTER(`a`) - 1) QUARTER", resource);
+    check_time_bucket(parser, backend_type_t::MySQL, "year", "MAKEDATE(YEAR(`a`), 1)", resource);
+    check_time_bucket(parser, backend_type_t::MySQL, "hour", "%Y-%m-%d %H:00:00", resource);
+}
+
+TEST_CASE("characterization: a zone-dependent bucket stays in a non-UTC engine") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    const auto plain = time_bucket_outcome(parser,
+                                           "SELECT date_trunc('day', a) AS d FROM mysql.bill.schema.orders;",
+                                           backend_type_t::ClickHouse,
+                                           components::types::logical_type::TIMESTAMP_TZ,
+                                           false,
+                                           resource);
+    CHECK(plain.stage == stage_t::generate_refused);
+    CHECK(plain.text.find("outside UTC") != std::string::npos);
+
+    const auto cast_timestamp = time_bucket_outcome(parser,
+                                                    "SELECT date_trunc('day', (a::timestamptz AT TIME ZONE 'UTC')) AS d "
+                                                    "FROM mysql.bill.schema.orders;",
+                                                    backend_type_t::ClickHouse,
+                                                    components::types::logical_type::TIMESTAMP,
+                                                    false,
+                                                    resource);
+    CHECK(cast_timestamp.stage == stage_t::generate_refused);
+    CHECK(cast_timestamp.text.find("outside UTC") != std::string::npos);
+}
+
+TEST_CASE("characterization: ::date is pushed per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    for (const auto& [backend, expected] :
+         {std::pair{backend_type_t::PostgreSQL, "CAST(\"a\" AS DATE)"},
+          std::pair{backend_type_t::ClickHouse, "toDate(`a`, 'UTC')"},
+          std::pair{backend_type_t::MySQL, "DATE(`a`)"}}) {
+        const auto outcome = time_bucket_outcome(parser,
+                                                 "SELECT a::date AS d FROM mysql.bill.schema.orders;",
+                                                 backend,
+                                                 components::types::logical_type::TIMESTAMP,
+                                                 true,
+                                                 resource);
+        INFO(outcome.text);
+        CHECK(outcome.stage == stage_t::generated);
+        CHECK(outcome.text.find(expected) != std::string::npos);
+    }
+}

@@ -35,15 +35,14 @@ docker compose -f "$HERE/compose.yml" run --rm loader
 COMPOSE_PROJECT_NAME=quick_start docker compose -f "$QUICK_START/compose.yml" restart qs-otterstax
 OTTERSTAX_IMAGE="$OTTERSTAX_IMAGE" COMPOSE_PROJECT_NAME=quick_start docker compose -f "$QUICK_START/compose.yml" up -d --pull never --wait qs-otterstax
 
+echo "== late events for the last and a new day =="
+docker compose -f "$HERE/compose.yml" run --rm late
+
 echo "== dbt deps, reset local schema, full refresh, then incremental =="
 docker compose -f "$HERE/compose.yml" run --rm dbt dbt deps
 docker compose -f "$HERE/compose.yml" run --rm dbt python /dbt/reset.py
 docker compose -f "$HERE/compose.yml" run --rm dbt dbt build --full-refresh
 docker compose -f "$HERE/compose.yml" run --rm dbt dbt build
-
-echo "== late events for the last and a new day =="
-docker compose -f "$HERE/compose.yml" run --rm late
-docker compose -f "$HERE/compose.yml" run --rm dbt dbt build --select fct_daily_events
 
 echo "== Cube vs backend oracle =="
 "$HERE/check.sh"

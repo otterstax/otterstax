@@ -960,6 +960,7 @@ namespace {
                                                  {"make_date", &write_make_temporal},
                                                  {"make_time", &write_make_temporal},
                                                  {"make_timestamp", &write_make_temporal},
+                                                 {"date_trunc", &write_date_trunc},
                                                  {"date_part", &write_pg_non_tz_temporal},
                                                  {"to_char", &write_pg_non_tz_temporal},
                                                  {"date_bin", &write_pg_non_tz_temporal},

@@ -54,10 +54,11 @@ Agent over MCP (Claude Code):
 
 ## Known limits
 
-- The incremental `fct_daily_events` appends days after its latest `event_date`: late events for a day already
-  loaded are not added (`--full-refresh` reloads).
-- A time bucket over the live ClickHouse table (`events.event_ts` by day) is computed in OtterStax: it reads the
-  20M rows. Totals and string dimensions are pushed.
+- The incremental `fct_daily_events` reprocesses the last loaded day (`delete+insert` on
+  `event_date, channel, page`); older days are not rewritten without `--full-refresh`.
+- Time buckets over the live ClickHouse table are pushed for day / week / month / quarter / year / hour and
+  `::date`: an explicit `AT TIME ZONE 'UTC'` over a timezone-aware column always, a plain bucket over a
+  session-zone timestamp only in a UTC session; another zone stays in the engine.
 - Requires the `otterstax:sl` image (the semantic-layer engine branch, built locally — README "Prerequisites").
 
 ## When the server changes

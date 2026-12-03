@@ -93,9 +93,10 @@ answers one aggregate statement returning the four channel groups, not the table
 - **Grouping:** `ROLLUP` / `CUBE` / `GROUPING SETS`, `WITH RECURSIVE`.
 - **Tables from queries:** `CREATE TABLE AS` (Cube pre-aggregations), a view body with a sub-query.
 - **Keys:** primary / foreign keys of backend tables are not visible (`pg_constraint` is empty).
-- **Time buckets** (`date_trunc`, `::date`) are evaluated in OtterStax, not pushed: a time dimension over a
-  large remote table reads its rows — correct, slow on tens of millions of rows. Model a daily table with dbt
-  (incremental) or bucket in a backend view.
+- **Time buckets** (`date_trunc`, `::date`) are pushed for day / week / month / quarter / year / hour on a single
+  backend table. An explicit `AT TIME ZONE 'UTC'` over a timezone-aware column is pushed in any session; a plain
+  bucket over a session-zone timestamp only in a UTC session; another zone stays in OtterStax. Minute / second
+  remain in the engine.
 
 ## Limits
 

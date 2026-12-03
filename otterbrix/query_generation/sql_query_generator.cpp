@@ -832,10 +832,12 @@ namespace {
             return aliases;
         }
         for (const auto& expr : group->expressions()) {
-            if (!expr || is_group_marker(*expr) || expr->key().storage().size() != 1) {
+            if (!expr || expr->key().storage().size() != 1) {
                 continue;
             }
             const auto& part = expr->key().storage().front();
+            // A computed grouping marker's key is the hidden alias a projection or ORDER BY names;
+            // keep it so that reference can be expanded to the marker's operand.
             aliases.emplace(std::string_view{part.data(), part.size()}, expr.get());
         }
         return aliases;
@@ -1037,6 +1039,15 @@ namespace {
         }
         const bool hidden = is_hidden_alias(key);
         if (const auto* found = find_alias(ctx.aliases, key)) {
+            if (hidden && is_group_marker(*found)) {
+                const auto& marker = static_cast<const scalar_expression_t&>(*found);
+                if (!marker.params().empty()) {
+                    write_operand(stream, marker.params().front(), ctx);
+                } else {
+                    write_column(stream, key, ctx);
+                }
+                return;
+            }
             const bool computed =
                 found->group() == expression_group::aggregate || found->group() == expression_group::function;
             if (hidden || (ctx.expand_computed_aliases && computed)) {
@@ -1248,6 +1259,199 @@ namespace {
         stream << (!text.empty() && text.front() == '-' ? "(- " : "(-") << text << ")";
     }
 
+    std::optional<std::string> literal_string(const param_storage& operand, gen_ctx_t& ctx) {
+        if (is_expr(operand) && as_expr(operand) &&
+            as_expr(operand)->group() == expression_group::cast) {
+            return literal_string(static_cast<const cast_expression_t&>(*as_expr(operand)).child(), ctx);
+        }
+        std::optional<core::parameter_id_t> id;
+        if (is_parameter(operand)) {
+            id = as_parameter(operand);
+        } else if (is_expr(operand) && as_expr(operand) &&
+                   as_expr(operand)->group() == expression_group::scalar) {
+            const auto& scalar = static_cast<const scalar_expression_t&>(*as_expr(operand));
+            if (scalar.type() == scalar_type::constant && scalar.params().size() == 1 &&
+                is_parameter(scalar.params().front())) {
+                id = as_parameter(scalar.params().front());
+            }
+        }
+        if (!id || ctx.parameters == nullptr) {
+            return std::nullopt;
+        }
+        const auto* value = bound_value(*id, ctx);
+        if (value == nullptr || value->is_null(0)) {
+            return std::nullopt;
+        }
+        const auto type = value->type().type();
+        if (type != logical_type::TEXT && type != logical_type::STRING_LITERAL) {
+            return std::nullopt;
+        }
+        return std::string{value->get_value<std::string_view>(0)};
+    }
+
+    struct time_bucket_source_t {
+        param_storage source;
+        bool explicit_utc{false};
+        bool zone_dependent{false};
+    };
+
+    std::optional<time_bucket_source_t> time_bucket_source(const param_storage& operand, gen_ctx_t& ctx) {
+        time_bucket_source_t out;
+        const param_storage* source = &operand;
+        if (is_expr(operand) && as_expr(operand) && as_expr(operand)->group() == expression_group::function) {
+            const auto& call = static_cast<const function_expression_t&>(*as_expr(operand));
+            if ((call.name() == "timezone" || call.full_name().function.t == "timezone") &&
+                call.args().size() == 2) {
+                const auto zone = literal_string(call.args()[0], ctx);
+                if (!zone) {
+                    return std::nullopt;
+                }
+                const std::string lower = [&] {
+                    std::string value = *zone;
+                    for (char& c : value) {
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    }
+                    return value;
+                }();
+                if (lower != "utc" && lower != "etc/utc") {
+                    return std::nullopt;
+                }
+                out.explicit_utc = true;
+                source = &call.args()[1];
+            }
+        }
+        auto type = operand_type(*source, ctx);
+        if (!type) {
+            return std::nullopt;
+        }
+        if (is_expr(*source) && as_expr(*source) &&
+            as_expr(*source)->group() == expression_group::cast) {
+            const auto& cast = static_cast<const cast_expression_t&>(*as_expr(*source));
+            if (cast.result_type().type() == logical_type::TIMESTAMP_TZ) {
+                auto child_type = operand_type(cast.child(), ctx);
+                if (!child_type) {
+                    return std::nullopt;
+                }
+                type = child_type;
+                out.source = cast.child();
+            } else {
+                out.source = *source;
+            }
+        } else {
+            out.source = *source;
+        }
+        if (type->type() == logical_type::TIMESTAMP_TZ) {
+            out.zone_dependent = !out.explicit_utc;
+        } else if (type->type() == logical_type::TIMESTAMP) {
+            out.zone_dependent = true;
+        } else if (type->type() != logical_type::DATE) {
+            return std::nullopt;
+        }
+        if (out.explicit_utc) {
+            out.zone_dependent = type->type() == logical_type::TIMESTAMP;
+        }
+        return out;
+    }
+
+    void write_time_bucket(std::stringstream& stream,
+                           const std::string& unit,
+                           const time_bucket_source_t& bucket,
+                           bool date_only,
+                           gen_ctx_t& ctx) {
+        if (!date_only && unit != "day" && unit != "week" && unit != "month" && unit != "quarter" &&
+            unit != "year" && unit != "hour") {
+            ctx.fail(core::error_code_t::unimplemented_yet, "time bucket unit is not pushed down");
+            return;
+        }
+        if (bucket.zone_dependent && !ctx.options.session_is_utc) {
+            ctx.fail(core::error_code_t::unimplemented_yet,
+                     "a time bucket over a session-zone timestamp is not pushed down outside UTC");
+            return;
+        }
+        const auto write_source = [&] { write_operand(stream, bucket.source, ctx); };
+        switch (ctx.backend) {
+            case backend_type_t::PostgreSQL:
+                if (date_only) {
+                    stream << "CAST(";
+                    write_source();
+                    if (bucket.explicit_utc) {
+                        stream << " AT TIME ZONE 'UTC'";
+                    }
+                    stream << " AS DATE)";
+                } else {
+                    stream << "date_trunc('" << unit << "', ";
+                    write_source();
+                    if (bucket.explicit_utc) {
+                        stream << " AT TIME ZONE 'UTC'";
+                    }
+                    stream << ")";
+                }
+                return;
+            case backend_type_t::ClickHouse: {
+                if (date_only) {
+                    stream << "toDate(";
+                    write_source();
+                    stream << ", 'UTC')";
+                    return;
+                }
+                const bool date_result = unit == "week" || unit == "month" || unit == "quarter" || unit == "year";
+                if (date_result) {
+                    stream << "toDateTime(";
+                }
+                stream << "toStartOf" << char(std::toupper(static_cast<unsigned char>(unit[0]))) << unit.substr(1) << "(";
+                write_source();
+                if (unit == "week") {
+                    stream << ", 1, 'UTC'";
+                } else {
+                    stream << ", 'UTC'";
+                }
+                stream << ")";
+                if (date_result) {
+                    stream << ", 'UTC')";
+                }
+                return;
+            }
+            default: {
+                if (date_only) {
+                    stream << "DATE(";
+                    write_source();
+                    stream << ")";
+                    return;
+                }
+                if (unit == "day") {
+                    stream << "CAST(DATE(";
+                    write_source();
+                    stream << ") AS DATETIME)";
+                } else if (unit == "hour") {
+                    stream << "CAST(DATE_FORMAT(";
+                    write_source();
+                    stream << ", '%Y-%m-%d %H:00:00') AS DATETIME)";
+                } else if (unit == "week") {
+                    stream << "CAST(DATE_SUB(DATE(";
+                    write_source();
+                    stream << "), INTERVAL WEEKDAY(";
+                    write_source();
+                    stream << ") DAY) AS DATETIME)";
+                } else if (unit == "month") {
+                    stream << "CAST(DATE_FORMAT(";
+                    write_source();
+                    stream << ", '%Y-%m-01') AS DATETIME)";
+                } else if (unit == "quarter") {
+                    stream << "CAST(MAKEDATE(YEAR(";
+                    write_source();
+                    stream << "), 1) + INTERVAL (QUARTER(";
+                    write_source();
+                    stream << ") - 1) QUARTER AS DATETIME)";
+                } else {
+                    stream << "CAST(MAKEDATE(YEAR(";
+                    write_source();
+                    stream << "), 1) AS DATETIME)";
+                }
+                return;
+            }
+        }
+    }
+
     // AVG over a DECIMAL(p, s) column. The engine answers DECIMAL(p, s): the exact sum divided by the
     // count, rounded once, half away from zero (otterbrix decimal_average). A backend's division
     // rounds (or cuts) its quotient to some r fraction digits, and the answer's conversion rounds
@@ -1399,6 +1603,18 @@ namespace {
 } // namespace
 
 namespace sql_gen::detail {
+    void write_date_trunc(std::stringstream& stream, const function_expression_t& call, gen_ctx_t& ctx) {
+        const auto& args = call.args();
+        // Two arguments: date_trunc(unit, value, zone) is the engine's.
+        const auto unit = args.size() == 2 ? literal_string(args[0], ctx) : std::nullopt;
+        const auto bucket = args.size() == 2 ? time_bucket_source(args[1], ctx) : std::nullopt;
+        if (!unit || !bucket) {
+            ctx.fail(core::error_code_t::unimplemented_yet, "date_trunc is not pushed down for this operand");
+            return;
+        }
+        write_time_bucket(stream, *unit, *bucket, false, ctx);
+    }
+
     // The engine type of an operand where the tree states it: a column the column map types (whole:
     // a DECIMAL with its width and scale; one without them states nothing), an output alias of the
     // SELECT, a bound parameter, a nested expression's stamped result type. nullopt: not known (a
@@ -1970,6 +2186,12 @@ namespace {
             return;
         }
         const auto& target = expr.result_type();
+        if (target.type() == logical_type::DATE) {
+            if (auto bucket = time_bucket_source(param_storage{expr.child()}, ctx); bucket) {
+                write_time_bucket(stream, "day", *bucket, true, ctx);
+                return;
+            }
+        }
         if (ctx.options.validated && numeric_type(target.type())) {
             // A numeric cast of the validated tree — the validator's or the user's, the same node —
             // is written in the dialect's syntax where its CAST does to the value what the engine's
@@ -2614,12 +2836,22 @@ namespace {
         if (ctx.failed()) {
             return;
         }
+        const bool desc = sort->order() == sort_order::desc;
+        if (sort->ordinal() != 0) {
+            stream << sort->ordinal() << (desc ? " DESC" : " ASC");
+            if (ctx.backend != backend_type_t::MySQL) {
+                stream << ((sort->null_order() == sort_null_order::nulls_first ||
+                            (sort->null_order() == sort_null_order::nulls_default && desc))
+                               ? " NULLS FIRST"
+                               : " NULLS LAST");
+            }
+            return;
+        }
         if (!is_key(sort->operand())) {
             ctx.fail_unsupported();
             return;
         }
         const auto& sort_key = as_key(sort->operand());
-        const bool desc = sort->order() == sort_order::desc;
         bool nulls_first = desc;
         switch (sort->null_order()) {
             case sort_null_order::nulls_first:

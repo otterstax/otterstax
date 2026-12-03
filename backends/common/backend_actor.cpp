@@ -870,7 +870,8 @@ namespace otterstax::backends {
                                           [this](oid_t oid) { return table(oid); },
                                           &parameters,
                                           false,
-                                          node_returns_rows(*taken.node));
+                                          node_returns_rows(*taken.node),
+                                          session_is_utc(ctx));
                 if (generated.has_error()) {
                     refused = generated.error();
                     break;
@@ -997,6 +998,7 @@ namespace otterstax::backends {
                                       &parameters,
                                       false,
                                       returning,
+                                      session_is_utc(ctx),
                                       &needs);
             if (generated.has_error()) {
                 co_return generated.error();
@@ -1980,7 +1982,8 @@ namespace otterstax::backends {
                                       [this](oid_t oid) { return table(oid); },
                                       &parameters,
                                       false,
-                                      false);
+                                      false,
+                                      session_is_utc(ctx));
             if (generated.has_error()) {
                 co_return generated.error();
             }

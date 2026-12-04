@@ -96,6 +96,12 @@ CMD [ "./server" ]
 # sessions and write the final CHECKPOINT (`docker stop -t 60`).
 FROM ubuntu:22.04 AS runtime
 
+# CI passes the released version (docker-publish.yml); a bare build is "dev".
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="OtterStax" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.source="https://github.com/otterstax/otterstax"
+
 # libquadmath0: the server links libquadmath.so.0 on amd64 (gcc's __float128
 # runtime), which the conan packages in lib/ do not carry.
 RUN apt update && \
@@ -112,8 +118,23 @@ RUN mkdir -p /otterstax/data && \
 
 VOLUME /otterstax/data
 
+# The server runs unprivileged: the data directory (the volume's mount point,
+# whose named volume inherits this ownership on first use) and the config's
+# home belong to it; the binary and lib/ stay root-owned and world-readable.
+RUN useradd --system --home-dir /otterstax --shell /usr/sbin/nologin otterstax \
+    && chown otterstax:otterstax /otterstax /otterstax/data
+USER otterstax
+
 # Flight SQL, MySQL wire, PostgreSQL wire, Spark Connect.
 EXPOSE 8815 8816 8817 15002
+
+# Readiness probe: a PostgreSQL CancelRequest for process 0 — the server
+# handles it without an error (one info-level "no such process" line) and
+# closes the connection; a refused connection fails the check. 8817 is the
+# default config's port; a config that moves the wire must move the probe
+# with it.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD bash -c 'printf "\000\000\000\020\004\322\026\056\000\000\000\000\000\000\000\000" > /dev/tcp/127.0.0.1/8817'
 
 WORKDIR /app/build/Release
 CMD ["./server", "--config", "/otterstax/config.yaml"]

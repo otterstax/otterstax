@@ -38,6 +38,11 @@
 [Cc][Oo][Pp][Yy]                         { return KW_COPY; }
 [Tt][Oo]                                 { return KW_TO; }
 [Ww][Ii][Tt][Hh]                         { return KW_WITH; }
+[Ii][Ff]                                 { return KW_IF; }
+[Nn][Oo][Tt]                             { return KW_NOT; }
+[Ee][Xx][Ii][Ss][Tt][Ss]                 { return KW_EXISTS; }
+[Oo][Rr]                                 { return KW_OR; }
+[Rr][Ee][Pp][Ll][Aa][Cc][Ee]             { return KW_REPLACE; }
 
 [A-Za-z_][A-Za-z0-9_]*  { yylval->str = file_ext::arena_strdup(yyextra, yytext, yyleng); return IDENT; }
 '([^']|'')*'            { yylval->str = file_ext::arena_sconst(yyextra, yytext, yyleng); return SCONST; }

@@ -20,10 +20,10 @@
 namespace tsl {
 
     // alias() asserts on a column that carries no alias (an unnamed
-    // expression), so the presence check comes first; every wire names such a
-    // field with the empty string.
+    // expression), so the presence check comes first; such a field goes out
+    // under PostgreSQL's own name for it, ?column? (SELECT 1).
     inline std::string field_name(const components::types::complex_logical_type& t) {
-        return t.has_alias() ? t.alias() : std::string{};
+        return t.has_alias() ? t.alias() : std::string{"?column?"};
     }
 
     // Arrow has no 128-bit integer type. decimal128 is its only 128-bit

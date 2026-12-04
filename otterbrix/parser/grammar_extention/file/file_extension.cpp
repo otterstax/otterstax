@@ -104,8 +104,16 @@ namespace file_ext {
         std::string scrubbed = query;
 
         std::size_t pos = 0;
-        bool is_create = match_word_ci(query, pos, "create") && match_word_ci(query, pos, "external") &&
-                         match_word_ci(query, pos, "table");
+        bool is_create = match_word_ci(query, pos, "create");
+        if (is_create) {
+            // OR REPLACE may sit between CREATE and EXTERNAL; the grammar
+            // decides whether the whole statement is well-formed.
+            const std::size_t after_create = pos;
+            if (!(match_word_ci(query, pos, "or") && match_word_ci(query, pos, "replace"))) {
+                pos = after_create;
+            }
+            is_create = match_word_ci(query, pos, "external") && match_word_ci(query, pos, "table");
+        }
         bool is_copy = false;
         if (!is_create) {
             pos = 0;
@@ -187,6 +195,8 @@ namespace file_ext {
             str(stmt->location),
             /*s3_alias=*/std::string{},
             str(stmt->format),
-            str(stmt->inner_sql));
+            str(stmt->inner_sql),
+            stmt->if_not_exists,
+            stmt->or_replace);
     }
 } // namespace file_ext

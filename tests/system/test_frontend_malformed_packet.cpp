@@ -882,6 +882,7 @@ TEST_CASE("malformed packet: postgres Describe of a result column without a name
     REQUIRE(pg_message_kinds(simple) == "TDCZ");
     const auto names = pg_row_description_names(simple.front().payload);
     REQUIRE(names.size() == 1);
+    CHECK(names[0] == "?column?"); // PostgreSQL's own name for an unnamed column
 
     SECTION("Describe of the statement") {
         client.write(
@@ -984,6 +985,7 @@ TEST_CASE("malformed packet: postgres RowDescription of an executed column witho
     REQUIRE(pg_message_kinds(simple) == "TDCZ");
     const auto names = pg_row_description_names(simple.front().payload);
     REQUIRE(names.size() == 1);
+    CHECK(names[0] == "?column?"); // PostgreSQL's own name for an unnamed column
 
     SECTION("simple Query") {
         client.write(pg_frame('Q', cstr("SELECT 1 UNION ALL SELECT 2")));

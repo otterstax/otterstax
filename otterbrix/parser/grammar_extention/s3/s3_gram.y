@@ -41,6 +41,7 @@
 
 %token <str> IDENT SCONST
 %token KW_CREATE KW_EXTERNAL KW_TABLE KW_COPY KW_TO KW_WITH
+%token KW_IF KW_NOT KW_EXISTS KW_OR KW_REPLACE
 
 %type <stmt> stmt create_stmt copy_stmt table_name
 %type <opt>  opt_list option
@@ -75,10 +76,24 @@ table_name:
     | table_name '.' IDENT  { $$ = s3_ext::append_name($1, $3); }
     ;
 
+/* IF NOT EXISTS and OR REPLACE exclude each other: no rule writes both, so
+ * the combination is the syntax error PostgreSQL answers it with. */
 create_stmt:
     KW_CREATE KW_EXTERNAL KW_TABLE table_name KW_WITH '(' opt_list ')' opt_semicolon {
         $$ = $4;
         $$->options = $7;
+        *out = make_extension_node(resource, "s3", $$);
+    }
+    | KW_CREATE KW_EXTERNAL KW_TABLE KW_IF KW_NOT KW_EXISTS table_name KW_WITH '(' opt_list ')' opt_semicolon {
+        $$ = $7;
+        $$->options = $10;
+        $$->if_not_exists = true;
+        *out = make_extension_node(resource, "s3", $$);
+    }
+    | KW_CREATE KW_OR KW_REPLACE KW_EXTERNAL KW_TABLE table_name KW_WITH '(' opt_list ')' opt_semicolon {
+        $$ = $6;
+        $$->options = $9;
+        $$->or_replace = true;
         *out = make_extension_node(resource, "s3", $$);
     }
     ;

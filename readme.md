@@ -147,12 +147,23 @@ CREATE EXTERNAL TABLE eg.t
 CREATE EXTERNAL TABLE eg.r
     WITH (s3_alias = 'demo_s3', location = 's3://bucket/data.csv', format = 'csv');
 
+-- Reload: replace the table atomically, or skip a load when it is already there
+CREATE OR REPLACE EXTERNAL TABLE eg.t WITH (location = '/path/to/data.parquet');
+CREATE EXTERNAL TABLE IF NOT EXISTS eg.r
+    WITH (s3_alias = 'demo_s3', location = 's3://bucket/data.csv');
+
 -- Export
 COPY (SELECT * FROM eg.t WHERE …) TO '/tmp/out.ndjson' WITH (format = 'ndjson');
 COPY (SELECT * FROM eg.t) TO 's3://bucket/exported/out.csv' WITH (s3_alias = 'demo_s3', format = 'csv');
 ```
 
 - Formats: `parquet` (snappy, brotli, zlib, lz4, zstd), `csv`, `ndjson`, read and write.
+- Gzip-compressed `csv` / `ndjson` is decompressed on load — local files and S3 objects alike;
+  a `.csv.gz` name resolves to CSV. Other compression (zstd, bzip2, xz, lz4) is refused with a
+  clear error; parquet compresses internally and needs no wrapper.
+- `CREATE OR REPLACE EXTERNAL TABLE` drops the old table and loads the new one in one
+  transaction — a failed reload leaves the old table standing. `IF NOT EXISTS` skips the load
+  when the table is already there.
 - The target is named as in `CREATE TABLE`; its schema must exist.
 - A loaded table is an ordinary engine table. Use `SELECT`, `INSERT`, JOINs with local, external
   and remote tables, and `COPY ... TO`.

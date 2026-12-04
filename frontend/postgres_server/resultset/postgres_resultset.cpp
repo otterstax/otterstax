@@ -45,8 +45,9 @@ namespace frontend::postgres {
             assert(wire_type.has_value() && "postgres_resultset: column type has no PostgreSQL type");
             // An executed column without a name (SELECT 1 UNION ALL SELECT 2)
             // can carry a type with no alias, and alias() has no null guard for
-            // such a type; it goes out with the empty name.
-            field_desc_.emplace_back(column.type().has_alias() ? column.type().alias() : std::string{}, *wire_type);
+            // such a type; it goes out under PostgreSQL's own name for it.
+            field_desc_.emplace_back(column.type().has_alias() ? column.type().alias() : std::string{"?column?"},
+                                     *wire_type);
         }
         format_.emplace_back(encoding);
     }

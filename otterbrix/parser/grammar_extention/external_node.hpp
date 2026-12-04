@@ -61,16 +61,27 @@ namespace otterstax::external {
                         std::string location,
                         std::string s3_alias,
                         std::string format,
-                        std::string inner_sql)
+                        std::string inner_sql,
+                        bool if_not_exists = false,
+                        bool or_replace = false)
             : components::logical_plan::node_t(resource, components::logical_plan::node_type::unused)
             , op_(op)
             , target_(std::move(target))
             , location_(std::move(location))
             , s3_alias_(std::move(s3_alias))
             , format_(std::move(format))
-            , inner_sql_(std::move(inner_sql)) {}
+            , inner_sql_(std::move(inner_sql))
+            , if_not_exists_(if_not_exists)
+            , or_replace_(or_replace) {}
 
         external_op_t op() const noexcept { return op_; }
+
+        // CREATE EXTERNAL TABLE IF NOT EXISTS: a table already under the name
+        // is left as it is (no read, no load). CREATE OR REPLACE EXTERNAL
+        // TABLE: the old table is dropped and the new one loaded in its place,
+        // one transaction. The two clauses exclude each other (the grammar).
+        bool if_not_exists() const noexcept { return if_not_exists_; }
+        bool or_replace() const noexcept { return or_replace_; }
 
         // s3:// locations belong to the s3 manager; everything else is a local file.
         bool is_s3() const noexcept { return location_.rfind("s3://", 0) == 0; }
@@ -96,6 +107,8 @@ namespace otterstax::external {
         std::string s3_alias_;
         std::string format_;
         std::string inner_sql_;
+        bool if_not_exists_;
+        bool or_replace_;
     };
 
     using external_node_ptr = boost::intrusive_ptr<external_node_t>;
@@ -106,13 +119,17 @@ namespace otterstax::external {
                                                 std::string location,
                                                 std::string s3_alias,
                                                 std::string format,
-                                                std::string inner_sql) {
+                                                std::string inner_sql,
+                                                bool if_not_exists = false,
+                                                bool or_replace = false) {
         return external_node_ptr{new external_node_t(resource,
                                                      op,
                                                      std::move(target),
                                                      std::move(location),
                                                      std::move(s3_alias),
                                                      std::move(format),
-                                                     std::move(inner_sql))};
+                                                     std::move(inner_sql),
+                                                     if_not_exists,
+                                                     or_replace)};
     }
 } // namespace otterstax::external

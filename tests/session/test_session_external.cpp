@@ -86,6 +86,76 @@ TEST_CASE("session external: CREATE EXTERNAL TABLE and COPY TO a csv file") {
     });
 }
 
+TEST_CASE("session external: IF NOT EXISTS leaves a table that is there, loads one that is not") {
+    with_session_stack("/tmp/test_session_ext_ine", [](session_stack s) {
+        const std::string src = "/tmp/test_session_ext_ine.csv";
+        std::filesystem::remove(src);
+        write_test_csv(src);
+        const std::string with = " WITH (location = '" + src + "')";
+
+        // Not there: loads as a plain CREATE EXTERNAL TABLE does.
+        run_session_or_fail(s, 4140, "CREATE EXTERNAL TABLE IF NOT EXISTS people_ine" + with);
+        CHECK(engine_row_count(s, "local.public", "people_ine") == 5);
+
+        // There: nothing read, nothing loaded — the rows stay the first load's.
+        run_session_or_fail(s, 4141, "CREATE EXTERNAL TABLE IF NOT EXISTS people_ine" + with);
+        CHECK(engine_row_count(s, "local.public", "people_ine") == 5);
+
+        // Inside a block the probe sees the block's own writes: a table loaded
+        // earlier in the block is "there", and a ROLLBACK undoes the first load.
+        run_session_or_fail(s, 4142, "BEGIN");
+        run_session_or_fail(s, 4143, "CREATE EXTERNAL TABLE people_ine_block" + with);
+        run_session_or_fail(s, 4144, "CREATE EXTERNAL TABLE IF NOT EXISTS people_ine_block" + with);
+        run_session_or_fail(s, 4145, "ROLLBACK");
+        auto gone = run_session_sql_payload(s, 4146, "SELECT * FROM people_ine_block");
+        CHECK(gone.has_error());
+
+        std::filesystem::remove(src);
+    });
+}
+
+TEST_CASE("session external: OR REPLACE reloads the table whole") {
+    with_session_stack("/tmp/test_session_ext_replace", [](session_stack s) {
+        const std::string src = "/tmp/test_session_ext_replace.csv";
+        std::filesystem::remove(src);
+        write_test_csv(src);
+        const std::string with = " WITH (location = '" + src + "')";
+
+        run_session_or_fail(s, 4150, "CREATE EXTERNAL TABLE people_repl" + with);
+        CHECK(engine_row_count(s, "local.public", "people_repl") == 5);
+
+        // The file shrinks: the reload publishes the new rows, not a merge.
+        {
+            std::ofstream f(src);
+            f << "id,name\n"
+              << "9,Zed\n";
+        }
+        run_session_or_fail(s, 4151, "CREATE OR REPLACE EXTERNAL TABLE people_repl" + with);
+        CHECK(engine_row_count(s, "local.public", "people_repl") == 1);
+
+        // A reload that cannot read the file leaves the old table standing.
+        std::filesystem::remove(src);
+        auto failed = run_session_sql_payload(s, 4152, "CREATE OR REPLACE EXTERNAL TABLE people_repl" + with);
+        REQUIRE(failed.has_error());
+        CHECK(engine_row_count(s, "local.public", "people_repl") == 1);
+
+        // Inside a block the drop and the load are the block's: the client's
+        // own session sees the replacement, a ROLLBACK restores the table the
+        // block replaced (engine_row_count reads committed state, so the
+        // in-block count is the client session's own SELECT).
+        write_test_csv(src);
+        run_session_or_fail(s, 4153, "BEGIN");
+        run_session_or_fail(s, 4154, "CREATE OR REPLACE EXTERNAL TABLE people_repl" + with);
+        auto in_block = run_session_sql_payload(s, 4155, "SELECT * FROM people_repl");
+        REQUIRE_FALSE(in_block.has_error());
+        CHECK(in_block.value().size() == 5);
+        run_session_or_fail(s, 4156, "ROLLBACK");
+        CHECK(engine_row_count(s, "local.public", "people_repl") == 1);
+
+        std::filesystem::remove(src);
+    });
+}
+
 TEST_CASE("session external: the loaded table is named as any table, from the session's place") {
     with_session_stack("/tmp/test_session_ext_names", [](session_stack s) {
         const std::string src = "/tmp/test_session_ext_names.csv";

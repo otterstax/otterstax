@@ -29,6 +29,10 @@ target_include_directories(kafka_grammar PUBLIC
     ${CMAKE_CURRENT_BINARY_DIR}    # generated kafka_gram.hpp / kafka_scan.h
 )
 
+# The transform entry point carries OTX_ZONE_N; the profiler header lives at
+# the repository root, which this target does not otherwise include.
+target_include_directories(kafka_grammar PRIVATE ${CMAKE_SOURCE_DIR})
+
 target_link_libraries(kafka_grammar PUBLIC
     otterbrix::otterbrix
     Boost::boost

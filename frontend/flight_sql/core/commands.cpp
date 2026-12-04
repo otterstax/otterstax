@@ -372,6 +372,7 @@ std::shared_ptr<arrow::RecordBatch> tables_batch(const std::pmr::vector<table_in
 grpc::Status execute_descriptor(FlightSqlCore& core, engine::SessionEngine& engine,
                                 const fp::FlightDescriptor& descriptor,
                                 const std::string& client, CachedResultPtr* result_out) {
+    OTX_ZONE_N("flight::execute_descriptor");
     google::protobuf::Any any;
     if (!any.ParseFromString(descriptor.cmd())) {
         return invalid_argument("flight-sql: malformed command Any");
@@ -463,6 +464,7 @@ grpc::Status execute_descriptor(FlightSqlCore& core, engine::SessionEngine& engi
 }
 
 grpc::Status do_put_command(const fp::FlightDescriptor& descriptor, DoPutCommand* out) {
+    OTX_ZONE_N("flight::do_put_command");
     google::protobuf::Any any;
     if (!any.ParseFromString(descriptor.cmd())) {
         return invalid_argument("flight-sql: malformed command Any");

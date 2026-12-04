@@ -49,6 +49,27 @@ reference, an API or operator notation — is added to `EXCEPTIONS` in the scrip
 a one-line reason, never left unresolved. Do not point at a document that does not exist; when a
 document is removed, fix or drop its references in the same change.
 
+## Tracy coverage for new functions
+
+What must carry a zone, and where it goes (first statement; in a coroutine a block that closes
+before the first `co_await`), is the root `CLAUDE.md`, "Profiling Instrumentation (Tracy)", and
+`session/CLAUDE.md`, "Tracy zones in coroutines". Beyond them, for a new or changed function:
+
+- **Name.** A sub-step of a handler takes the handler's name plus a suffix
+  (`FlightServer::handle_do_put::execute`).
+- **Result needed after the block.** Declare the variable outside and assign inside
+  (`grpc::Status executed; { OTX_ZONE_N(...); executed = ...; }`); a `break` / `return` inside the
+  block is fine, RAII closes the zone.
+- **Skip.** Trivial setters and getters, a protobuf field read, a one-line lookup, a parse of a few
+  bytes. A zone there is timeline noise and costs a timestamp per call; remove one a change adds.
+- **Loops.** A zone per iteration only when each iteration is expensive (a conversion of a whole
+  batch); otherwise one zone around the loop or the call that does the work.
+- **Process-long functions.** No zone on a function that runs until shutdown (`main`): the zone
+  stays open for the whole run and shows nothing.
+- **Checking a change.** `git diff -U0 | grep '^+.*OTX_ZONE'` lists the zones a change adds; for
+  each, no `co_await` inside its block and a real cost. The macros are no-ops without Tracy, so a
+  normal build does not catch a misplaced zone: check by reading.
+
 ## Anti-patterns
 
 1. `actor_zeta::spawn` outside the owner of the actor (`remote_backends_t` for the backend actors

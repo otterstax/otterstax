@@ -3,6 +3,8 @@
 
 #include "sql_tokens.hpp"
 
+#include "utility/tracy_profiler.hpp"
+
 #include <cctype>
 
 namespace otterstax::catalog {
@@ -83,6 +85,7 @@ namespace otterstax::catalog {
     } // namespace
 
     std::vector<sql_token_t> engine_tokens(std::string_view sql) {
+        OTX_ZONE_N("catalog::engine_tokens");
         std::vector<sql_token_t> tokens;
         std::size_t i = 0;
         while (i < sql.size()) {

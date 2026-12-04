@@ -33,6 +33,8 @@ namespace s3_ext {
         const char*  s3_alias;  // resolved from options, or nullptr
         const char*  format;    // resolved from options, or nullptr
         s3_option*   options;   // full raw option list
+        bool         if_not_exists; // create: IF NOT EXISTS — a table there is left as it is
+        bool         or_replace;    // create: OR REPLACE — drop the old, load the new, one block
     };
 
     inline char* arena_strdup(std::pmr::memory_resource* resource, const char* s, std::size_t n) {
@@ -100,6 +102,8 @@ namespace s3_ext {
         s->s3_alias = nullptr;
         s->format = nullptr;
         s->options = nullptr;
+        s->if_not_exists = false;
+        s->or_replace = false;
         return s;
     }
 

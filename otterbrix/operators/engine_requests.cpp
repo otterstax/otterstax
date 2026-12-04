@@ -8,6 +8,7 @@
 
 #include <components/expressions/key.hpp>
 #include <components/logical_plan/node_create_collection.hpp>
+#include <components/logical_plan/node_drop.hpp>
 #include <components/logical_plan/node_insert.hpp>
 #include <components/logical_plan/param_storage.hpp>
 #include <components/sql/parser/parser.h>
@@ -44,6 +45,32 @@ namespace otterstax::engine {
 
         // BEGIN / COMMIT / ROLLBACK as a plan.
         logical_plan::execution_plan_t transaction_plan(std::pmr::memory_resource* resource, const char* sql);
+
+        // The target as SQL names it: every written part a quoted identifier,
+        // so a part no bare identifier spells (an alias with a dash) still
+        // names it. The empty slots stay empty — the session's place fills
+        // them, as for any statement.
+        std::string quoted_target(const qualified_name_t& name) {
+            std::string sql;
+            for (const std::string* part :
+                 {&name.connection.t, &name.database.t, &name.schema.t, &name.collection.t}) {
+                if (part->empty()) {
+                    continue;
+                }
+                if (!sql.empty()) {
+                    sql += '.';
+                }
+                sql += '"';
+                for (const char c : *part) {
+                    if (c == '"') {
+                        sql += '"';
+                    }
+                    sql += c;
+                }
+                sql += '"';
+            }
+            return sql;
+        }
 
     } // namespace
 
@@ -181,7 +208,8 @@ namespace otterstax::engine {
                                logical_plan::execution_plan_t create,
                                qualified_name_t target,
                                std::pmr::vector<vector::data_chunk_t> rows,
-                               bool own_block) {
+                               bool own_block,
+                               bool or_replace) {
         logical_plan::execution_plan_t begin{resource};
         {
             OTX_ZONE_N("engine::load_table");
@@ -197,37 +225,55 @@ namespace otterstax::engine {
             }
         }
         cursor::cursor_t_ptr failed_step;
-        auto created = co_await send_plan(dispatcher, session, std::move(create));
-        assert(created);
-        if (created->is_error()) {
-            failed_step = std::move(created);
-        } else {
-            logical_plan::execution_plan_t insert_plan{resource};
-            {
-                OTX_ZONE_N("engine::load_table::insert");
-                // What transform_insert builds for INSERT INTO <target> VALUES ...:
-                // the node keeps the written name, the write target is looked up
-                // (with the constraints the engine enforces on the rows). The rows
-                // are the loader's run of chunks within DEFAULT_VECTOR_CAPACITY.
-                auto insert = logical_plan::make_node_insert(resource,
-                                                             std::move(rows),
-                                                             std::pmr::vector<expressions::key_t>(resource));
-                logical_plan::node_ptr node = name_target(target, insert);
-                insert_plan =
-                    logical_plan::execution_plan_t{resource, node, logical_plan::make_parameter_node(resource)};
-                sql::transform::register_catalog_resolve_table(resource, &insert_plan.catalog_resolves, target);
+        if (or_replace) {
+            OTX_ZONE_N("engine::load_table::drop");
+            // DROP TABLE IF EXISTS <target>: the old table goes inside the same
+            // block as the create and the insert, so a failed reload leaves it
+            // standing (the ROLLBACK below undoes the drop).
+            auto drop = logical_plan::make_node_drop(resource, logical_plan::drop_target_kind::collection);
+            drop->set_if_exists(true);
+            logical_plan::node_ptr node = name_target(target, drop);
+            logical_plan::execution_plan_t drop_plan{resource, node, logical_plan::make_parameter_node(resource)};
+            sql::transform::register_catalog_resolve_table(resource, &drop_plan.catalog_resolves, target);
+            auto dropped = co_await send_plan(dispatcher, session, std::move(drop_plan));
+            assert(dropped);
+            if (dropped->is_error()) {
+                failed_step = std::move(dropped);
             }
-            auto inserted = co_await send_plan(dispatcher, session, std::move(insert_plan));
-            assert(inserted);
-            if (!inserted->is_error()) {
-                if (!own_block) {
-                    co_return inserted;
+        }
+        if (!failed_step) {
+            auto created = co_await send_plan(dispatcher, session, std::move(create));
+            assert(created);
+            if (created->is_error()) {
+                failed_step = std::move(created);
+            } else {
+                logical_plan::execution_plan_t insert_plan{resource};
+                {
+                    OTX_ZONE_N("engine::load_table::insert");
+                    // What transform_insert builds for INSERT INTO <target> VALUES ...:
+                    // the node keeps the written name, the write target is looked up
+                    // (with the constraints the engine enforces on the rows). The rows
+                    // are the loader's run of chunks within DEFAULT_VECTOR_CAPACITY.
+                    auto insert = logical_plan::make_node_insert(resource,
+                                                                 std::move(rows),
+                                                                 std::pmr::vector<expressions::key_t>(resource));
+                    logical_plan::node_ptr node = name_target(target, insert);
+                    insert_plan =
+                        logical_plan::execution_plan_t{resource, node, logical_plan::make_parameter_node(resource)};
+                    sql::transform::register_catalog_resolve_table(resource, &insert_plan.catalog_resolves, target);
                 }
-                auto committed = co_await send_plan(dispatcher, session, transaction_plan(resource, "COMMIT"));
-                assert(committed);
-                co_return committed;
+                auto inserted = co_await send_plan(dispatcher, session, std::move(insert_plan));
+                assert(inserted);
+                if (!inserted->is_error()) {
+                    if (!own_block) {
+                        co_return inserted;
+                    }
+                    auto committed = co_await send_plan(dispatcher, session, transaction_plan(resource, "COMMIT"));
+                    assert(committed);
+                    co_return committed;
+                }
+                failed_step = std::move(inserted);
             }
-            failed_step = std::move(inserted);
         }
         if (own_block) {
             // The load's own block is rolled back: the failure's code and message,
@@ -237,6 +283,20 @@ namespace otterstax::engine {
             failed_step->set_transaction_status(ended->transaction_status());
         }
         co_return failed_step;
+    }
+
+    cursor_future_t table_exists(std::pmr::memory_resource* resource,
+                                 actor_zeta::address_t dispatcher,
+                                 session_id_t session,
+                                 const qualified_name_t& target) {
+        auto plan = [&] {
+            OTX_ZONE_N("engine::table_exists");
+            return sql_plan(resource, "SELECT 1 FROM " + quoted_target(target) + " LIMIT 0");
+        }();
+        if (plan.has_error()) {
+            co_return cursor::make_cursor(resource, plan.error());
+        }
+        co_return co_await send_plan(dispatcher, session, std::move(plan.value()));
     }
 
 } // namespace otterstax::engine

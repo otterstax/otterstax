@@ -31,8 +31,11 @@
 #include <parquet/arrow/writer.h>
 
 #include <catch2/catch_all.hpp>
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
 
 namespace {
@@ -233,6 +236,178 @@ TEST_CASE("FileManager: a file that is not there is io_error and nothing is crea
     file_manager.reset();
     otterbrix.reset();
     std::filesystem::remove_all(data_dir);
+}
+
+// ── compressed input ─────────────────────────────────────────────────────────
+// A gzip source is decompressed on the fly; any other compression is a clean
+// error. The 52-byte gzip below is the field report's crash reproduction: fed
+// to the CSV reader as raw bytes it stopped the server (SIGSEGV).
+
+namespace {
+    // gzip of "id,name\n1,alpha\n2,beta\n" — the report's exact 52 bytes.
+    constexpr uint8_t kTinyCsvGz[] = {
+        0x1f, 0x8b, 0x08, 0x08, 0x18, 0xd8, 0x0a, 0x6b, 0x00, 0x03, 0x74, 0x69, 0x6e, 0x79, 0x2e, 0x63,
+        0x73, 0x76, 0x00, 0xcb, 0x4c, 0xd1, 0xc9, 0x4b, 0xcc, 0x4d, 0xe5, 0x32, 0xd4, 0x49, 0xcc, 0x29,
+        0xc8, 0x48, 0xe4, 0x32, 0xd2, 0x49, 0x4a, 0x2d, 0x49, 0xe4, 0x02, 0x00, 0x9c, 0x3a, 0x95, 0x58,
+        0x17, 0x00, 0x00, 0x00};
+
+    // gzip of '{"id":1,"name":"alpha"}\n{"id":2,"name":"beta"}\n'.
+    constexpr uint8_t kTinyNdjsonGz[] = {
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xab, 0x56, 0xca, 0x4c, 0x51, 0xb2,
+        0x32, 0xd4, 0x51, 0xca, 0x4b, 0xcc, 0x4d, 0x55, 0xb2, 0x52, 0x4a, 0xcc, 0x29, 0xc8, 0x48, 0x54,
+        0xaa, 0xe5, 0xaa, 0x06, 0x8b, 0x1b, 0xc1, 0xc5, 0x93, 0x52, 0x4b, 0x40, 0xc2, 0x00, 0x71, 0x0c,
+        0xdc, 0xe0, 0x2f, 0x00, 0x00, 0x00};
+
+    void write_bytes(const std::string& path, const uint8_t* data, size_t size) {
+        std::ofstream f(path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    }
+
+    using load_result_t = core::result_wrapper_t<std::pmr::vector<components::vector::data_chunk_t>>;
+
+    // The file manager's read of `params` on a fresh engine: `check` runs while
+    // the engine — owner of the error's text — is alive.
+    void check_read(const std::string& data_dir,
+                    conn::file::FileLoadParams params,
+                    const std::function<void(const load_result_t&)>& check) {
+        std::filesystem::remove_all(data_dir);
+        auto otterbrix = std::make_unique<otterstax::test::test_engine_t>(data_dir);
+        auto file_manager = actor_zeta::spawn<conn::file::FileManager>(otterbrix->resource());
+        {
+            // The run's buffers and the error's text live on the engine's
+            // resource: they go before the engine.
+            auto read = actor_zeta::send(file_manager->address(),
+                                         &conn::file::FileManager::load_file,
+                                         session_hash_t{1},
+                                         std::move(params))
+                            .second.take_ready();
+            check(read);
+        }
+        file_manager.reset();
+        otterbrix.reset();
+        std::filesystem::remove_all(data_dir);
+    }
+} // namespace
+
+TEST_CASE("FileManager: the report's 52-byte gzip CSV loads end to end (crash regression)") {
+    const std::string path = "/tmp/test_file_ingestion_tiny.csv.gz";
+    write_bytes(path, kTinyCsvGz, sizeof(kTinyCsvGz));
+    const std::string data_dir = "/tmp/test_file_ingestion_tiny_gz_otterbrix";
+    std::filesystem::remove_all(data_dir);
+    auto otterbrix = std::make_unique<otterstax::test::test_engine_t>(data_dir);
+    auto file_manager = actor_zeta::spawn<conn::file::FileManager>(otterbrix->resource());
+    {
+        // No explicit format: the .csv.gz name resolves to CSV.
+        auto res = load_into(*otterbrix, file_manager->address(), load_params(path, "auto"), people_table());
+        INFO("load: " << (res.has_error() ? res.error().what.c_str() : "ok"));
+        REQUIRE_FALSE(res.has_error());
+        auto cur = otterbrix->sql("SELECT * FROM people;");
+        REQUIRE(cur->is_success());
+        REQUIRE(cur->size() == 2);
+        const auto& chunk = cur->chunks().front();
+        CHECK(otterstax::test::cell(chunk, 0, 0).value<int64_t>() == 1);
+        CHECK(otterstax::test::cell(chunk, 0, 1).value<int64_t>() == 2);
+        CHECK(otterstax::test::cell(chunk, 1, 0).value<std::string_view>() == "alpha");
+        CHECK(otterstax::test::cell(chunk, 1, 1).value<std::string_view>() == "beta");
+        cur.reset();
+    }
+    file_manager.reset();
+    otterbrix.reset();
+    std::filesystem::remove_all(data_dir);
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("FileManager: gzip content is decompressed whatever the file is named") {
+    // The report: the same bytes named .csv crashed too — the trigger is the
+    // content, not the extension.
+    const std::string path = "/tmp/test_file_ingestion_tiny_gz_named.csv";
+    write_bytes(path, kTinyCsvGz, sizeof(kTinyCsvGz));
+    check_read("/tmp/test_file_ingestion_gz_named_otterbrix", load_params(path, "csv"), [](const load_result_t& read) {
+        INFO("load: " << (read.has_error() ? read.error().what.c_str() : "ok"));
+        REQUIRE_FALSE(read.has_error());
+        CHECK(rows_of(read.value()) == 2);
+        CHECK(columns_of(read.value()) == 2);
+    });
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("FileManager: a gzip input stream (the S3 path) is decompressed") {
+    auto buffer = std::make_shared<arrow::Buffer>(kTinyCsvGz, sizeof(kTinyCsvGz));
+    conn::file::FileLoadParams params;
+    params.path = "s3://bucket/tiny.csv.gz"; // names the source only
+    params.format = "csv";
+    params.input = tsl::input_stream_t{std::make_shared<arrow::io::BufferReader>(buffer)};
+    check_read("/tmp/test_file_ingestion_gz_stream_otterbrix", std::move(params), [](const load_result_t& read) {
+        INFO("load: " << (read.has_error() ? read.error().what.c_str() : "ok"));
+        REQUIRE_FALSE(read.has_error());
+        CHECK(rows_of(read.value()) == 2);
+        const auto& chunk = read.value().front();
+        CHECK(otterstax::test::cell(chunk, 1, 0).value<std::string_view>() == "alpha");
+        CHECK(otterstax::test::cell(chunk, 1, 1).value<std::string_view>() == "beta");
+    });
+}
+
+TEST_CASE("FileManager: gzip NDJSON loads") {
+    const std::string path = "/tmp/test_file_ingestion_tiny.ndjson.gz";
+    write_bytes(path, kTinyNdjsonGz, sizeof(kTinyNdjsonGz));
+    check_read("/tmp/test_file_ingestion_gz_ndjson_otterbrix", load_params(path, "auto"), [](const load_result_t& read) {
+        INFO("load: " << (read.has_error() ? read.error().what.c_str() : "ok"));
+        REQUIRE_FALSE(read.has_error());
+        CHECK(rows_of(read.value()) == 2);
+        const auto& chunk = read.value().front();
+        CHECK(otterstax::test::cell(chunk, 1, 0).value<std::string_view>() == "alpha");
+    });
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("FileManager: compression other than gzip is a clean error") {
+    const std::string path = "/tmp/test_file_ingestion_compressed.csv";
+    const std::string data_dir = "/tmp/test_file_ingestion_compressed_otterbrix";
+    SECTION("zstd") {
+        const uint8_t magic[] = {0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00};
+        write_bytes(path, magic, sizeof(magic));
+    }
+    SECTION("bzip2") {
+        const uint8_t magic[] = {0x42, 0x5a, 0x68, 0x39, 0x00, 0x00};
+        write_bytes(path, magic, sizeof(magic));
+    }
+    SECTION("xz") {
+        const uint8_t magic[] = {0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00};
+        write_bytes(path, magic, sizeof(magic));
+    }
+    SECTION("lz4") {
+        const uint8_t magic[] = {0x04, 0x22, 0x4d, 0x18, 0x00, 0x00};
+        write_bytes(path, magic, sizeof(magic));
+    }
+    check_read(data_dir, load_params(path, "csv"), [](const load_result_t& read) {
+        REQUIRE(read.has_error());
+        CHECK(read.error().type == core::error_code_t::bad_copy_file_format);
+        CHECK(std::string{read.error().what.c_str()}.find("only gzip") != std::string::npos);
+    });
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("FileManager: gzip-compressed parquet is refused (parquet compresses internally)") {
+    const std::string path = "/tmp/test_file_ingestion_tiny.parquet.gz";
+    write_bytes(path, kTinyCsvGz, sizeof(kTinyCsvGz)); // the magic is what the gate reads
+    check_read("/tmp/test_file_ingestion_gz_parquet_otterbrix", load_params(path, "auto"), [](const load_result_t& read) {
+        REQUIRE(read.has_error());
+        CHECK(read.error().type == core::error_code_t::bad_copy_file_format);
+    });
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("FileManager: a corrupt gzip body is a clean error, not a crash") {
+    std::array<uint8_t, sizeof(kTinyCsvGz)> corrupt;
+    std::copy(std::begin(kTinyCsvGz), std::end(kTinyCsvGz), corrupt.begin());
+    corrupt[25] ^= 0xff; // inside the deflate stream
+    const std::string path = "/tmp/test_file_ingestion_corrupt.csv.gz";
+    write_bytes(path, corrupt.data(), corrupt.size());
+    check_read("/tmp/test_file_ingestion_gz_corrupt_otterbrix", load_params(path, "csv"), [](const load_result_t& read) {
+        REQUIRE(read.has_error());
+        CHECK(read.error().type == core::error_code_t::invalid_text_representation);
+    });
+    std::filesystem::remove(path);
 }
 
 // ── dump tests ────────────────────────────────────────────────────────────────

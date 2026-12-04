@@ -12,6 +12,8 @@
 #include <components/casts/kernels/string_cast.hpp>
 #include <components/vector/vector_builders.hpp>
 
+#include <optional>
+
 using namespace components;
 
 namespace {
@@ -19,6 +21,41 @@ namespace {
     constexpr size_t null_bitmap_size(size_t column_count) { return (column_count + 7) / 8; }
 
     namespace decimal_parse = components::casts::kernels::detail;
+
+    // The MySQL errno of an engine code, where the wire has one of its own
+    // (MySQL 8.4's numbers, mysql_defs/error.hpp); nullopt: ER_SYNTAX_ERROR.
+    std::optional<frontend::mysql::mysql_error> errno_of(core::error_code_t code) {
+        using frontend::mysql::mysql_error;
+        switch (code) {
+            case core::error_code_t::unimplemented_yet:
+                return mysql_error::ER_NOT_SUPPORTED_YET;
+            case core::error_code_t::table_not_exists:
+                return mysql_error::ER_NO_SUCH_TABLE;
+            case core::error_code_t::undefined_column:
+                return mysql_error::ER_BAD_FIELD_ERROR;
+            case core::error_code_t::unrecognized_function:
+                return mysql_error::ER_SP_DOES_NOT_EXIST;
+            case core::error_code_t::table_already_exists:
+                return mysql_error::ER_TABLE_EXISTS_ERROR;
+            case core::error_code_t::database_already_exists:
+                return mysql_error::ER_DB_CREATE_EXISTS;
+            case core::error_code_t::database_not_exists:
+            case core::error_code_t::schema_not_exists:
+                return mysql_error::ER_BAD_DB_ERROR;
+            case core::error_code_t::unique_violation:
+                return mysql_error::ER_DUP_ENTRY;
+            case core::error_code_t::not_null_violation:
+                return mysql_error::ER_BAD_NULL_ERROR;
+            case core::error_code_t::check_violation:
+                return mysql_error::ER_CHECK_CONSTRAINT_VIOLATED;
+            case core::error_code_t::division_by_zero:
+                return mysql_error::ER_DIVISION_BY_ZERO;
+            case core::error_code_t::numeric_value_out_of_range:
+                return mysql_error::ER_DATA_OUT_OF_RANGE;
+            default:
+                return std::nullopt;
+        }
+    }
 } // namespace
 
 namespace frontend::mysql {
@@ -905,12 +942,10 @@ namespace frontend::mysql {
     }
 
     void mysql_connection::send_statement_error(core::error_code_t code, std::string error) {
-        // A statement the engine does not support is ER_NOT_SUPPORTED_YET, by
-        // COM_QUERY and COM_STMT_PREPARE alike; every other code is
-        // ER_SYNTAX_ERROR until the engine maps its codes.
-        send_error(code == core::error_code_t::unimplemented_yet ? mysql_error::ER_NOT_SUPPORTED_YET
-                                                                 : mysql_error::ER_SYNTAX_ERROR,
-                   std::move(error));
+        // The errno of the engine's code where MySQL has one of its own, by
+        // COM_QUERY and COM_STMT_PREPARE alike; every other refusal is
+        // ER_SYNTAX_ERROR.
+        send_error(errno_of(code).value_or(mysql_error::ER_SYNTAX_ERROR), std::move(error));
     }
 
     boost::asio::awaitable<void> mysql_connection::handle_prepared_stmt(std::string query) {

@@ -2254,6 +2254,29 @@ TEST_CASE("wire parameters: a postgres bool parameter reads every boolin spellin
     server.stop();
 }
 
+// The engine's error codes carry PostgreSQL's own SQLSTATEs: a missing
+// relation is 42P01, a missing column 42703, an unknown function 42883, a
+// relation that is already there 42P07 — not 42601 for all of them alike.
+TEST_CASE("wire errors: postgres answers the engine code's own SQLSTATE") {
+    otterstax::test::session_stack_owner owner(otterstax::test::unique_test_dir("otterstax_wire_pg_sqlstate"));
+    frontend::postgres::postgres_server server(make_config<frontend::postgres::postgres_server>(owner.stack()));
+    server.start();
+    raw_client a(server.local_port());
+    pg_startup(a);
+    pg_ok(a, "CREATE TABLE local.public.t (id bigint, s text)", "CREATE TABLE", 'I');
+
+    CHECK(pg_query(a, "SELECT * FROM local.public.nope").sqlstate() ==
+          frontend::postgres::sql_state::UNDEFINED_TABLE);
+    CHECK(pg_query(a, "SELECT nope FROM local.public.t").sqlstate() ==
+          frontend::postgres::sql_state::UNDEFINED_COLUMN);
+    CHECK(pg_query(a, "SELECT ROUND(1.5)").sqlstate() == frontend::postgres::sql_state::UNDEFINED_FUNCTION);
+    CHECK(pg_query(a, "CREATE TABLE local.public.t (id bigint)").sqlstate() ==
+          frontend::postgres::sql_state::DUPLICATE_TABLE);
+    // A text that does not parse stays 42601.
+    CHECK(pg_query(a, "SELEKT 1").sqlstate() == frontend::postgres::sql_state::SYNTAX_ERROR);
+    server.stop();
+}
+
 // psycopg 3 binds a datetime as timestamp (1114) in text, asyncpg in binary under the type the engine describes:
 // both reach the column as the engine's own value; a parameter compared with a timestamp column is described
 // 1114.

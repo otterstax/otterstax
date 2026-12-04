@@ -400,22 +400,152 @@ namespace frontend::postgres {
                    payload.transaction == otterstax::session::transaction_command_t::rollback;
         }
 
-        // The SQLSTATE of an engine code, where the tests read one; the full
-        // table is otterbrix's to give. nullptr: none.
+        // The SQLSTATE of an engine code: the table the engine's error_code_t
+        // annotates with PostgreSQL's codes (core/result_wrapper.hpp). nullptr:
+        // the caller's default (42601, with its prefix) — sql_parse_error stays
+        // there so a Parse refusal keeps the "Syntax error: " prefix.
         const char* sqlstate_of(core::error_code_t code) {
             switch (code) {
-                case core::error_code_t::transaction_finalized:
-                    return sql_state::IN_FAILED_SQL_TRANSACTION;
                 case core::error_code_t::unimplemented_yet:
                     return sql_state::FEATURE_NOT_SUPPORTED;
-                case core::error_code_t::undefined_prepared_statement:
-                    return sql_state::INVALID_SQL_STATAMENT_NAME;
-                case core::error_code_t::no_active_sql_transaction:
-                    return sql_state::NO_ACTIVE_SQL_TRANSACTION;
+                case core::error_code_t::transaction_finalized:
+                    return sql_state::IN_FAILED_SQL_TRANSACTION;
+                case core::error_code_t::missing_savepoint:
+                    return sql_state::INVALID_SAVEPOINT_SPECIFICATION;
+                case core::error_code_t::database_already_exists:
+                    return sql_state::DUPLICATE_DATABASE;
+                case core::error_code_t::database_not_exists:
+                    return sql_state::INVALID_CATALOG_NAME;
+                case core::error_code_t::table_already_exists:
+                    return sql_state::DUPLICATE_TABLE;
+                case core::error_code_t::table_not_exists:
+                    return sql_state::UNDEFINED_TABLE;
+                case core::error_code_t::invalid_parameter:
+                    return sql_state::INVALID_PARAMETER_VALUE;
+                case core::error_code_t::unrecognized_function:
+                    return sql_state::UNDEFINED_FUNCTION;
+                case core::error_code_t::out_of_memory:
+                    return sql_state::OUT_OF_MEMORY;
+                case core::error_code_t::data_corruption:
+                    return sql_state::DATA_CORRUPTED;
+                case core::error_code_t::io_error:
+                    return sql_state::IO_ERROR;
+                case core::error_code_t::write_conflict:
+                    return sql_state::WRITE_CONFLICT;
+                case core::error_code_t::connection_closed:
+                    return sql_state::CONNECTION_FAILURE;
+                case core::error_code_t::active_sql_transaction:
+                    return sql_state::ACTIVE_SQL_TRANSACTION;
+                case core::error_code_t::dependent_objects_still_exist:
+                    return sql_state::DEPENDENT_OBJECTS_STILL_EXIST;
+                case core::error_code_t::schema_already_exists:
+                    return sql_state::DUPLICATE_SCHEMA;
+                case core::error_code_t::schema_not_exists:
+                    return sql_state::INVALID_SCHEMA_NAME;
                 case core::error_code_t::indeterminate_datatype:
                     return sql_state::INDETERMINATE_DATATYPE;
                 case core::error_code_t::ambiguous_parameter:
                     return sql_state::AMBIGUOUS_PARAMETER;
+                case core::error_code_t::duplicate_object:
+                    return sql_state::DUPLICATE_OBJECT;
+                case core::error_code_t::duplicate_column:
+                    return sql_state::DUPLICATE_COLUMN;
+                case core::error_code_t::undefined_object:
+                    return sql_state::UNDEFINED_OBJECT;
+                case core::error_code_t::invalid_function_definition:
+                    return sql_state::INVALID_FUNCTION_DEFINITION;
+                case core::error_code_t::lock_file_exists:
+                    return sql_state::LOCK_FILE_EXISTS;
+                case core::error_code_t::duplicate_function:
+                    return sql_state::DUPLICATE_FUNCTION;
+                case core::error_code_t::wrong_object_type:
+                    return sql_state::WRONG_OBJECT_TYPE;
+                case core::error_code_t::internal_error:
+                    return sql_state::INTERNAL_ERROR;
+                case core::error_code_t::undefined_column:
+                    return sql_state::UNDEFINED_COLUMN;
+                case core::error_code_t::datatype_mismatch:
+                    return sql_state::DATATYPE_MISMATCH;
+                case core::error_code_t::ambiguous_column:
+                    return sql_state::AMBIGUOUS_COLUMN;
+                case core::error_code_t::invalid_table_definition:
+                    return sql_state::INVALID_TABLE_DEFINITION;
+                case core::error_code_t::invalid_object_definition:
+                    return sql_state::INVALID_OBJECT_DEFINITION;
+                case core::error_code_t::protocol_violation:
+                    return sql_state::PROTOCOL_VIOLATION;
+                case core::error_code_t::numeric_value_out_of_range:
+                    return sql_state::NUMERIC_VALUE_OUT_OF_RANGE;
+                case core::error_code_t::division_by_zero:
+                    return sql_state::DIVISION_BY_ZERO;
+                case core::error_code_t::cannot_coerce:
+                    return sql_state::CANNOT_COERCE;
+                case core::error_code_t::cardinality_violation:
+                    return sql_state::CARDINALITY_VIOLATION;
+                case core::error_code_t::invalid_row_count_in_limit_clause:
+                    return sql_state::INVALID_ROW_COUNT_IN_LIMIT_CLAUSE;
+                case core::error_code_t::invalid_row_count_in_result_offset_clause:
+                    return sql_state::INVALID_ROW_COUNT_IN_RESULT_OFFSET_CLAUSE;
+                case core::error_code_t::program_limit_exceeded:
+                    return sql_state::PROGRAM_LIMIT_EXCEEDED;
+                case core::error_code_t::invalid_text_representation:
+                    return sql_state::INVALID_TEXT_REPRESENTATION;
+                case core::error_code_t::invalid_datetime_format:
+                    return sql_state::INVALID_DATETIME_FORMAT;
+                case core::error_code_t::null_value_no_indicator_parameter:
+                    return sql_state::NULL_VALUE_NO_INDICATOR_PARAMETER;
+                case core::error_code_t::null_value_not_allowed:
+                    return sql_state::NULL_VALUE_NOT_ALLOWED;
+                case core::error_code_t::invalid_regular_expression:
+                    return sql_state::INVALID_REGULAR_EXPRESSION;
+                case core::error_code_t::ambiguous_function:
+                    return sql_state::AMBIGUOUS_FUNCTION;
+                case core::error_code_t::grouping_error:
+                    return sql_state::GROUPING_ERROR;
+                case core::error_code_t::statement_too_complex:
+                    return sql_state::STATEMENT_TOO_COMPLEX;
+                case core::error_code_t::check_violation:
+                    return sql_state::CHECK_VIOLATION;
+                case core::error_code_t::not_null_violation:
+                    return sql_state::NOT_NULL_VIOLATION;
+                case core::error_code_t::unique_violation:
+                    return sql_state::UNIQUE_VIOLATION;
+                case core::error_code_t::foreign_key_violation:
+                    return sql_state::FOREIGN_KEY_VIOLATION;
+                case core::error_code_t::invalid_foreign_key:
+                    return sql_state::INVALID_FOREIGN_KEY;
+                case core::error_code_t::invalid_column_reference:
+                    return sql_state::INVALID_COLUMN_REFERENCE;
+                case core::error_code_t::ambiguous_alias:
+                    return sql_state::AMBIGUOUS_ALIAS;
+                case core::error_code_t::duplicate_alias:
+                    return sql_state::DUPLICATE_ALIAS;
+                case core::error_code_t::index_corrupted:
+                    return sql_state::INDEX_CORRUPTED;
+                case core::error_code_t::no_active_sql_transaction:
+                    return sql_state::NO_ACTIVE_SQL_TRANSACTION;
+                case core::error_code_t::object_not_in_prerequisite_state:
+                    return sql_state::OBJECT_NOT_IN_PREREQUISITE_STATE;
+                case core::error_code_t::insufficient_resources:
+                    return sql_state::INSUFFICIENT_RESOURCES;
+                case core::error_code_t::undefined_prepared_statement:
+                    return sql_state::INVALID_SQL_STATAMENT_NAME;
+                case core::error_code_t::duplicate_prepared_statement:
+                    return sql_state::DUPLICATE_PREPARED_STATEMENT;
+                case core::error_code_t::undefined_parameter:
+                    return sql_state::UNDEFINED_PARAMETER;
+                case core::error_code_t::windowing_error:
+                    return sql_state::WINDOWING_ERROR;
+                case core::error_code_t::undefined_cursor:
+                    return sql_state::UNDEFINED_CURSOR;
+                case core::error_code_t::duplicate_cursor:
+                    return sql_state::DUPLICATE_CURSOR;
+                case core::error_code_t::object_in_use:
+                    return sql_state::OBJECT_IN_USE;
+                case core::error_code_t::read_only_sql_transaction:
+                    return sql_state::READ_ONLY_SQL_TRANSACTION;
+                case core::error_code_t::bad_copy_file_format:
+                    return sql_state::BAD_COPY_FILE_FORMAT;
                 default:
                     return nullptr;
             }
@@ -1737,8 +1867,8 @@ namespace frontend::postgres {
             assert(wire_type.has_value() && "Describe: column types were checked above");
             // A column without a name (SELECT 1) has no alias in the prepared
             // schema, and alias() has no null guard for such a type; it goes out
-            // with the empty name an executed result gives it.
-            field_desc.emplace_back(column.has_alias() ? column.alias() : std::string{}, *wire_type);
+            // under PostgreSQL's own name for it, as the executed result does.
+            field_desc.emplace_back(column.has_alias() ? column.alias() : std::string{"?column?"}, *wire_type);
         }
 
         packets.emplace_back(build_row_description(writer_, std::move(field_desc), format));

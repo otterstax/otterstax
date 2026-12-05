@@ -95,7 +95,7 @@ Example, from the quick start stack: `sales.ops.orders` (MariaDB, database `ops`
 (ClickHouse). Find quick start names in `examples/quick_start/README.md`. For
 another deployment, get the connection aliases and namespaces from its config.
 `federation.public.remote_names` records original remote spellings, including
-table entries with `attoid = 0`. On rc-7, querying `information_schema.tables`
+table entries with `attoid = 0`. On rc-8, querying `information_schema.tables`
 on this stack returns a missing-relation error.
 
 An unresolved two- or three-part relation can return `42601` on the PostgreSQL
@@ -179,7 +179,7 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | Struct field in `WHERE` / JOIN key | `WHERE (<struct>).<field> = ...` | ✅ |
 | `IS NULL` on a struct field | `(<struct>).<field> IS NULL` | ✅ |
 | Struct access on a **remote** column | `(<struct>).<field>` over a remote scan | ⚠️ engine path + known shape only |
-| Multi-dimensional ARRAY | `INT[][]`, ClickHouse `Array(Array(Int32))` | ⚠️ local create/insert and ClickHouse reads work on rc-7; PG wire returns the nested array as text |
+| Multi-dimensional ARRAY | `INT[][]`, ClickHouse `Array(Array(Int32))` | ⚠️ local create/insert and ClickHouse reads work on rc-8; PG wire returns the nested array as text |
 
 ### DDL
 
@@ -252,7 +252,7 @@ Apply these to turn a `⚠️`/`❌` into a `✅`:
    Writes do not fall back (DML rows above).
 4. **Prefer `WHERE`-side struct access on remote columns**; for projecting remote
    struct fields, mirror a known-good shape rather than improvising.
-5. **Where a `CAST` runs depends on the backend.** On rc-7, casting the quick start
+5. **Where a `CAST` runs depends on the backend.** On rc-8, casting the quick start
    MariaDB `orders.amount` from DOUBLE to BIGINT reads the filtered raw column
    and performs the cast in the engine (the dialect writes no cast that must
    round and range-check). A PostgreSQL connection takes the whole block as one

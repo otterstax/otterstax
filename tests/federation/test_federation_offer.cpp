@@ -327,8 +327,9 @@ TEST_CASE("offer: an UPDATE narrowing its value to the column is one statement w
     }
     SECTION("a DOUBLE narrowed to FLOAT") {
         CHECK(written("my", "f = 2.5").find("`f` = 2.5 ") != std::string::npos);
+        // otterbrix rc-8 folds the validator's CAST(1 AS DOUBLE) into the DOUBLE value 1: the sum is still DOUBLE.
         CHECK(written("my", "f = f + 1") ==
-              "write UPDATE `shop`.`counts` SET `f` = (CAST(`f` AS DOUBLE) + CAST(1 AS DOUBLE)) WHERE `id` = 1; @txn");
+              "write UPDATE `shop`.`counts` SET `f` = (CAST(`f` AS DOUBLE) + 1) WHERE `id` = 1; @txn");
         CHECK(written("ch", "f = 2.5").find("CAST(2.5 AS Float32)") != std::string::npos);
         stack.backend("ch").clear();
         auto refused = stack.refused("UPDATE ch.shop.counts SET f = f + 1 WHERE id = 1;");
@@ -383,4 +384,190 @@ TEST_CASE("offer: a ClickHouse mutation that failed is killed and the table take
     stack.backend("ch").clear();
     stack.ok("UPDATE ch.shop.counts SET i = i + 1 WHERE id = 1;");
     CHECK(starting_with(stack.backend("ch").log(), "write ALTER TABLE `Shop`.`Counts` UPDATE ").size() == 1);
+}
+
+// otterbrix rc-8 hands storage_append every column of the table and names what the statement did not
+// write (insert_defaults_t): a column it did not name is left out of the INSERT, so the backend fills
+// its own DEFAULT; a DEFAULT cell of VALUES is the keyword where the dialect has one.
+TEST_CASE("offer: an INSERT leaves what the statement did not write to the backend's DEFAULT") {
+    auto owned = make_stack();
+    auto& stack = *owned;
+    stack.open();
+    for (const auto& d : dialects()) {
+        INFO(d.connection);
+        const auto& q = d.quote;
+        stack.ok("INSERT INTO " + table_of(d, "orders") + " (id, note) VALUES (7, 'x');");
+        auto sent = starting_with(stack.backend(d.connection).log(), "write ");
+        REQUIRE_FALSE(sent.empty());
+        INFO(sent.back());
+        CHECK(sent.back().find("(" + q + "id" + q + ", " + q + "note" + q + ") VALUES (7, 'x')") != std::string::npos);
+        CHECK(sent.back().find(q + "amount" + q) == std::string::npos);
+
+        // DEFAULT in every row of a column: the column is left out, on every dialect.
+        stack.ok("INSERT INTO " + table_of(d, "orders") + " VALUES (8, DEFAULT, 'y'), (9, DEFAULT, 'z');");
+        sent = starting_with(stack.backend(d.connection).log(), "write ");
+        INFO(sent.back());
+        CHECK(sent.back().find("(" + q + "id" + q + ", " + q + "note" + q + ") VALUES (8, 'y'), (9, 'z')") !=
+              std::string::npos);
+    }
+    // DEFAULT in some rows: the keyword on PostgreSQL and MySQL, refused on ClickHouse.
+    for (const auto& d : dialects()) {
+        INFO(d.connection);
+        const std::string sql = "INSERT INTO " + table_of(d, "orders") + " VALUES (10, 1, 'p'), (11, DEFAULT, 'q');";
+        if (d.kind == backend_type_t::ClickHouse) {
+            CHECK(stack.refused(sql).type == core::error_code_t::unimplemented_yet);
+            continue;
+        }
+        stack.ok(sql);
+        const auto sent = starting_with(stack.backend(d.connection).log(), "write ");
+        INFO(sent.back());
+        CHECK(sent.back().find("VALUES (10, 1, 'p'), (11, DEFAULT, 'q')") != std::string::npos);
+    }
+}
+
+// A statement's DEFAULT ordinals are statement-wide, across its write messages: the second portion
+// of one INSERT takes its ordinals from the first. (A mixed DEFAULT is refused on ClickHouse — the
+// boundary the unit test pins — so this loop covers PostgreSQL and MySQL.)
+TEST_CASE("remote INSERT keeps backend defaults across write batches") {
+    auto owned = make_stack();
+    auto& stack = *owned;
+    stack.open();
+    for (const auto& d : dialects()) {
+        if (d.kind == backend_type_t::ClickHouse) {
+            continue;
+        }
+        CAPTURE(d.connection);
+        const auto limit = otterstax::federation::max_rows_per_write(d.kind);
+        const auto name = table_of(d, "orders");
+        const auto values = "INSERT INTO " + name + " (id, note) VALUES ";
+        std::string sql = values + "(1, DEFAULT)";
+        for (std::uint64_t id = 2; id <= limit; ++id) {
+            sql += ", (" + std::to_string(id) + ", 'explicit')";
+        }
+        // The second portion holds two rows, one DEFAULT: the column is not DEFAULT in every row of
+        // that chunk, so the keyword is written — at the statement's row the offset names.
+        sql += ", (" + std::to_string(limit + 1) + ", DEFAULT), (" + std::to_string(limit + 2) + ", 'tail');";
+
+        stack.backend(d.connection).clear();
+        stack.ok(sql);
+        stack.ok(values + "(1, DEFAULT), (2, 'next');");
+        const auto writes = starting_with(stack.backend(d.connection).log(), "write INSERT");
+        REQUIRE(writes.size() >= 3);
+        const auto columns = " (" + d.quote + "id" + d.quote + ", " + d.quote + "note" + d.quote + ") VALUES ";
+        CHECK(writes.front().find(columns + "(1, DEFAULT), (2, 'explicit')") != std::string::npos);
+        CHECK(writes[writes.size() - 2].find(columns + "(" + std::to_string(limit + 1) + ", DEFAULT), (" +
+                                             std::to_string(limit + 2) + ", 'tail')") != std::string::npos);
+        CHECK(writes.back().find(columns + "(1, DEFAULT), (2, 'next')") != std::string::npos);
+    }
+}
+
+// A second INSERT of the same transaction numbers its own rows from 0. (ClickHouse refuses a write
+// inside a block, so it is left out.)
+TEST_CASE("remote INSERT: two statements in one transaction keep their own DEFAULT ordinals") {
+    auto owned = make_stack();
+    auto& stack = *owned;
+    stack.open();
+    for (const auto& d : dialects()) {
+        if (d.kind == backend_type_t::ClickHouse) {
+            continue;
+        }
+        CAPTURE(d.connection);
+        const auto limit = otterstax::federation::max_rows_per_write(d.kind);
+        const auto name = table_of(d, "orders");
+        const auto values = "INSERT INTO " + name + " (id, note) VALUES ";
+        std::string first = values + "(1, DEFAULT)";
+        for (std::uint64_t id = 2; id <= limit; ++id) {
+            first += ", (" + std::to_string(id) + ", 'explicit')";
+        }
+        // Two rows in the second portion, one DEFAULT — the keyword is written at the offset.
+        first += ", (" + std::to_string(limit + 1) + ", DEFAULT), (" + std::to_string(limit + 2) + ", 'tail');";
+
+        stack.backend(d.connection).clear();
+        stack.ok("BEGIN;");
+        stack.ok(first);
+        stack.ok(values + "(1, DEFAULT), (2, 'next');");
+        stack.ok("COMMIT;");
+        const auto writes = starting_with(stack.backend(d.connection).log(), "write INSERT");
+        REQUIRE(writes.size() == 3);
+        const auto columns = " (" + d.quote + "id" + d.quote + ", " + d.quote + "note" + d.quote + ") VALUES ";
+        CHECK(writes.front().find(columns + "(1, DEFAULT), (2, 'explicit')") != std::string::npos);
+        CHECK(writes[1].find(columns + "(" + std::to_string(limit + 1) + ", DEFAULT), (" +
+                             std::to_string(limit + 2) + ", 'tail')") != std::string::npos);
+        // Its own statement numbers from 0: row 1 takes the backend's DEFAULT, not a stale offset.
+        CHECK(writes.back().find(columns + "(1, DEFAULT), (2, 'next')") != std::string::npos);
+        for (const auto& write : writes) {
+            CHECK(write.find(" @txn") != std::string::npos);
+        }
+    }
+}
+
+// rc-8's length/substring count UTF-8 characters; PostgreSQL pushes them only for a proven value
+// (the column's backend type is not known to the generator) while MySQL / ClickHouse keep pushing.
+TEST_CASE("offer: character functions agree with Otterbrix over UTF-8 text") {
+    auto owned = make_stack();
+    auto& stack = *owned;
+    for (const auto& d : dialects()) {
+        stack.backend(d.connection)
+            .add_table({d.database,
+                        d.schema,
+                        "texts",
+                        {column("note", logical_type::TEXT), column("offset_value", logical_type::BIGINT)},
+                        {{std::string{"aébc"}, std::int64_t{2}}}});
+    }
+    stack.open();
+    CHECK(rows_of(stack.ok("SELECT length('aébc'), substring('aébc', 2, 2), substring('aébc', -1, 3);")) ==
+          std::vector<std::string>{"4|éb|a"});
+
+    for (const auto& d : dialects()) {
+        CAPTURE(d.connection);
+        const auto name = table_of(d, "texts");
+        const bool pg = d.kind == backend_type_t::PostgreSQL;
+        const std::string length = d.kind == backend_type_t::ClickHouse ? "lengthUTF8(" : "CHAR_LENGTH(";
+        const std::string slice = d.kind == backend_type_t::ClickHouse ? "substringUTF8(" : "SUBSTRING(";
+        stack.backend(d.connection)
+            .on_scan([length, slice](const std::string& sql,
+                                    std::pmr::memory_resource* resource) -> std::optional<components::vector::data_chunk_t> {
+                // The literal's query reads `note` beside the calls so the block keeps its table.
+                if (sql.find("'aébc'") != std::string::npos && sql.find(length) != std::string::npos) {
+                    return chunk_of(resource,
+                                    {column("n", logical_type::BIGINT),
+                                     column("s", logical_type::TEXT),
+                                     column("m", logical_type::TEXT)},
+                                    {{std::int64_t{4}, std::string{"éb"}, std::string{"aébc"}}});
+                }
+                if (sql.find(length) != std::string::npos && sql.find(slice) != std::string::npos) {
+                    return chunk_of(resource, {column("n", logical_type::BIGINT), column("s", logical_type::TEXT)},
+                                    {{std::int64_t{4}, std::string{"éb"}}});
+                }
+                return std::nullopt;
+            });
+        // A *column* operand: PostgreSQL does not push it (the column's backend type is unknown);
+        // MySQL and ClickHouse do. The engine answers the same rows either way.
+        CHECK(rows_of(stack.ok("SELECT length(note) AS n, substring(note, 2, 2) AS s FROM " + name + ";")) ==
+              std::vector<std::string>{"4|éb"});
+        const auto pushed = last_read(stack, d);
+        INFO(pushed);
+        CHECK((pushed.find(length) != std::string::npos) == !pg);
+        CHECK((pushed.find(slice) != std::string::npos) == !pg);
+
+        CHECK(rows_of(stack.ok("SELECT substring(note, -1, 3) AS s FROM " + name + ";")) ==
+              std::vector<std::string>{"a"});
+        CHECK(last_read(stack, d).find(slice) == std::string::npos);
+
+        CHECK(rows_of(stack.ok("SELECT substring(note, offset_value, 2) AS s FROM " + name + ";")) ==
+              std::vector<std::string>{"éb"});
+        CHECK(last_read(stack, d).find(slice) == std::string::npos);
+        CHECK(rows_of(stack.ok("SELECT substring(note, 2147483648, 2) AS s FROM " + name + ";")) ==
+              std::vector<std::string>{""});
+        CHECK(last_read(stack, d).find(slice) == std::string::npos);
+
+        // A literal operand is the text as it will be sent: pushed on every dialect, PostgreSQL
+        // included.
+        CHECK(rows_of(stack.ok("SELECT length('aébc') AS n, substring('aébc', 2, 2) AS s, note AS m FROM " + name +
+                               ";")) == std::vector<std::string>{"4|éb|aébc"});
+        const auto literal_pushed = last_read(stack, d);
+        INFO(literal_pushed);
+        CHECK(literal_pushed.find(length) != std::string::npos);
+        CHECK(literal_pushed.find(slice) != std::string::npos);
+    }
 }

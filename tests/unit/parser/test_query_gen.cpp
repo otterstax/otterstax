@@ -223,16 +223,18 @@ std::string single_value_literal(const std::string& values_sql) {
 core::result_wrapper_t<std::string> insert_values(const components::vector::data_chunk_t& chunk,
                                                   backend_type_t backend,
                                                   std::pmr::memory_resource* resource) {
-    std::vector<std::string> columns;
-    std::vector<std::size_t> indexes;
-    for (std::size_t i = 0; i < chunk.column_count(); ++i) {
-        columns.push_back("c" + std::to_string(i));
-        indexes.push_back(i);
+    const auto count = chunk.column_count();
+    std::vector<std::string> names;
+    std::vector<sql_gen::insert_column_t> columns;
+    names.reserve(count); // Keep the names referenced by columns in place.
+    columns.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        names.push_back("c" + std::to_string(i));
+        columns.push_back({names.back(), i, {}});
     }
     auto sql = sql_gen::generate_insert_rows(backend,
                                              qualified_name_t{core::dbname_t{"db"}, core::schema_t{"db"}, core::relname_t{"t"}},
                                              columns,
-                                             indexes,
                                              chunk,
                                              resource);
     if (sql.has_error()) {
@@ -1060,8 +1062,8 @@ TEST_CASE("generate_insert_rows: a TIMESTAMPTZ is the instant in every dialect")
 TEST_CASE("generate_insert_rows: a ClickHouse timestamp row is read under date_time_input_format best_effort") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     auto* resource = &arena;
-    const std::vector<std::string> columns{"c0"};
-    const std::vector<std::size_t> indexes{0};
+    const std::string column_name{"c0"};
+    const std::vector<sql_gen::insert_column_t> columns{{column_name, 0, {}}};
     const qualified_name_t table{core::dbname_t{"db"}, core::schema_t{"db"}, core::relname_t{"t"}};
     auto chunk_of = [&](const components::vector::vector_t& value) {
         std::pmr::vector<components::types::complex_logical_type> fields(resource);
@@ -1074,16 +1076,16 @@ TEST_CASE("generate_insert_rows: a ClickHouse timestamp row is read under date_t
     const auto instant = components::vector::make_scalar(
         resource,
         core::date::timestamptz_t{core::date::microseconds{3600LL * 1000000}});
-    auto ts = sql_gen::generate_insert_rows(backend_type_t::ClickHouse, table, columns, indexes, chunk_of(instant), resource);
+    auto ts = sql_gen::generate_insert_rows(backend_type_t::ClickHouse, table, columns, chunk_of(instant), resource);
     REQUIRE_FALSE(ts.has_error());
     CHECK(ts.value() ==
           "INSERT INTO `db`.`t` (`c0`) SETTINGS date_time_input_format = 'best_effort' "
           "VALUES ('2000-01-01 01:00:00Z');");
-    auto my = sql_gen::generate_insert_rows(backend_type_t::MySQL, table, columns, indexes, chunk_of(instant), resource);
+    auto my = sql_gen::generate_insert_rows(backend_type_t::MySQL, table, columns, chunk_of(instant), resource);
     REQUIRE_FALSE(my.has_error());
     CHECK(my.value().find("SETTINGS") == std::string::npos);
     const auto date = components::vector::make_scalar(resource, core::date::date_t{core::date::days{1}});
-    auto d = sql_gen::generate_insert_rows(backend_type_t::ClickHouse, table, columns, indexes, chunk_of(date), resource);
+    auto d = sql_gen::generate_insert_rows(backend_type_t::ClickHouse, table, columns, chunk_of(date), resource);
     REQUIRE_FALSE(d.has_error());
     CHECK(d.value() == "INSERT INTO `db`.`t` (`c0`) VALUES (toDate('2000-01-02'));");
 }
@@ -1096,6 +1098,50 @@ TEST_CASE("generate_insert_rows: an unsupported value type is unimplemented_yet,
                               resource);
     REQUIRE(literal.has_error());
     REQUIRE(literal.error().type == core::error_code_t::unimplemented_yet);
+}
+
+// otterbrix rc-8 names the DEFAULT cells of VALUES (storage_contract's insert_defaults_t): the
+// backend actor hands them on per column, rows of the chunk, and each is the dialect's keyword.
+TEST_CASE("generate_insert_rows: a DEFAULT cell is the keyword on PostgreSQL and MySQL") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+
+    std::pmr::vector<components::types::complex_logical_type> fields(resource);
+    fields.emplace_back(components::types::logical_type::BIGINT, "id");
+    fields.emplace_back(components::types::logical_type::BIGINT, "n");
+    components::vector::data_chunk_t chunk(resource, fields);
+    chunk.set_value(0, 0, int64_t{1});
+    chunk.set_value(1, 0, int64_t{10});
+    chunk.set_value(0, 1, int64_t{2});
+    chunk.set_value(1, 1, int64_t{20});
+    chunk.set_cardinality(2);
+
+    const qualified_name_t table{core::dbname_t{"db"}, core::schema_t{"db"}, core::relname_t{"t"}};
+    const std::string id_name{"id"};
+    const std::string n_name{"n"};
+    const std::vector<std::uint64_t> no_default;
+    const std::vector<std::uint64_t> second_row_default{1};
+    const std::vector<sql_gen::insert_column_t> columns{{id_name, 0, no_default}, {n_name, 1, second_row_default}};
+
+    auto pg = sql_gen::generate_insert_rows(backend_type_t::PostgreSQL, table, columns, chunk, resource);
+    REQUIRE_FALSE(pg.has_error());
+    REQUIRE(pg.value().find("VALUES (1, 10), (2, DEFAULT)") != std::string::npos);
+
+    auto my = sql_gen::generate_insert_rows(backend_type_t::MySQL, table, columns, chunk, resource);
+    REQUIRE_FALSE(my.has_error());
+    REQUIRE(my.value().find("VALUES (1, 10), (2, DEFAULT)") != std::string::npos);
+
+    // The ClickHouse boundary (TODO in the header): a DEFAULT cell is refused, never written as the
+    // NULL the chunk holds.
+    auto ch = sql_gen::generate_insert_rows(backend_type_t::ClickHouse, table, columns, chunk, resource);
+    REQUIRE(ch.has_error());
+    REQUIRE(ch.error().type == core::error_code_t::unimplemented_yet);
+
+    // A column index past the row is the caller's mistake.
+    const std::vector<sql_gen::insert_column_t> past{{id_name, 2, no_default}};
+    auto bad = sql_gen::generate_insert_rows(backend_type_t::PostgreSQL, table, past, chunk, resource);
+    REQUIRE(bad.has_error());
+    REQUIRE(bad.error().type == core::error_code_t::invalid_parameter);
 }
 
 TEST_CASE("generate_query: string parameter is escaped in UPDATE SET and in a SELECT constant") {
@@ -2321,7 +2367,6 @@ TEST_CASE("characterization: UPDATE SET operators and functions written as SQL p
     auto* resource = &arena;
     GreenplumParser parser(resource);
 
-    const auto parse_error = core::error_code_t::sql_parse_error;
     const auto unsupported = core::error_code_t::unimplemented_yet;
     // rc-3 lowers the operator spellings and the named calls to the same
     // function, so each pair below has one outcome.
@@ -2360,8 +2405,8 @@ TEST_CASE("characterization: UPDATE SET operators and functions written as SQL p
             // the SQL-standard aggregates case-insensitively.
             {"lower(s)", set_a_is("LOWER(`s`)", "LOWER(\"s\")", "lower(`s`)")},
             {"coalesce(a, 0)", set_a_is("COALESCE(`a`, 0)", "COALESCE(\"a\", 0)", "coalesce(`a`, 0)")},
-            // Still refused, by the transformer rather than the generator.
-            {"s || 'x'", parse_refuses_everywhere(parse_error, "invalid compare operand")},
+            // otterbrix rc-8 transforms `||` into the function textcat, which no dialect is sent.
+            {"s || 'x'", generate_refuses_everywhere(unsupported, "function is not pushed down to the backend: textcat")},
             // The cast keeps its column operand. Each dialect spells the target
             // type its own way: MySQL CAST takes SIGNED / UNSIGNED / CHAR rather
             // than a column type name.
@@ -2370,28 +2415,120 @@ TEST_CASE("characterization: UPDATE SET operators and functions written as SQL p
         resource);
 }
 
-TEST_CASE("characterization: length is pushed down as each dialect's byte-counting spelling") {
+TEST_CASE("characterization: length counts characters in each dialect") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     auto* resource = &arena;
     GreenplumParser parser(resource);
 
-    // The engine's own length counts bytes, so each dialect is given the spelling
-    // that counts bytes there rather than the one that shares the name: PostgreSQL
-    // length() counts characters, and MariaDB in Oracle mode redefines LENGTH as
-    // CHAR_LENGTH. ClickHouse keeps `length` — always bytes, and unlike its
-    // OCTET_LENGTH alias it needs no version floor.
+    // A PostgreSQL *column's* backend type is not on the generation path: the catalog registers
+    // TEXT, VARCHAR, character(n) and bytea all as TEXT, so the column stays with the engine.
+    const auto unsupported = core::error_code_t::unimplemented_yet;
+    const auto pg_column_refuses = generate_refuses(
+        unsupported,
+        "length on PostgreSQL is pushed down only for text literals or bound text values");
     check_set_values(parser,
                      {
-                         {"length(s)", set_a_is("OCTET_LENGTH(`s`)", "OCTET_LENGTH(\"s\")", "length(`s`)")},
+                         {"length(s)",
+                          dialect_outcomes_t{
+                              sql_is("UPDATE `bill`.`orders` SET `a` = CHAR_LENGTH(`s`) WHERE `id` = 1;"),
+                              pg_column_refuses,
+                              sql_is("ALTER TABLE `bill`.`orders` UPDATE `a` = lengthUTF8(`s`) WHERE `id` = 1 "
+                                     "SETTINGS mutations_sync = 2;")}},
                      },
                      resource);
 
     check_dialects(parser,
                    "SELECT length(name) AS n FROM mysql.bill.schema.orders;",
-                   {sql_is("SELECT OCTET_LENGTH(`name`) AS `n` FROM `bill`.`orders`;"),
-                    sql_is("SELECT OCTET_LENGTH(\"name\") AS \"n\" FROM \"schema\".\"orders\";"),
-                    sql_is("SELECT length(`name`) AS `n` FROM `bill`.`orders`;")},
+                   {sql_is("SELECT CHAR_LENGTH(`name`) AS `n` FROM `bill`.`orders`;"),
+                    pg_column_refuses,
+                    sql_is("SELECT lengthUTF8(`name`) AS `n` FROM `bill`.`orders`;")},
                    resource);
+
+    // A literal is the text as it will be sent — inside the proven range on every dialect.
+    check_dialects(parser,
+                   "SELECT length('name') AS n FROM mysql.bill.schema.orders;",
+                   {sql_is("SELECT CHAR_LENGTH('name') AS `n` FROM `bill`.`orders`;"),
+                    sql_is("SELECT CHAR_LENGTH('name') AS \"n\" FROM \"schema\".\"orders\";"),
+                    sql_is("SELECT lengthUTF8('name') AS `n` FROM `bill`.`orders`;")},
+                   resource);
+}
+
+TEST_CASE("characterization: substring preserves character offsets and dialect-specific bounds") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    GreenplumParser parser(&arena);
+
+    const auto pg_column_refuses = generate_refuses(
+        core::error_code_t::unimplemented_yet,
+        "substring on PostgreSQL is pushed down only for text literals or bound text values");
+    check_dialects(parser,
+                   "SELECT substring(name, 2, 2) AS s FROM mysql.bill.schema.orders;",
+                   {sql_is("SELECT SUBSTRING(`name`, 2, 2) AS `s` FROM `bill`.`orders`;"),
+                    pg_column_refuses,
+                    sql_is("SELECT substringUTF8(`name`, 2, 2) AS `s` FROM `bill`.`orders`;")},
+                   &arena);
+
+    // A literal string is a value as it will be sent: pushed on every dialect.
+    check_dialects(parser,
+                   "SELECT substring('name', 2, 2) AS s FROM mysql.bill.schema.orders;",
+                   {sql_is("SELECT SUBSTRING('name', 2, 2) AS `s` FROM `bill`.`orders`;"),
+                    sql_is("SELECT SUBSTRING('name', 2, 2) AS \"s\" FROM \"schema\".\"orders\";"),
+                    sql_is("SELECT substringUTF8('name', 2, 2) AS `s` FROM `bill`.`orders`;")},
+                   &arena);
+
+    const auto unsupported = generate_refuses(
+        core::error_code_t::unimplemented_yet,
+        "substring bounds require a positive start and a nonnegative length known at generation");
+    for (const std::string args : {"0, 3", "-1, 3", "2, -1", "id, 3", "2, id"}) {
+        CAPTURE(args);
+        auto parsed = parse_or_die(parser, "SELECT substring(name, " + args + ") AS s FROM mysql.bill.schema.orders;");
+        CHECK(outcome_of_parsed(parsed, backend_type_t::MySQL, &arena) == unsupported);
+        CHECK(outcome_of_parsed(parsed, backend_type_t::ClickHouse, &arena) == unsupported);
+    }
+}
+
+// The shape write_scalar writes as a column — a get_field / group_field with no operand, or an
+// operand-less constant — is a key carrier, not a proven value: PostgreSQL length/substring must
+// refuse it instead of writing the key into CHAR_LENGTH / SUBSTRING.
+TEST_CASE("characterization: a key-only scalar is refused by PostgreSQL length and substring") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    parameter_node_t params(resource);
+    const auto two = params.add_parameter(components::vector::make_scalar(resource, 2), parameter_kind::literal);
+    const auto unsupported = core::error_code_t::unimplemented_yet;
+    const auto pg_length_refuses = generate_refuses(
+        unsupported,
+        "length on PostgreSQL is pushed down only for text literals or bound text values");
+    const auto pg_substring_refuses = generate_refuses(
+        unsupported,
+        "substring on PostgreSQL is pushed down only for text literals or bound text values");
+
+    const auto key_only = [&](scalar_type type) {
+        return make_scalar_expression(resource, type, components::expressions::key_t{resource, "s"});
+    };
+    for (const auto type : {scalar_type::get_field, scalar_type::group_field, scalar_type::constant}) {
+        CAPTURE(static_cast<int>(type));
+        check_manual_dialects(
+            orders_update_of_a(resource, call_of(resource, "length", key_only(type), nullptr)),
+            params,
+            {sql_is("UPDATE `bill`.`orders` SET `a` = CHAR_LENGTH(`s`);"),
+             pg_length_refuses,
+             sql_is("ALTER TABLE `bill`.`orders` UPDATE `a` = lengthUTF8(`s`) WHERE 1 SETTINGS mutations_sync = 2;")},
+            resource);
+        std::pmr::vector<param_storage> args{resource};
+        args.emplace_back(param_storage{key_only(type)});
+        args.emplace_back(read_parameter(resource, two));
+        args.emplace_back(read_parameter(resource, two));
+        auto substring = make_function_expression(resource,
+                                                  function_qualified_name_t{core::function_name_t{"substring"}},
+                                                  std::move(args));
+        check_manual_dialects(
+            orders_update_of_a(resource, substring),
+            params,
+            {sql_is("UPDATE `bill`.`orders` SET `a` = SUBSTRING(`s`, 2, 2);"),
+             pg_substring_refuses,
+             sql_is("ALTER TABLE `bill`.`orders` UPDATE `a` = substringUTF8(`s`, 2, 2) WHERE 1 SETTINGS mutations_sync = 2;")},
+            resource);
+    }
 }
 
 TEST_CASE("characterization: every UPDATE SET expression kind per dialect") {

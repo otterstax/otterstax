@@ -804,7 +804,7 @@ TEST_CASE("mysql protocol over the wire: a refused statement's errno on COM_STMT
     CHECK(refused_with("SELEKT id FROM wp.t") == static_cast<uint16_t>(frontend::mysql::mysql_error::ER_SYNTAX_ERROR));
     CHECK(refused_with("SELECT nope FROM wp.t") ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_BAD_FIELD_ERROR));
-    CHECK(refused_with("SELECT ROUND(1.5)") ==
+    CHECK(refused_with("SELECT otterstax_missing_function(1.5)") ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_SP_DOES_NOT_EXIST));
 
     // The execution refused: the table went between the prepare and the

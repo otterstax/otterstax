@@ -33,7 +33,7 @@ If `conanfile.py` changed, remove the build directory before `conan install`.
   `[[nodiscard]]`; a third-party throw is caught where it is made.
 - **otterbrix first.** What otterbrix lacks is a request to otterbrix, not a workaround in
   OtterStax; a claim about otterbrix is checked in its sources, at the tag `conanfile.py`
-  requires (`otterbrix` `1.0.0b2-rc-7`).
+  requires (`otterbrix` `1.0.0b2-rc-8`).
 - **Namespaces.** `otterstax::{runtime, backends, federation, catalog, session, engine, kafka}`;
   `frontend::{mysql, postgres, spark}`, `flight::*`; the connectors `mysql::` / `pg::` / `ch::`,
   `conn::s3` / `conn::file`; `db::S3Manager`; `sql_gen`, `tsl` (translators); `config::`.

@@ -6,6 +6,7 @@
 #include "config/config.hpp"
 
 #include <actor-zeta/scheduler/sharing_scheduler.hpp>
+#include <core/config.hpp>
 #include <core/pmr.hpp>
 #include <core/result_wrapper.hpp>
 #include <services/engine/engine.hpp>
@@ -62,9 +63,14 @@ namespace otterstax::runtime {
         // (its threads would outlive their pools).
         ~runtime_t();
 
-        // The process-wide arena (core::pmr::otterbrix_resource, as the engine used
-        // before): the engine and every actor allocate from it.
-        [[nodiscard]] std::pmr::memory_resource* resource() noexcept { return &resource_; }
+        // Shared by the engine, actors and frontends.
+        [[nodiscard]] std::pmr::memory_resource* resource() noexcept {
+#if defined(OTTERBRIX_ADDRESS_SANITIZER) || defined(OTTERBRIX_TSAN_ENABLED)
+            return &resource_;
+#else
+            return std::pmr::new_delete_resource();
+#endif
+        }
 
         [[nodiscard]] pool_t* sessions_scheduler() noexcept { return sessions_.get(); }
         [[nodiscard]] pool_t* backends_scheduler() noexcept { return backends_.get(); }
@@ -98,9 +104,10 @@ namespace otterstax::runtime {
         // starting them: no engine runs on them and none may again.
         void engine_pools_spent() noexcept;
 
-        // Declared first, so destroyed last: every actor, engine structure and
-        // queued message the pools may still reference was allocated from it.
+#if defined(OTTERBRIX_ADDRESS_SANITIZER) || defined(OTTERBRIX_TSAN_ENABLED)
+        // Outlives every scheduler and preserves the engine's sanitizer diagnostics.
         core::pmr::otterbrix_resource resource_;
+#endif
         std::unique_ptr<pool_t> general_;
         std::unique_ptr<pool_t> exec_;
         std::unique_ptr<pool_t> disk_;

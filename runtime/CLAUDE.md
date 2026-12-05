@@ -22,13 +22,16 @@ runtime/
 
 ```cpp
 explicit runtime_t(const config::RuntimeConfig& config = {});   // service.runtime
-std::pmr::memory_resource* resource();                          // core::pmr::otterbrix_resource
+std::pmr::memory_resource* resource();                          // shared allocator
 pool_t* sessions_scheduler();
 pool_t* backends_scheduler();
 void stop_sessions();                                           // idempotent; ~session_factory_t's shutdown
 void stop_backends();                                           // idempotent; ~remote_backends_t's shutdown
 // the destructor: stop_sessions, then stop_backends (each pool stopped once)
 ```
+
+The engine, actors and frontends share `std::pmr::new_delete_resource()`.
+ASAN and TSAN builds use `core::pmr::otterbrix_resource` for its sanitizer diagnostics.
 
 `pool_t` is `actor_zeta::scheduler::sharing_scheduler` (otterbrix's `actor_zeta::shared_work`).
 

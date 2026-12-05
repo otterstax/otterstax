@@ -148,17 +148,36 @@ namespace sql_gen {
                         std::pmr::memory_resource* resource,
                         generation_options_t options = {});
 
+    // One column of an INSERT: its spelling on the backend, the column of the data chunk that
+    // carries it, and the statement's rows (absolute, ascending) whose cell is DEFAULT.
+    struct insert_column_t {
+        std::string_view name;
+        std::size_t chunk_index;
+        std::span<const uint64_t> default_rows;
+    };
+
+    // The statement's row the write message's first row is: a statement's rows arrive in portions
+    // and its DEFAULT cells are numbered across them.
+    struct insert_defaults_t {
+        uint64_t first_row{0};
+    };
+
     // The rows of an INSERT into a remote table: INSERT INTO <table> (<columns>) VALUES (...), ...
-    // — `columns[i]` (backend spelling) receives column `column_indexes[i]` of `rows`. `rows` must
-    // hold a row and a column. `returning_columns` not empty: ` RETURNING <them>` (PostgreSQL, MySQL —
-    // MariaDB answers it, MySQL refuses it itself —; unimplemented_yet on ClickHouse).
-    core::result_wrapper_t<std::string> generate_insert_rows(backend_type_t backend,
-                                                             const qualified_name_t& table,
-                                                             std::span<const std::string> columns,
-                                                             std::span<const std::size_t> column_indexes,
-                                                             const components::vector::data_chunk_t& rows,
-                                                             std::pmr::memory_resource* resource,
-                                                             std::span<const std::string> returning_columns = {});
+    // — `columns[i].name` (backend spelling) receives column `columns[i].chunk_index` of `rows`; a
+    // row listed in its `default_rows` (offset by `defaults.first_row`) is the DEFAULT keyword.
+    // The backend boundary: PostgreSQL and MySQL take the keyword; ClickHouse refuses a DEFAULT
+    // cell with `unimplemented_yet` — TODO: confirm the matrix of ClickHouse versions/settings
+    // that accept DEFAULT in VALUES before extending this. `rows` must hold a row and a column.
+    // `returning_columns` not empty: ` RETURNING <them>` (PostgreSQL, MySQL — MariaDB answers it,
+    // MySQL refuses it itself —; unimplemented_yet on ClickHouse).
+    core::result_wrapper_t<std::string>
+    generate_insert_rows(backend_type_t backend,
+                         const qualified_name_t& table,
+                         std::span<const insert_column_t> columns,
+                         const components::vector::data_chunk_t& rows,
+                         std::pmr::memory_resource* resource,
+                         std::span<const std::string> returning_columns = {},
+                         insert_defaults_t defaults = {});
 
     // A client's DDL of a remote table, in the backend's dialect (ClickHouse tables are MergeTree
     // ordered by tuple()).

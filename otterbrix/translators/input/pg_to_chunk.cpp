@@ -9,6 +9,7 @@
 
 #include <components/casts/kernels/string_cast.hpp>
 #include <core/date/date_parse.hpp>
+#include <core/pmr.hpp>
 
 #include <algorithm>
 #include <charconv>
@@ -427,8 +428,14 @@ namespace tsl {
         const int ncolumns = PQnfields(result);
         const size_t nrows = static_cast<size_t>(PQntuples(result));
 
-        std::pmr::vector<value_translator_t> translators(resource);
-        std::pmr::vector<types::complex_logical_type> types(resource);
+        // The response's schema buffers are per-call temporaries: they die with
+        // the call on every exit path, so they sit on a call-local monotonic
+        // arena instead of the shared resource. The chunk copies the types
+        // onto the caller's resource — it already outlived them before, when
+        // they were function locals on that resource; error texts stay there.
+        core::pmr::arena_resource_t arena{resource};
+        std::pmr::vector<value_translator_t> translators(&arena);
+        std::pmr::vector<types::complex_logical_type> types(&arena);
         translators.reserve(ncolumns);
         types.reserve(ncolumns);
 

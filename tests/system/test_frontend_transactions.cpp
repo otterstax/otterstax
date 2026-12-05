@@ -2269,7 +2269,8 @@ TEST_CASE("wire errors: postgres answers the engine code's own SQLSTATE") {
           frontend::postgres::sql_state::UNDEFINED_TABLE);
     CHECK(pg_query(a, "SELECT nope FROM local.public.t").sqlstate() ==
           frontend::postgres::sql_state::UNDEFINED_COLUMN);
-    CHECK(pg_query(a, "SELECT ROUND(1.5)").sqlstate() == frontend::postgres::sql_state::UNDEFINED_FUNCTION);
+    CHECK(pg_query(a, "SELECT otterstax_missing_function(1.5)").sqlstate() ==
+          frontend::postgres::sql_state::UNDEFINED_FUNCTION);
     CHECK(pg_query(a, "CREATE TABLE local.public.t (id bigint)").sqlstate() ==
           frontend::postgres::sql_state::DUPLICATE_TABLE);
     // A text that does not parse stays 42601.

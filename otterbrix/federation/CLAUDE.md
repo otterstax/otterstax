@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Role
 
 `otterbrix/federation/` (library `otterstax_federation`) is the core of the federation on otterbrix
-`1.0.0b2-rc-7` (`docs/embedding-host-api.md` in the otterbrix repo). A remote table is an ordinary row of
+`1.0.0b2-rc-8` (`docs/embedding-host-api.md` in the otterbrix repo). A remote table is an ordinary row of
 otterbrix's catalog in the connection's one engine database (`pg_database.datconnection`; the full form
 `c.d.ns.t` — `d` the connection's configured database on PostgreSQL, `def` on MySQL / ClickHouse — while
 the client writes `c.ns.t`, the engine reading a first part that is a connection as its database; every
@@ -108,7 +108,11 @@ config.yaml, `backend_actor_t`, which turns each message into SQL of the connect
   the receipt's `generated_id` the statement's first (an INSERT cut in several statements keeps the
   first statement's).
 - **Writes.** `storage_append`: one `INSERT … VALUES` per chunk (at most `max_rows_per_write` rows a
-  message), `awaits_publish = false`. ClickHouse: a write inside a transaction block
+  message), `awaits_publish = false`. The chunk holds every column of the table; `insert_defaults_t` names
+  what the statement did not write: a column it did not name is left out of the INSERT (the backend's
+  DEFAULT), a `DEFAULT` cell of VALUES is the keyword on PostgreSQL / MySQL (a column DEFAULT in every row
+  of a chunk is left out of that INSERT; ClickHouse refuses any other `unimplemented_yet`). Its rows are
+  numbered across the statement's messages, which the actor counts per session (`inserts_`). ClickHouse: a write inside a transaction block
   (`ctx.txn.command_id != 0`) is `unimplemented_yet`; a mutation (UPDATE / DELETE) that failed on a
   part is killed by the agent (`kill_failed_mutation`: `KILL MUTATION WHERE database / table /
   mutation_id` of the one mutation the error names, `ch_failed_mutations`; the table is the one
@@ -194,7 +198,7 @@ UPDATE / DELETE whole, a refused UPDATE — one whose source is a local table �
 narrowing its value to the column on a strict and a non-strict MySQL session and on ClickHouse); the
 two-table statements as the generator writes them (`tests/unit/parser/test_query_gen.cpp`: `DELETE ... USING`
 and `UPDATE ... FROM` per dialect, through the parser, pushed down with the source resolved; a LIMIT
-with a second table and an unresolved source refused). A live check on rc-7 confirmed both
+with a second table and an unresolved source refused). A live check on rc-8 confirmed both
 forms on PostgreSQL and MariaDB, including the affected-row count, the stored rows and the
 unchanged source table. There is no automated end-to-end case for these forms in the suite.
 Transactions (autocommit, a block, ROLLBACK,

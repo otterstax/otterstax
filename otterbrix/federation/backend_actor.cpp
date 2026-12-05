@@ -841,6 +841,7 @@ namespace otterstax::federation {
                                     oid_t table_oid,
                                     std::pmr::vector<oid_t> attoids,
                                     std::pmr::vector<data_chunk_t> data,
+                                    disk::insert_defaults_t defaults,
                                     bool returning) {
         std::optional<uint64_t> transaction;
         std::vector<step_t> steps;
@@ -857,8 +858,17 @@ namespace otterstax::federation {
                 co_return refused;
             }
             table->columns = visible_columns(*table, ctx.txn.transaction_id);
-            std::vector<std::string> columns;
-            std::vector<std::size_t> indexes;
+            // `attoids` name every column of the table, the chunk's in order. A column the statement did not
+            // name is left out of the INSERT: the backend fills its own DEFAULT.
+            //
+            // One column of the INSERT as the backend receives it: its spelling there, the column of the
+            // data chunk that carries it, and the statement's rows (absolute) whose cell is DEFAULT.
+            struct column_write_t {
+                std::string_view name;
+                std::size_t chunk_index;
+                std::vector<uint64_t> default_rows;
+            };
+            std::vector<column_write_t> write_columns;
             for (std::size_t i = 0; i < attoids.size(); ++i) {
                 auto column = std::find_if(table->columns.begin(), table->columns.end(), [&](const auto& c) {
                     return c.attoid == attoids[i];
@@ -868,8 +878,33 @@ namespace otterstax::federation {
                                     "table \"" + table->name.to_string() + "\" has no column of attoid " +
                                         std::to_string(static_cast<std::uint32_t>(attoids[i])));
                 }
-                columns.push_back(column->remote);
-                indexes.push_back(i);
+                if (std::find(defaults.omitted_columns.begin(), defaults.omitted_columns.end(), attoids[i]) !=
+                    defaults.omitted_columns.end()) {
+                    continue;
+                }
+                std::vector<uint64_t> rows;
+                for (const auto& cells : defaults.default_cells) {
+                    if (cells.attoid == attoids[i]) {
+                        rows.insert(rows.end(), cells.rows.begin(), cells.rows.end());
+                    }
+                }
+                std::sort(rows.begin(), rows.end());
+                write_columns.push_back({column->remote, i, std::move(rows)});
+            }
+            // The statement's row the message's first is: the rows its earlier messages brought.
+            uint64_t first_row = 0;
+            {
+                uint64_t brought = 0;
+                for (const auto& chunk : data) {
+                    brought += chunk.size();
+                }
+                auto& progress = inserts_[ctx.session];
+                if (progress.transaction != ctx.txn.transaction_id || progress.command != ctx.txn.command_id ||
+                    progress.table != table_oid) {
+                    progress = insert_progress_t{ctx.txn.transaction_id, ctx.txn.command_id, table_oid, 0};
+                }
+                first_row = progress.next_row_offset;
+                progress.next_row_offset += brought;
             }
             const auto all = remote_columns_of(*table);
             for (const auto& column : table->columns) {
@@ -880,14 +915,41 @@ namespace otterstax::federation {
                 if (chunk.size() == 0) {
                     continue;
                 }
-                auto sql = sql_gen::generate_insert_rows(connection_.kind,
-                                                         name,
-                                                         columns,
-                                                         indexes,
-                                                         chunk,
-                                                         resource_,
-                                                         returning ? std::span<const std::string>{all}
-                                                                   : std::span<const std::string>{});
+                const uint64_t chunk_first = first_row;
+                const uint64_t end_row = chunk_first + chunk.size();
+                // A column DEFAULT in every row of the chunk is left out: the backend fills its own
+                // DEFAULT (the ClickHouse boundary is stated once, in generate_insert_rows).
+                std::vector<sql_gen::insert_column_t> chunk_columns;
+                for (const auto& column : write_columns) {
+                    uint64_t defaults_in_chunk = 0;
+                    const uint64_t* previous = nullptr;
+                    for (auto it = std::lower_bound(column.default_rows.begin(), column.default_rows.end(), chunk_first);
+                         it != column.default_rows.end() && *it < end_row;
+                         ++it) {
+                        if (previous == nullptr || *it != *previous) {
+                            ++defaults_in_chunk;
+                            previous = &*it;
+                        }
+                    }
+                    if (defaults_in_chunk == chunk.size()) {
+                        continue;
+                    }
+                    chunk_columns.push_back({column.name, column.chunk_index, column.default_rows});
+                }
+                first_row = end_row;
+                if (chunk_columns.empty()) {
+                    co_return error(core::error_code_t::unimplemented_yet,
+                                    "INSERT into remote table \"" + table->name.to_string() +
+                                        "\" that writes no column (DEFAULT VALUES) is not supported");
+                }
+                auto sql = sql_gen::generate_insert_rows(
+                    connection_.kind,
+                    name,
+                    chunk_columns,
+                    chunk,
+                    resource_,
+                    returning ? std::span<const std::string>{all} : std::span<const std::string>{},
+                    sql_gen::insert_defaults_t{chunk_first});
                 if (sql.has_error()) {
                     co_return sql.error();
                 }
@@ -1544,6 +1606,7 @@ namespace otterstax::federation {
                 }
             }
             waiting_.store(waiters_.size(), std::memory_order_relaxed);
+            inserts_.erase(session);
             for (auto& [transaction, state] : transactions_) {
                 // A COMMIT that runs or ran ends as otterbrix decides (its release follows).
                 if (state.session != session || state.closed || state.preparing || state.prepared) {

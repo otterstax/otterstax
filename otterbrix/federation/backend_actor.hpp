@@ -221,6 +221,7 @@ namespace otterstax::federation {
                        oid_t table_oid,
                        std::pmr::vector<oid_t> attoids,
                        std::pmr::vector<components::vector::data_chunk_t> data,
+                       services::disk::insert_defaults_t defaults,
                        bool returning);
         unique_future<core::result_wrapper_t<services::disk::update_receipt_t>>
         storage_update(execution_context_t ctx,
@@ -542,6 +543,16 @@ namespace otterstax::federation {
         uint64_t next_take_id_{1};
         std::vector<agent_slot_t> agents_;
         std::map<uint64_t, std::size_t> pins_; // transaction -> its agent
+        // The INSERT each session runs: its DEFAULT cells number the statement's rows, not a message's,
+        // so the rows its earlier messages brought are counted here (storage_append).
+        struct insert_progress_t {
+            uint64_t transaction{0};
+            uint64_t command{0};
+            oid_t table{components::catalog::INVALID_OID};
+            // The statement's next row: what its earlier messages brought.
+            uint64_t next_row_offset{0};
+        };
+        std::map<session_id_t, insert_progress_t> inserts_;
         std::deque<waiter_t> waiters_;
         // The discoveries the actor ran, from 1: an agent reads its dialect metadata again when it
         // changed (backend_agent_t::read).

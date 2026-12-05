@@ -161,7 +161,7 @@ only the `CREATE TABLE` from step 3a if you kept the schema. After a full schema
 reset, run `CREATE SCHEMA otter` first.
 
 An older `examples/demo/sql/cleanup.sql` issued `DROP TYPE IF EXISTS` for the composite types.
-On rc-7 that can leave `address_t` or `spec_t` unusable while a catalog entry
+On rc-8 that can leave `address_t` or `spec_t` unusable while a catalog entry
 still blocks recreation. If step 3a hits that state, use a fresh local engine
 data directory or a fresh disposable demo stack.
 

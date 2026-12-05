@@ -33,8 +33,10 @@
 #include <components/vector/operations/apply_quantified.hpp>
 #include <components/vector/vector.hpp>
 #include <core/date/date_to_string.hpp>
+#include <core/pmr.hpp>
 
 #include <array>
+#include <cassert>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -94,6 +96,10 @@ namespace {
         backend_type_t backend;
         const storage_parameters* parameters;
         std::pmr::memory_resource* resource;
+        // The alias tables' memory: an arena local to generate_query's frame
+        // (every path to collect_aliases runs under it). Errors stay on
+        // `resource`, which outlives the call.
+        std::pmr::memory_resource* scratch{nullptr};
         core::error_t error{core::error_t::no_error()};
 
         // The clause being written, as an error message names it.
@@ -916,8 +922,13 @@ namespace {
     }
 
     // Outputs of the current SELECT's group node by alias, markers excluded.
+    // The table is a per-call temporary, so it sits on the caller frame's
+    // scratch arena (ctx.scratch, owned by generate_query): it dies with the
+    // statement's generation on every exit path. Error texts never go there —
+    // an error_t moved out of a frame-local arena would dangle after release.
     alias_scope_t collect_aliases(const node_group_t* group, gen_ctx_t& ctx) {
-        alias_scope_t aliases{ctx.resource};
+        assert(ctx.scratch != nullptr);
+        alias_scope_t aliases{ctx.scratch};
         if (group == nullptr) {
             return aliases;
         }
@@ -1235,7 +1246,7 @@ namespace {
     // PostgreSQL writes pow as its `^` operator, and the MySQL / ClickHouse gaps
     // name the missing operation in their own message. like_match is the LIKE
     // carrier and never reaches a call.
-    constexpr std::array<function_spelling_t, 12> function_spellings{{
+    constexpr std::array<function_spelling_t, 11> function_spellings{{
         {"count", "COUNT", "COUNT", "COUNT"},
         {"sum", "SUM", "SUM", "SUM"},
         {"min", "MIN", "MIN", "MIN"},
@@ -1243,21 +1254,8 @@ namespace {
         {"avg", "AVG", "AVG", "AVG"},
         {"lower", "LOWER", "LOWER", "lower"},
         {"upper", "UPPER", "UPPER", "upper"},
-        // The engine's length counts BYTES — its kernel answers the string's byte
-        // size and the engine knows no encoding — so each dialect gets the spelling
-        // that counts bytes there. Otherwise one expression answers two different
-        // numbers depending on whether its plan landed on the backend or stayed on
-        // the engine. OCTET_LENGTH is that spelling on MySQL/MariaDB and on
-        // PostgreSQL: PostgreSQL's own length() counts characters, and MariaDB in
-        // Oracle mode redefines LENGTH as CHAR_LENGTH while OCTET_LENGTH stays
-        // bytes under any sql_mode. ClickHouse keeps `length`, always bytes there
-        // and with no version floor, unlike its OCTET_LENGTH alias (23.7+).
-        // Two corners no spelling reaches: a latin1 MySQL column, whose bytes the
-        // server counts in latin1 while the utf8mb4 connection delivers more of
-        // them, and PostgreSQL character(n), where octet_length counts the trailing
-        // spaces that length() strips.
-        {"length", "OCTET_LENGTH", "OCTET_LENGTH", "length"},
-        {"substring", "SUBSTRING", "SUBSTRING", "substring"},
+        // Otterbrix rc-8 counts Unicode code points.
+        {"length", "CHAR_LENGTH", "CHAR_LENGTH", "lengthUTF8"},
         {"coalesce", "COALESCE", "COALESCE", "coalesce"},
         {"greatest", "GREATEST", "GREATEST", "greatest"},
         {"least", "LEAST", "LEAST", "least"}}};
@@ -1419,6 +1417,46 @@ namespace {
         write_side(args[1]);
     }
 
+    std::optional<complex_logical_type> operand_type(const param_storage& operand, gen_ctx_t& ctx);
+    bool substring_bound(const param_storage& operand, int32_t minimum, const gen_ctx_t& ctx);
+    bool check_pg_text_operand(const param_storage& operand, std::string_view function, gen_ctx_t& ctx);
+
+    void write_substring(std::stringstream& stream, const function_expression_t& call, gen_ctx_t& ctx) {
+        const auto& args = call.args();
+        if (args.size() != 2 && args.size() != 3) {
+            ctx.fail(core::error_code_t::invalid_parameter, "substring expects two or three arguments");
+            return;
+        }
+        if (ctx.backend == backend_type_t::PostgreSQL) {
+            // PostgreSQL and Otterbrix agree on the bounds, but PostgreSQL takes int4.
+            if (ctx.options.validated) {
+                for (const auto& bound : std::span{args}.subspan(1)) {
+                    const auto type = operand_type(bound, ctx);
+                    const auto logical = type ? type->type() : logical_type::NA;
+                    const bool fits_int4 = logical == logical_type::TINYINT ||
+                                           logical == logical_type::SMALLINT ||
+                                           logical == logical_type::INTEGER;
+                    if (!fits_int4 && !substring_bound(bound, std::numeric_limits<int32_t>::min(), ctx)) {
+                        ctx.fail(core::error_code_t::unimplemented_yet,
+                                 "PostgreSQL substring requires bounds that fit int4");
+                        return;
+                    }
+                }
+            }
+            if (!check_pg_text_operand(args[0], "substring", ctx)) {
+                return;
+            }
+        } else if (!substring_bound(args[1], 1, ctx) ||
+                   (args.size() == 3 && !substring_bound(args[2], 0, ctx))) {
+            // MySQL and ClickHouse count negative starts from the end.
+            ctx.fail(core::error_code_t::unimplemented_yet,
+                     "substring bounds require a positive start and a nonnegative length known at generation");
+            return;
+        }
+        write_call(stream, ctx.backend == backend_type_t::ClickHouse ? "substringUTF8" : "SUBSTRING",
+                   args, false, false, ctx);
+    }
+
     // A function call. The names below are how the engine lowers the PostgreSQL
     // operators `^` (power), `|/` (square root), `||/` (cube root), `!` / `!!`
     // (factorial) and `@` (absolute value): each dialect spells them
@@ -1430,6 +1468,16 @@ namespace {
         const auto& args = call.args();
         if (name == components::compute::like_match_name) {
             write_like(stream, call, ctx);
+            return;
+        }
+        if (name == "substring") {
+            write_substring(stream, call, ctx);
+            return;
+        }
+        if (name == "length" && pg) {
+            if (check_arity(args.size(), 1, ctx) && check_pg_text_operand(args[0], name, ctx)) {
+                write_call(stream, "CHAR_LENGTH", args, false, false, ctx);
+            }
             return;
         }
         if (name == "pow") {
@@ -1773,6 +1821,58 @@ namespace {
             }
         }
         return std::nullopt;
+    }
+
+    // TODO: Carry PostgreSQL column types into SQL generation before pushing down column operands.
+    // The engine maps CHAR(n) and BYTEA to TEXT, but their values are translated differently on read.
+    bool check_pg_text_operand(const param_storage& operand, std::string_view function, gen_ctx_t& ctx) {
+        const auto* source = &operand;
+        // A text literal in the detached plan can be wrapped in a cast to TEXT.
+        while (is_expr(*source) && as_expr(*source) && as_expr(*source)->group() == expression_group::cast) {
+            const auto& cast = static_cast<const cast_expression_t&>(*as_expr(*source));
+            if (cast.result_type().type() != logical_type::TEXT) {
+                break;
+            }
+            source = &cast.child();
+        }
+        if (const auto parameter = parameter_of(*source)) {
+            if (const auto* value = bound_value(*parameter, ctx)) {
+                const auto type = locate(*value, 0).leaf->type().type();
+                if (type == logical_type::TEXT || type == logical_type::STRING_LITERAL) {
+                    return true;
+                }
+            }
+        }
+        ctx.fail(core::error_code_t::unimplemented_yet,
+                 function,
+                 " on PostgreSQL is pushed down only for text literals or bound text values");
+        return false;
+    }
+
+    // The operand's bound value is an integer at least `minimum` and, when it is a BIGINT, one
+    // PostgreSQL's int4 bounds hold. The offer's probe reads every value it can, so its verdict is
+    // the run's.
+    bool substring_bound(const param_storage& operand, int32_t minimum, const gen_ctx_t& ctx) {
+        const auto parameter = parameter_of(operand);
+        const auto* value = parameter ? bound_value(*parameter, ctx) : nullptr;
+        if (value == nullptr || value->is_null(0)) {
+            return false;
+        }
+        const auto cell = locate(*value, 0);
+        switch (cell.leaf->type().type()) {
+            case logical_type::TINYINT:
+                return cell.leaf->get_value<int8_t>(cell.index) >= minimum;
+            case logical_type::SMALLINT:
+                return cell.leaf->get_value<int16_t>(cell.index) >= minimum;
+            case logical_type::INTEGER:
+                return cell.leaf->get_value<int32_t>(cell.index) >= minimum;
+            case logical_type::BIGINT: {
+                const auto bound = cell.leaf->get_value<int64_t>(cell.index);
+                return bound >= minimum && bound <= std::numeric_limits<int32_t>::max();
+            }
+            default:
+                return false;
+        }
     }
 
     bool bound_integer_in_range(const param_storage& operand, const complex_logical_type& target, gen_ctx_t& ctx) {
@@ -4166,8 +4266,14 @@ namespace sql_gen {
                                                        generation_options_t options,
                                                        statement_needs_t* needs) {
         OTX_ZONE_N("sql_gen::generate_query");
+        // One monotonic arena per statement holds the alias tables the writers
+        // build (a derived table's recursion included): a few large chunks from
+        // the caller's resource instead of a map node per output, all returned
+        // with the frame. ctx.resource keeps the error texts.
+        core::pmr::arena_resource_t scratch{resource};
         std::stringstream stream;
         gen_ctx_t ctx{backend, parameters, resource};
+        ctx.scratch = &scratch;
         ctx.options = options;
         ctx.columns = target.columns;
         ctx.relations = target.relations;
@@ -4253,14 +4359,14 @@ namespace sql_gen {
 
     core::result_wrapper_t<std::string> generate_insert_rows(backend_type_t backend,
                                                              const qualified_name_t& table,
-                                                             std::span<const std::string> columns,
-                                                             std::span<const std::size_t> column_indexes,
+                                                             std::span<const insert_column_t> columns,
                                                              const components::vector::data_chunk_t& rows,
                                                              std::pmr::memory_resource* resource,
-                                                             std::span<const std::string> returning_columns) {
+                                                             std::span<const std::string> returning_columns,
+                                                             insert_defaults_t defaults) {
         OTX_ZONE_N("sql_gen::generate_insert_rows");
         gen_ctx_t ctx{backend, nullptr, resource};
-        if (columns.empty() || columns.size() != column_indexes.size() || rows.size() == 0) {
+        if (columns.empty() || rows.size() == 0) {
             ctx.fail(core::error_code_t::invalid_parameter, "INSERT: no rows or no columns to write");
             return core::result_wrapper_t<std::string>{std::move(ctx.error)};
         }
@@ -4276,21 +4382,35 @@ namespace sql_gen {
             if (i != 0) {
                 stream << ", ";
             }
-            quote_ident(stream, columns[i], backend);
+            quote_ident(stream, columns[i].name, backend);
         }
         stream << ") ";
         write_values_rows(stream, ctx, [&](std::stringstream& values) {
             for (std::uint64_t row = 0; row < rows.size() && !ctx.failed(); ++row) {
                 values << (row == 0 ? "(" : ", (");
-                for (std::size_t i = 0; i < column_indexes.size(); ++i) {
+                for (std::size_t i = 0; i < columns.size(); ++i) {
                     if (i != 0) {
                         values << ", ";
                     }
-                    if (column_indexes[i] >= rows.column_count()) {
+                    if (columns[i].chunk_index >= rows.column_count()) {
                         ctx.fail(core::error_code_t::invalid_parameter, "INSERT: a column index past the row");
                         break;
                     }
-                    write_cell(values, rows.data[column_indexes[i]], row, ctx);
+                    if (std::binary_search(columns[i].default_rows.begin(),
+                                           columns[i].default_rows.end(),
+                                           defaults.first_row + row)) {
+                        if (backend == backend_type_t::ClickHouse) {
+                            // TODO: confirm the matrix of ClickHouse versions/settings that accept
+                            // DEFAULT in VALUES before extending this boundary.
+                            ctx.fail(core::error_code_t::unimplemented_yet,
+                                     "INSERT: a DEFAULT cell of VALUES is not supported by this backend unless the "
+                                     "column is DEFAULT in every row");
+                            break;
+                        }
+                        values << "DEFAULT";
+                        continue;
+                    }
+                    write_cell(values, rows.data[columns[i].chunk_index], row, ctx);
                 }
                 values << ")";
             }

@@ -474,7 +474,7 @@ COPY (SELECT * FROM eg.regions) TO 's3://bucket/out/regions.csv' WITH (s3_alias 
 - Details: `otterbrix/CLAUDE.md` (translators), `otterbrix/parser/grammar_extention/CLAUDE.md`
   (grammar), `connectors/CLAUDE.md` (s3 / file).
 
-**Mixed integer JOIN keys.** Equal `INT` and `BIGINT` keys match on rc-7. Verified paths include
+**Mixed integer JOIN keys.** Equal `INT` and `BIGINT` keys match on rc-8. Verified paths include
 local tables, MariaDB `INT` joined to local `BIGINT`, and Parquet-loaded `BIGINT` joined to either
 a local `INT` or a MariaDB `INT`.
 
@@ -646,7 +646,7 @@ resolution, transactions, generated ids, types — re-runs the example and updat
 - `count(*)` is UBIGINT (otterbrix): MySQL wire unsigned BIGINT (Connector/J `getObject` →
   `BigInteger`), PostgreSQL int8.
 - The backend DDL generator writes one-dimensional array types
-  (`otterbrix/query_generation/sql_query_generator.cpp`). On rc-7, local `INT[][]` and ClickHouse nested
+  (`otterbrix/query_generation/sql_query_generator.cpp`). On rc-8, local `INT[][]` and ClickHouse nested
   arrays can be read as text through the PostgreSQL wire.
 - `ARRAY(SELECT …)` is accepted only as a comparison operand. Compare it with a compatible array;
   use `x IN (SELECT …)` to test scalar membership. The engine evaluates the subquery and can push
@@ -655,7 +655,7 @@ resolution, transactions, generated ids, types — re-runs the example and updat
   and an ARRAY sub-query in the SELECT list are `unimplemented_yet` (`ARRAY(SELECT ...) is supported only
   as a comparison operand`), a bare `ARRAY(SELECT …)` predicate is `sql_parse_error`
   (`unsupported subquery expression in this context`), `x IN ARRAY(SELECT …)` without parentheses is a
-  grammar error and `x IN (ARRAY(SELECT …))` a `sql_parse_error` too (`unable to parse value`) (tag rc-7:
+  grammar error and `x IN (ARRAY(SELECT …))` a `sql_parse_error` too (`unable to parse value`) (tag rc-8:
   `components/sql/transformer/impl/transfrom_common.cpp:631-648`, 1038-1043, 1232-1239,
   `components/sql/transformer/utils.cpp:1388-1390`, `components/sql/parser/gram.y:14255`, 15375-15382).
   No test pins the refusals.
@@ -700,8 +700,8 @@ resolution, transactions, generated ids, types — re-runs the example and updat
 
 ## Critical Dependency Versions (`conanfile.py`)
 
-- otterbrix `1.0.0b2-rc-7#01a9e7c6173c1b2f198da8efa2887499` from `conan.otterbrix.com` (source: the
-  GitHub tag `1.0.0b2-rc-7`). The remote
+- otterbrix `1.0.0b2-rc-8#2a2877abb627fa83453496152e2da804` from `conan.otterbrix.com` (source: the
+  GitHub tag `1.0.0b2-rc-8`). The remote
   holds only a Linux x86_64 gcc 13 Release static binary; OtterStax links it shared (`otterbrix/*:shared=True`,
   `conanfile.py`), so `conan install … --build missing` builds it from the remote recipe against the abseil / re2 /
   boost overrides of `conanfile.py` (its own pins, abseil 20260107.1 / re2 20240702, cannot be taken: that

@@ -2,7 +2,7 @@
 // Copyright 2025-2026  OtterStax
 
 // give_fromless_filters_a_row (otterbrix/parser/parser.hpp): a query block without FROM that filters gets a one-row
-// source, at every depth, and nothing else changes (otterbrix rc-7 aborts opening the source-less filter).
+// source, at every depth, and nothing else changes (otterbrix rc-8 aborts opening the source-less filter).
 
 #include "otterbrix/parser/parser.hpp"
 #include "types/otterbrix.hpp"

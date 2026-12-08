@@ -327,8 +327,10 @@ TEST_CASE("offer: an UPDATE narrowing its value to the column is one statement w
     }
     SECTION("a DOUBLE narrowed to FLOAT") {
         CHECK(written("my", "f = 2.5").find("`f` = 2.5 ") != std::string::npos);
+        // The engine types the literal in the DOUBLE expression itself (no cast around it); MySQL
+        // still computes DOUBLE and the store into the FLOAT column is what range-checks it.
         CHECK(written("my", "f = f + 1") ==
-              "write UPDATE `shop`.`counts` SET `f` = (CAST(`f` AS DOUBLE) + CAST(1 AS DOUBLE)) WHERE `id` = 1; @txn");
+              "write UPDATE `shop`.`counts` SET `f` = (CAST(`f` AS DOUBLE) + 1) WHERE `id` = 1; @txn");
         CHECK(written("ch", "f = 2.5").find("CAST(2.5 AS Float32)") != std::string::npos);
         stack.backend("ch").clear();
         auto refused = stack.refused("UPDATE ch.shop.counts SET f = f + 1 WHERE id = 1;");

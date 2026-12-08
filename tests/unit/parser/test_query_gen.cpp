@@ -915,6 +915,54 @@ TEST_CASE("generate_insert_rows: a PostgreSQL string literal reads the same unde
     }
 }
 
+// A DEFAULT cell (an INSERT's `DEFAULT`, or a column the statement left out and the contract names in
+// insert_defaults_t) is the backend's own default, never the NULL the engine sends for it. The list is
+// the statement's, whole in every message, numbered from the statement's first row (first_row).
+TEST_CASE("generate_insert_rows: a DEFAULT cell is the backend's own, numbered from the statement's first row") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+
+    std::pmr::vector<components::types::complex_logical_type> fields(resource);
+    fields.emplace_back(components::types::logical_type::BIGINT, "id");
+    fields.emplace_back(components::types::logical_type::BIGINT, "amount");
+    components::vector::data_chunk_t chunk(resource, fields);
+    chunk.set_value(0, 0, int64_t{1});
+    chunk.set_value(1, 0, int64_t{10});
+    chunk.set_value(0, 1, int64_t{2});
+    chunk.set_value(1, 1, int64_t{20});
+    chunk.set_cardinality(2);
+
+    const qualified_name_t name{core::dbname_t{"db"}, core::schema_t{"db"}, core::relname_t{"t"}};
+    const std::vector<std::string> columns{"id", "amount"};
+    const std::vector<std::size_t> indexes{0, 1};
+    std::vector<std::vector<std::uint64_t>> default_rows(2);
+
+    const auto render = [&](backend_type_t backend, std::uint64_t first_row) {
+        auto sql = sql_gen::generate_insert_rows(backend, name, columns, indexes, chunk, resource, {}, default_rows, first_row);
+        REQUIRE_FALSE(sql.has_error());
+        return sql.value();
+    };
+
+    default_rows[0] = {1};
+    REQUIRE(render(backend_type_t::PostgreSQL, 0) ==
+            R"(INSERT INTO "db"."t" ("id", "amount") VALUES (1, 10), (DEFAULT, 20);)");
+    // The message holds the statement's rows 2 and 3 (another message brought the first two), and
+    // the DEFAULT cell is the statement's row 3.
+    default_rows[0] = {3};
+    REQUIRE(render(backend_type_t::MySQL, 2) == "INSERT INTO `db`.`t` (`id`, `amount`) VALUES (1, 10), (DEFAULT, 20);");
+    // One DEFAULT cell per column, on different rows.
+    default_rows[0] = {2};
+    default_rows[1] = {3};
+    REQUIRE(render(backend_type_t::ClickHouse, 2) ==
+            "INSERT INTO `db`.`t` (`id`, `amount`) VALUES (DEFAULT, 10), (2, DEFAULT);");
+
+    // A list of DEFAULT cells of other columns than the written ones is malformed.
+    default_rows.resize(1);
+    auto refused = sql_gen::generate_insert_rows(backend_type_t::PostgreSQL, name, columns, indexes, chunk, resource,
+                                                 {}, default_rows);
+    REQUIRE(refused.has_error());
+}
+
 TEST_CASE("generate_insert_rows: TINYINT and UTINYINT render as numbers, not characters") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     auto* resource = &arena;
@@ -3313,9 +3361,9 @@ TEST_CASE("characterization: concat and md5 per dialect") {
     check_dialects(
         parser,
         "SELECT note || 'x' FROM mysql.bill.schema.orders;",
-        {sql_is("SELECT CONCAT(`note`, 'x') AS `concat_op` FROM `bill`.`orders`;"),
-         sql_is("SELECT (\"note\" || 'x') AS \"concat_op\" FROM \"schema\".\"orders\";"),
-         sql_is("SELECT concat(`note`, 'x') AS `concat_op` FROM `bill`.`orders`;")},
+        {sql_is("SELECT CONCAT(`note`, 'x') AS `textcat` FROM `bill`.`orders`;"),
+         sql_is("SELECT (\"note\" || 'x') AS \"textcat\" FROM \"schema\".\"orders\";"),
+         sql_is("SELECT concat(`note`, 'x') AS `textcat` FROM `bill`.`orders`;")},
         resource);
     check_dialects(
         parser,

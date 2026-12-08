@@ -841,6 +841,7 @@ namespace otterstax::federation {
                                     oid_t table_oid,
                                     std::pmr::vector<oid_t> attoids,
                                     std::pmr::vector<data_chunk_t> data,
+                                    disk::insert_defaults_t defaults,
                                     bool returning) {
         std::optional<uint64_t> transaction;
         std::vector<step_t> steps;
@@ -857,19 +858,90 @@ namespace otterstax::federation {
                 co_return refused;
             }
             table->columns = visible_columns(*table, ctx.txn.transaction_id);
+            const auto column_of = [&](oid_t attoid) {
+                return std::find_if(table->columns.begin(), table->columns.end(), [&](const auto& c) {
+                    return c.attoid == attoid;
+                });
+            };
+            // The columns the statement did not write, and its DEFAULT cells: the backend's own
+            // defaults fill them (services::disk::insert_defaults_t, docs/embedding-host-api.md).
+            std::vector<bool> omitted(attoids.size(), false);
+            for (const auto& attoid : defaults.omitted_columns) {
+                const auto position = std::find(attoids.begin(), attoids.end(), attoid);
+                if (position == attoids.end()) {
+                    co_return error(core::error_code_t::undefined_column,
+                                    "table \"" + table->name.to_string() + "\" has no column of attoid " +
+                                        std::to_string(static_cast<std::uint32_t>(attoid)));
+                }
+                omitted[static_cast<std::size_t>(std::distance(attoids.begin(), position))] = true;
+            }
+            for (const auto& cells : defaults.default_cells) {
+                if (std::find(attoids.begin(), attoids.end(), cells.attoid) == attoids.end()) {
+                    co_return error(core::error_code_t::undefined_column,
+                                    "table \"" + table->name.to_string() + "\" has no column of attoid " +
+                                        std::to_string(static_cast<std::uint32_t>(cells.attoid)));
+                }
+            }
+            // The statement's first row of this message: every message of the statement carries the whole
+            // statement's DEFAULT cells, numbered from that first row, so the actor counts what the
+            // statement's earlier messages brought.
+            std::uint64_t message_rows = 0;
+            for (const auto& chunk : data) {
+                message_rows += chunk.size();
+            }
+            std::uint64_t first_row = 0;
+            if (!defaults.omitted_columns.empty() || !defaults.default_cells.empty()) {
+                auto& progress = insert_progress_[ctx.txn.transaction_id];
+                if (progress.command != ctx.txn.command_id) {
+                    progress.command = ctx.txn.command_id;
+                    progress.rows = 0;
+                }
+                first_row = progress.rows;
+                progress.rows += message_rows;
+                // Autocommit statements never come back to their entry: keep the map to the last ones.
+                while (insert_progress_.size() > 64) {
+                    insert_progress_.erase(insert_progress_.begin());
+                }
+            }
             std::vector<std::string> columns;
             std::vector<std::size_t> indexes;
+            std::vector<std::vector<std::uint64_t>> default_rows;
             for (std::size_t i = 0; i < attoids.size(); ++i) {
-                auto column = std::find_if(table->columns.begin(), table->columns.end(), [&](const auto& c) {
-                    return c.attoid == attoids[i];
-                });
+                auto column = column_of(attoids[i]);
                 if (column == table->columns.end()) {
                     co_return error(core::error_code_t::undefined_column,
                                     "table \"" + table->name.to_string() + "\" has no column of attoid " +
                                         std::to_string(static_cast<std::uint32_t>(attoids[i])));
                 }
+                if (omitted[i]) {
+                    continue;
+                }
                 columns.push_back(column->remote);
                 indexes.push_back(i);
+                default_rows.emplace_back();
+                auto cells = std::find_if(defaults.default_cells.begin(), defaults.default_cells.end(),
+                                          [&](const auto& c) { return c.attoid == attoids[i]; });
+                if (cells != defaults.default_cells.end()) {
+                    default_rows.back().assign(cells->rows.begin(), cells->rows.end());
+                }
+            }
+            // INSERT of no named column (every column omitted: DEFAULT VALUES): name the first column and
+            // write DEFAULT for each row — ClickHouse has no empty column list and no DEFAULT VALUES;
+            // MySQL and PostgreSQL read this form the same.
+            if (columns.empty() && !attoids.empty()) {
+                auto column = column_of(attoids.front());
+                if (column == table->columns.end()) {
+                    co_return error(core::error_code_t::undefined_column,
+                                    "table \"" + table->name.to_string() + "\" has no column of attoid " +
+                                        std::to_string(static_cast<std::uint32_t>(attoids.front())));
+                }
+                columns.push_back(column->remote);
+                indexes.push_back(0);
+                default_rows.emplace_back();
+                default_rows.back().reserve(static_cast<std::size_t>(message_rows));
+                for (std::uint64_t row = 0; row < message_rows; ++row) {
+                    default_rows.back().push_back(first_row + row);
+                }
             }
             const auto all = remote_columns_of(*table);
             for (const auto& column : table->columns) {
@@ -887,7 +959,9 @@ namespace otterstax::federation {
                                                          chunk,
                                                          resource_,
                                                          returning ? std::span<const std::string>{all}
-                                                                   : std::span<const std::string>{});
+                                                                   : std::span<const std::string>{},
+                                                         default_rows,
+                                                         first_row);
                 if (sql.has_error()) {
                     co_return sql.error();
                 }

@@ -232,6 +232,7 @@ namespace otterstax::federation {
                        oid_t table_oid,
                        std::pmr::vector<oid_t> attoids,
                        std::pmr::vector<components::vector::data_chunk_t> data,
+                       services::disk::insert_defaults_t defaults,
                        bool returning);
         unique_future<core::result_wrapper_t<services::disk::update_receipt_t>>
         storage_update(execution_context_t ctx,
@@ -550,6 +551,15 @@ namespace otterstax::federation {
         std::map<uint64_t, std::unique_ptr<components::logical_plan::detached_block_t>> blocks_;
         uint64_t next_block_id_{1};
         std::map<uint64_t, participant_t> transactions_;
+        // The rows an INSERT's messages brought so far, per transaction: `defaults` (insert_defaults_t)
+        // numbers DEFAULT cells from the statement's first row, and every message of the statement
+        // carries the whole list, so the actor counts what it already received (`command`: the
+        // statement's number in a block, 0 outside one, where the transaction id is the statement's).
+        struct insert_progress_t {
+            uint64_t command{0};
+            uint64_t rows{0};
+        };
+        std::map<uint64_t, insert_progress_t> insert_progress_;
         uint64_t next_cursor_id_{1};
         uint64_t next_take_id_{1};
         std::vector<agent_slot_t> agents_;

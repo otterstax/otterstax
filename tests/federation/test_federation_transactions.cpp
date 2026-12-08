@@ -60,6 +60,40 @@ TEST_CASE("transactions: a block's writes share one BEGIN and one COMMIT") {
     CHECK(stack.actor("pg").pinned() == 0);
 }
 
+// What the INSERT does not write — a column the statement omits or a DEFAULT cell — is the backend's
+// own default (services::disk::insert_defaults_t): the column is left out of the statement, or the
+// cell is written DEFAULT, never the NULL the engine hands the storage for it.
+TEST_CASE("transactions: an INSERT names only the columns it writes; a DEFAULT cell is the backend's") {
+    auto owned = make_stack();
+    auto& stack = *owned;
+    stack.open();
+
+    stack.ok("INSERT INTO pg.public.t (id) VALUES (7);");
+    const auto omitted_log = stack.backend("pg").log();
+    const auto omitted = std::find_if(omitted_log.rbegin(), omitted_log.rend(),
+                                      [](const std::string& line) { return line.rfind("write INSERT", 0) == 0; });
+    REQUIRE(omitted != omitted_log.rend());
+    CHECK(*omitted == "write INSERT INTO \"public\".\"t\" (\"id\") VALUES (7); @txn");
+
+    stack.backend("pg").clear();
+    stack.ok("INSERT INTO pg.public.t (id, note) VALUES (8, DEFAULT);");
+    const auto defaulted_log = stack.backend("pg").log();
+    const auto defaulted = std::find_if(defaulted_log.rbegin(), defaulted_log.rend(),
+                                        [](const std::string& line) { return line.rfind("write INSERT", 0) == 0; });
+    REQUIRE(defaulted != defaulted_log.rend());
+    CHECK(*defaulted == "write INSERT INTO \"public\".\"t\" (\"id\", \"note\") VALUES (8, DEFAULT); @txn");
+
+    // Another autocommit statement numbers its DEFAULT cells from its own first row, not from where
+    // the connection's previous statement ended.
+    stack.backend("pg").clear();
+    stack.ok("INSERT INTO pg.public.t (id, note) VALUES (9, DEFAULT);");
+    const auto next_log = stack.backend("pg").log();
+    const auto next = std::find_if(next_log.rbegin(), next_log.rend(),
+                                   [](const std::string& line) { return line.rfind("write INSERT", 0) == 0; });
+    REQUIRE(next != next_log.rend());
+    CHECK(*next == "write INSERT INTO \"public\".\"t\" (\"id\", \"note\") VALUES (9, DEFAULT); @txn");
+}
+
 TEST_CASE("transactions: ROLLBACK reaches the backend") {
     auto owned = make_stack();
     auto& stack = *owned;

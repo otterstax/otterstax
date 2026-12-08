@@ -156,13 +156,21 @@ namespace sql_gen {
     // — `columns[i]` (backend spelling) receives column `column_indexes[i]` of `rows`. `rows` must
     // hold a row and a column. `returning_columns` not empty: ` RETURNING <them>` (PostgreSQL, MySQL —
     // MariaDB answers it, MySQL refuses it itself —; unimplemented_yet on ClickHouse).
-    core::result_wrapper_t<std::string> generate_insert_rows(backend_type_t backend,
-                                                             const qualified_name_t& table,
-                                                             std::span<const std::string> columns,
-                                                             std::span<const std::size_t> column_indexes,
-                                                             const components::vector::data_chunk_t& rows,
-                                                             std::pmr::memory_resource* resource,
-                                                             std::span<const std::string> returning_columns = {});
+    // `default_rows[i]` (aligned with `column_indexes`, empty: none) names the rows of the STATEMENT
+    // written `DEFAULT` rather than from `rows`: their numbers count from the statement's first row,
+    // of which the chunk holds the run starting at `first_row`. The statement's rows are cut into
+    // messages of at most max_rows_per_write rows, and every message carries the whole statement's
+    // DEFAULT cells (services::disk::insert_defaults_t).
+    core::result_wrapper_t<std::string>
+    generate_insert_rows(backend_type_t backend,
+                         const qualified_name_t& table,
+                         std::span<const std::string> columns,
+                         std::span<const std::size_t> column_indexes,
+                         const components::vector::data_chunk_t& rows,
+                         std::pmr::memory_resource* resource,
+                         std::span<const std::string> returning_columns = {},
+                         std::span<const std::vector<std::uint64_t>> default_rows = {},
+                         std::uint64_t first_row = 0);
 
     // A client's DDL of a remote table, in the backend's dialect (ClickHouse tables are MergeTree
     // ordered by tuple()).

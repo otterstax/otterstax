@@ -108,7 +108,13 @@ config.yaml, `backend_actor_t`, which turns each message into SQL of the connect
   the receipt's `generated_id` the statement's first (an INSERT cut in several statements keeps the
   first statement's).
 - **Writes.** `storage_append`: one `INSERT … VALUES` per chunk (at most `max_rows_per_write` rows a
-  message), `awaits_publish = false`. ClickHouse: a write inside a transaction block
+  message), `awaits_publish = false`. `insert_defaults_t` names what the statement did not write: an
+  omitted column is left out of the INSERT's column list, a DEFAULT cell is written `DEFAULT`, so the
+  backend fills its own default rather than the NULL the engine sends for the cell. Every message
+  carries the whole statement's list, numbered from the statement's first row: the actor counts the
+  rows its earlier messages brought (`insert_progress_`, per transaction and command). An INSERT that
+  omits every column names the first column and writes `DEFAULT` for each row (`DEFAULT VALUES` is
+  PostgreSQL's alone). ClickHouse: a write inside a transaction block
   (`ctx.txn.command_id != 0`) is `unimplemented_yet`; a mutation (UPDATE / DELETE) that failed on a
   part is killed by the agent (`kill_failed_mutation`: `KILL MUTATION WHERE database / table /
   mutation_id` of the one mutation the error names, `ch_failed_mutations`; the table is the one

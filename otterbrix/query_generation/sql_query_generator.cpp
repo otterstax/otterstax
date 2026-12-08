@@ -1666,8 +1666,9 @@ namespace {
             write_like(stream, call, ctx);
             return;
         }
-        if (name == components::compute::concat_op_name) {
-            // `a || b`: NULL when either side is NULL. MySQL's `||` is OR, so it must be CONCAT.
+        if (name == "textcat") {
+            // `a || b` (the engine lowers it to textcat): NULL when either side is NULL. MySQL's `||` is OR,
+            // so it must be CONCAT.
             if (pg) {
                 write_infix(stream, args, " || ", ctx);
             } else {
@@ -1675,7 +1676,7 @@ namespace {
             }
             return;
         }
-        if (name == components::compute::concat_name) {
+        if (name == "concat") {
             // concat(): NULL arguments skipped. MySQL's CONCAT returns NULL on any NULL, so CONCAT_WS.
             if (pg) {
                 write_named_call(stream, "concat", args, static_cast<std::size_t>(args.size()), ctx);
@@ -1700,7 +1701,7 @@ namespace {
             }
             return;
         }
-        if (name == components::compute::md5_name) {
+        if (name == "md5") {
             // ClickHouse's MD5 returns 16 raw bytes; PostgreSQL / MySQL answer 32 lower-case hex digits.
             if (ch) {
                 stream << "lower(hex(MD5(";
@@ -4654,11 +4655,17 @@ namespace sql_gen {
                                                              std::span<const std::size_t> column_indexes,
                                                              const components::vector::data_chunk_t& rows,
                                                              std::pmr::memory_resource* resource,
-                                                             std::span<const std::string> returning_columns) {
+                                                             std::span<const std::string> returning_columns,
+                                                             std::span<const std::vector<std::uint64_t>> default_rows,
+                                                             std::uint64_t first_row) {
         OTX_ZONE_N("sql_gen::generate_insert_rows");
         gen_ctx_t ctx{backend, nullptr, resource};
         if (columns.empty() || columns.size() != column_indexes.size() || rows.size() == 0) {
             ctx.fail(core::error_code_t::invalid_parameter, "INSERT: no rows or no columns to write");
+            return core::result_wrapper_t<std::string>{std::move(ctx.error)};
+        }
+        if (!default_rows.empty() && default_rows.size() != column_indexes.size()) {
+            ctx.fail(core::error_code_t::invalid_parameter, "INSERT: DEFAULT cells of other columns than the written ones");
             return core::result_wrapper_t<std::string>{std::move(ctx.error)};
         }
         if (!returning_columns.empty() && backend == backend_type_t::ClickHouse) {
@@ -4686,6 +4693,16 @@ namespace sql_gen {
                     if (column_indexes[i] >= rows.column_count()) {
                         ctx.fail(core::error_code_t::invalid_parameter, "INSERT: a column index past the row");
                         break;
+                    }
+                    // A DEFAULT cell is the backend's own default: the statement did not write it. The
+                    // list is the statement's, so the message's first row numbers it from where it starts.
+                    const bool is_default =
+                        !default_rows.empty() &&
+                        std::find(default_rows[i].begin(), default_rows[i].end(), first_row + row) !=
+                            default_rows[i].end();
+                    if (is_default) {
+                        values << "DEFAULT";
+                        continue;
                     }
                     write_cell(values, rows.data[column_indexes[i]], row, ctx);
                 }

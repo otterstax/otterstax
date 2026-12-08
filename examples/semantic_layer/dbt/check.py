@@ -161,9 +161,12 @@ def main():
                                     "AND query LIKE '%" + func + "%' AND query LIKE '%GROUP BY%'"))
         checks.append((f"ClickHouse {func} returns one row per bucket", bucket_rows, expected,
                        lambda got, want: got == want))
+    # The live cube's own statement, as OtterStax generated it (ClickHouse dialect: the qualified
+    # table is `analytics`.`events`, so a pattern on "analytics.events" matches the loader's and the
+    # late step's bookkeeping queries instead, and a slow run drops them out of the window).
     pushed = int(ch_scalar("SELECT count() FROM system.query_log "
-                           "WHERE event_time > now() - 600 AND interface = 1 AND query LIKE '%analytics.events%' "
-                           "AND query LIKE '%count%'"))
+                           "WHERE event_time > now() - 600 AND interface = 1 AND type = 'QueryFinish' "
+                           "AND query LIKE '%COUNT(*) AS `events__count` FROM `analytics`.`events`%'"))
     checks.append(("live ClickHouse aggregate in query_log", pushed, 1, lambda got, want: got >= want))
 
     failed = False

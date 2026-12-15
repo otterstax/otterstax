@@ -3,7 +3,7 @@
 //
 // One physical backend, several config aliases (OTTERSTAX-224). Connections whose
 // (dialect, host, port, username, database) match share one backend_pool_t, so an alias
-// borrows its sibling's idle agents; each alias keeps its own connection_actor_t, its own
+// borrows its sibling's idle agents; each alias keeps its own alias_actor_t, its own
 // pins and waiters, and every answer names the alias that issued the call.
 //
 // The fake server is one per test through fake_servers_t::share: the aliases reach one
@@ -77,7 +77,7 @@ namespace {
         return true;
     }
 
-    otterstax::federation::connection_actor_t& actor_of(otterstax::backends::remote_backends_t& remote,
+    otterstax::federation::alias_actor_t& actor_of(otterstax::backends::remote_backends_t& remote,
                                                         std::string_view alias) {
         auto* actor = remote.actor(alias);
         REQUIRE(actor != nullptr);
@@ -127,7 +127,7 @@ namespace {
             owner.emplace(unique_test_dir(dir_prefix), options);
         }
 
-        otterstax::federation::connection_actor_t& actor(std::string_view alias) {
+        otterstax::federation::alias_actor_t& actor(std::string_view alias) {
             return actor_of(owner->remote(), alias);
         }
 
@@ -359,4 +359,77 @@ TEST_CASE("backend sharing: different passwords refuse startup") {
 TEST_CASE("backend sharing: an empty port and the dialect default are one backend") {
     shared_pair_t pair("otterstax_backend_sharing_port", "", "3306");
     CHECK(pair.owner->remote().backend_pool_count() == 1);
+}
+
+TEST_CASE("backends+aliases: shared aliases use one pool and separate backends stay isolated") {
+    fake_servers_t servers;
+    servers.add("my_oltp", backend_type_t::MySQL).add_table(shop_orders());
+    servers.share("my_reports", "my_oltp");
+
+    stack_options_t options;
+    options.connectors = fake_servers_t::connectors();
+    options.connections.backends.push_back(config::BackendDesc{
+        .name = "my_oltp",
+        .kind = backend_type_t::MySQL,
+        .host = "same-host",
+        .port = "3306",
+        .username = "demo",
+        .password = "pw",
+        .database = "shop",
+        .pool = config::BackendPoolConfig{.max_size = 2, .min_size = 1, .checkout_timeout_ms = 200},
+    });
+    options.connections.backends.push_back(config::BackendDesc{
+        .name = "my_reports",
+        .kind = backend_type_t::MySQL,
+        .host = "same-host",
+        .port = "3306",
+        .username = "demo",
+        .password = "pw",
+        .database = "shop",
+        .pool = config::BackendPoolConfig{.max_size = 1, .min_size = 1, .checkout_timeout_ms = 200},
+    });
+    options.connections.aliases.push_back(config::AliasDesc{.alias = "a", .backend = "my_oltp"});
+    options.connections.aliases.push_back(config::AliasDesc{.alias = "b", .backend = "my_oltp"});
+    options.connections.aliases.push_back(config::AliasDesc{.alias = "r", .backend = "my_reports"});
+
+    session_stack_owner owner(unique_test_dir("otterstax_backends_aliases_isolation"), options);
+    auto& remote = owner.remote();
+    REQUIRE(remote.backend_pool_count() == 2);
+
+    auto& a = actor_of(remote, "a");
+    auto& b = actor_of(remote, "b");
+    auto& r = actor_of(remote, "r");
+
+    // Exhaust my_reports (max_size=1): a second block on r times out, while my_oltp (a, b) is unaffected.
+    auto r_block = open_block(owner, select_orders("r"));
+    REQUIRE(r.pinned() == 1);
+
+    auto r_second = owner.open_session();
+    const auto r_second_stack = owner.stack().on(r_second->address());
+    run_session_or_fail(r_second_stack, 1, "BEGIN;");
+    auto r_refused = run_session_sql_payload(r_second_stack, 2, select_orders("r"));
+    REQUIRE(r_refused.has_error());
+    CHECK(r_refused.error().type == code::io_error);
+    CHECK(mentions(r_refused.error(), "pool_size 1"));
+
+    // On my_oltp (max_size=2 shared by a and b): 1 block on a + 1 block on b fill the pool, 3rd times out.
+    auto a_block = open_block(owner, select_orders("a"));
+    auto b_block = open_block(owner, select_orders("b"));
+    CHECK(a.pinned() == 1);
+    CHECK(b.pinned() == 1);
+
+    auto a_third = owner.open_session();
+    const auto a_third_stack = owner.stack().on(a_third->address());
+    run_session_or_fail(a_third_stack, 1, "BEGIN;");
+    auto a_refused = run_session_sql_payload(a_third_stack, 2, select_orders("a"));
+    REQUIRE(a_refused.has_error());
+    CHECK(a_refused.error().type == code::io_error);
+    CHECK(mentions(a_refused.error(), "pool_size 2"));
+
+    r_second.reset();
+    a_third.reset();
+    r_block.reset();
+    a_block.reset();
+    b_block.reset();
+    CHECK(wait_until([&] { return a.pinned() == 0 && b.pinned() == 0 && r.pinned() == 0; }, 30s));
 }

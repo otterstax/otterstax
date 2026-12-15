@@ -8,7 +8,7 @@
 // statements waiting in the actor's queue while every agent is busy, the shutdown.
 
 #include "otterbrix/federation/backend_agent.hpp"
-#include "otterbrix/federation/connection_actor.hpp"
+#include "otterbrix/federation/alias_actor.hpp"
 #include "tests/mock/fake_backend.hpp"
 
 #include <actor-zeta/scheduler/sharing_scheduler.hpp>
@@ -63,7 +63,7 @@ namespace {
             auto [needs_sched, future] = actor_zeta::send(agent.get(),
                                                           method,
                                                           std::forward<Args>(args)...,
-                                                          static_cast<fed::connection_actor_t*>(nullptr));
+                                                          static_cast<fed::alias_actor_t*>(nullptr));
             if (needs_sched) {
                 pool.pool->enqueue(agent.get());
             }
@@ -93,10 +93,10 @@ namespace {
             pool.add_agents(std::move(agents));
         }
 
-        fed::connection_actor_ptr make_actor(std::string alias) {
-            return actor_zeta::spawn<fed::connection_actor_t>(
+        fed::alias_actor_ptr make_actor(std::string alias) {
+            return actor_zeta::spawn<fed::alias_actor_t>(
                 &resource,
-                fed::connection_t{std::move(alias), backend_type_t::PostgreSQL},
+                fed::alias_t{std::move(alias), backend_type_t::PostgreSQL},
                 components::session::session_id_t{},
                 pool);
         }
@@ -194,7 +194,7 @@ TEST_CASE("agent: a failed COMMIT replaces the session: close, then reconnect") 
                                                       &fed::backend_agent_t::step,
                                                       step,
                                                       std::string{},
-                                                      static_cast<fed::connection_actor_t*>(nullptr));
+                                                      static_cast<fed::alias_actor_t*>(nullptr));
         if (needs_sched) {
             pool.pool->enqueue(agent.get());
         }
@@ -396,8 +396,8 @@ namespace {
                 fed::backend_key_t{backend_type_t::PostgreSQL, "pg", "5432", "user", "shop"},
                 pool.pool.get());
             backend_pool->add_agents(std::move(agents));
-            actor = actor_zeta::spawn<fed::connection_actor_t>(&resource,
-                                                               fed::connection_t{"pg", backend_type_t::PostgreSQL},
+            actor = actor_zeta::spawn<fed::alias_actor_t>(&resource,
+                                                               fed::alias_t{"pg", backend_type_t::PostgreSQL},
                                                                components::session::session_id_t::generate_uid(),
                                                                *backend_pool);
             REQUIRE_FALSE(actor->construction_error().contains_error());
@@ -430,7 +430,7 @@ namespace {
             components::table::transaction_data data{txn, 0};
             data.command_id = block ? 1 : 0;
             auto [needs_sched, future] = actor_zeta::send(actor.get(),
-                                                          &fed::connection_actor_t::storage_fetch_next_batch,
+                                                          &fed::alias_actor_t::storage_fetch_next_batch,
                                                           session,
                                                           table_oid,
                                                           std::uint64_t{0},
@@ -442,7 +442,7 @@ namespace {
         }
         // The client's connection of `session` closed (query_session_t::close).
         void end_session(const components::session::session_id_t& session) {
-            auto [needs_sched, future] = actor_zeta::send(actor.get(), &fed::connection_actor_t::end_session, session);
+            auto [needs_sched, future] = actor_zeta::send(actor.get(), &fed::alias_actor_t::end_session, session);
             static_cast<void>(needs_sched);
             wait_ready(std::move(future));
         }
@@ -451,7 +451,7 @@ namespace {
             components::execution_context_t ctx;
             ctx.txn = components::table::transaction_data{txn, 0};
             auto [needs_sched, future] = actor_zeta::send(actor.get(),
-                                                          &fed::connection_actor_t::abort_transaction,
+                                                          &fed::alias_actor_t::abort_transaction,
                                                           ctx,
                                                           std::uint64_t{0},
                                                           std::pmr::set<fed::oid_t>{&resource});
@@ -462,7 +462,7 @@ namespace {
             components::execution_context_t ctx;
             ctx.txn = components::table::transaction_data{txn, 0};
             auto [needs_sched, future] = actor_zeta::send(actor.get(),
-                                                          &fed::connection_actor_t::storage_release_prepared,
+                                                          &fed::alias_actor_t::storage_release_prepared,
                                                           ctx,
                                                           std::pmr::set<fed::oid_t>{&resource});
             static_cast<void>(needs_sched);
@@ -473,7 +473,7 @@ namespace {
         fake_backend_t server;
         pool_holder_t pool;
         std::unique_ptr<fed::backend_pool_t> backend_pool;
-        fed::connection_actor_ptr actor{nullptr, actor_zeta::pmr::deleter_t{std::pmr::new_delete_resource()}};
+        fed::alias_actor_ptr actor{nullptr, actor_zeta::pmr::deleter_t{std::pmr::new_delete_resource()}};
     };
 
     bool answered_rows(const core::result_wrapper_t<services::disk::fetch_batch_t>& page) {
@@ -806,7 +806,7 @@ TEST_CASE("agent: a failed ClickHouse mutation is killed and the statement answe
 namespace otterstax::federation {
     struct backend_pool_test_access_t {
         static backend_pool_t::unique_future acquire(backend_pool_t& pool,
-                                                     connection_actor_t* owner,
+                                                     alias_actor_t* owner,
                                                      std::optional<std::uint64_t> transaction,
                                                      const components::session::session_id_t& session,
                                                      bool ending,
@@ -939,7 +939,7 @@ TEST_CASE("agent: check_after_idle skips ping on hot connections and pings after
                                                    std::string{"SELECT \"id\" FROM \"public\".\"t\""},
                                                    std::vector<std::optional<std::string>>{},
                                                    std::uint64_t{0},
-                                                   static_cast<fed::connection_actor_t*>(nullptr));
+                                                   static_cast<fed::alias_actor_t*>(nullptr));
         if (needs_sched) {
             pool.pool->enqueue(agent.get());
         }
@@ -985,7 +985,7 @@ TEST_CASE("agent: safe retry repeats a read once on a stale socket, never a writ
                                                    std::string{"SELECT \"id\" FROM \"public\".\"t\""},
                                                    std::vector<std::optional<std::string>>{},
                                                    std::uint64_t{0},
-                                                   static_cast<fed::connection_actor_t*>(nullptr));
+                                                   static_cast<fed::alias_actor_t*>(nullptr));
         if (needs_sched) {
             pool.pool->enqueue(agent.get());
         }
@@ -1008,7 +1008,7 @@ TEST_CASE("agent: safe retry repeats a read once on a stale socket, never a writ
                                                    std::string{"SELECT slow"},
                                                    std::vector<std::optional<std::string>>{},
                                                    std::uint64_t{0},
-                                                   static_cast<fed::connection_actor_t*>(nullptr));
+                                                   static_cast<fed::alias_actor_t*>(nullptr));
         if (needs_sched) {
             pool.pool->enqueue(agent.get());
         }
@@ -1033,7 +1033,7 @@ TEST_CASE("agent: safe retry repeats a read once on a stale socket, never a writ
                                                    fed::write_kind_t::insert,
                                                    false,
                                                    table,
-                                                   static_cast<fed::connection_actor_t*>(nullptr));
+                                                   static_cast<fed::alias_actor_t*>(nullptr));
         if (needs_sched) {
             pool.pool->enqueue(agent.get());
         }
@@ -1069,8 +1069,8 @@ TEST_CASE("pool: dynamic min_size..max_size prefers open slots, shrinks idle slo
     CHECK(pool.min_size() == 1);
     CHECK(pool.open_count() == 1);
 
-    auto actor = actor_zeta::spawn<fed::connection_actor_t>(&resource,
-                                                            fed::connection_t{"a", backend_type_t::PostgreSQL},
+    auto actor = actor_zeta::spawn<fed::alias_actor_t>(&resource,
+                                                            fed::alias_t{"a", backend_type_t::PostgreSQL},
                                                             components::session::session_id_t{},
                                                             pool);
     const components::session::session_id_t session;

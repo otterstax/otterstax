@@ -4,7 +4,7 @@
 // The engine takes at most DEFAULT_VECTOR_CAPACITY (1024) rows per data_chunk_t. A file loader
 // (csv / ndjson / parquet / an arrow batch) answers its input as a run of such chunks, the run
 // otterstax::engine::load_table inserts; a backend translator answers ONE chunk, which the
-// federation's connection actor hands the engine page by page (connection_actor_t::next_page: a
+// federation's connection actor hands the engine page by page (alias_actor_t::next_page: a
 // data_chunk_t::partial_copy window of at most 1024 rows, as `windows_of` below cuts it).
 //
 // Every row-producing source here yields 2500 rows, so the run is 1024 + 1024 + 452. The rows on
@@ -88,7 +88,7 @@ namespace {
     }
 
     // A backend translator's one chunk as the pages the federation's connection actor hands the engine
-    // (connection_actor_t::next_page): partial_copy windows of at most DEFAULT_VECTOR_CAPACITY rows; a
+    // (alias_actor_t::next_page): partial_copy windows of at most DEFAULT_VECTOR_CAPACITY rows; a
     // chunk within the bound is one page.
     std::pmr::vector<data_chunk_t> windows_of(std::pmr::memory_resource* res, const data_chunk_t& chunk) {
         std::pmr::vector<data_chunk_t> pages(res);

@@ -2,7 +2,7 @@
 # contract), its agents (one physical connection each, on the runtime's backends pool), and the host
 # table of the backends' spelling. See CLAUDE.md in this directory.
 set(OTTERSTAX_FEDERATION_HEADERS
-    connection_actor.hpp
+    alias_actor.hpp
     backend_pool.hpp
     backend_agent.hpp
     reachability.hpp
@@ -11,8 +11,8 @@ set(OTTERSTAX_FEDERATION_HEADERS
 )
 
 set(OTTERSTAX_FEDERATION_SOURCES
-    connection_actor.cpp
-    connection_actor_offer.cpp
+    alias_actor.cpp
+    alias_actor_offer.cpp
     backend_pool.cpp
     backend_agent.cpp
     conform.cpp

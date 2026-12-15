@@ -102,44 +102,25 @@ namespace config {
             core::error_t error_{core::error_t::no_error()};
         };
 
-        // The keys of a connection entry, per section (ClickHouse's are MySQL's).
-        const std::initializer_list<std::string_view> mysql_keys{"alias",
-                                                                 "host",
-                                                                 "port",
-                                                                 "username",
-                                                                 "password",
-                                                                 "database",
-                                                                 "table",
-                                                                 "pool_size",
-                                                                 "min_pool_size",
-                                                                 "idle_timeout_ms",
-                                                                 "check_after_idle_ms",
-                                                                 "checkout_timeout_ms",
-                                                                 "connect_timeout_ms",
-                                                                 "statement_timeout_ms",
-                                                                 "connect_backoff_ms"};
-        const std::initializer_list<std::string_view> postgresql_keys{"alias",
-                                                                      "host",
-                                                                      "port",
-                                                                      "username",
-                                                                      "password",
-                                                                      "database",
-                                                                      "schema",
-                                                                      "table",
-                                                                      "pool_size",
-                                                                      "min_pool_size",
-                                                                      "idle_timeout_ms",
-                                                                      "check_after_idle_ms",
-                                                                      "checkout_timeout_ms",
-                                                                      "connect_timeout_ms",
-                                                                      "statement_timeout_ms",
-                                                                      "connect_backoff_ms"};
-        const std::initializer_list<std::string_view> s3_keys{"alias",
-                                                              "access_key",
-                                                              "secret_key",
-                                                              "region",
-                                                              "session_token",
-                                                              "endpoint"};
+        // The keys of a legacy connection entry, per section (ClickHouse's are MySQL's).
+        // Pool/driver knobs beyond `pool_size` live only in the new `backends:` format.
+        const std::initializer_list<std::string_view> mysql_keys{
+            "alias", "host", "port", "username", "password", "database", "table", "pool_size"};
+        const std::initializer_list<std::string_view> postgresql_keys{
+            "alias", "host", "port", "username", "password", "database", "schema", "table", "pool_size"};
+        const std::initializer_list<std::string_view> s3_keys{
+            "alias", "access_key", "secret_key", "region", "session_token", "endpoint"};
+        const std::initializer_list<std::string_view> backend_keys{
+            "name", "host", "port", "username", "password", "database", "pool"};
+        const std::initializer_list<std::string_view> pool_keys{"max_size",
+                                                                "min_size",
+                                                                "idle_timeout_ms",
+                                                                "check_after_idle_ms",
+                                                                "checkout_timeout_ms",
+                                                                "connect_timeout_ms",
+                                                                "statement_timeout_ms",
+                                                                "connect_backoff_ms"};
+        const std::initializer_list<std::string_view> alias_keys{"alias", "backend", "schema", "table"};
 
         // Returns an error naming the first empty required field, or nullopt. `fields`
         // pairs each required field name with its value.
@@ -220,47 +201,156 @@ namespace config {
             return port_error(port);
         }
 
-        // Pool & timeout knobs validation (shared across MySQL / PostgreSQL / ClickHouse descriptors).
+        // Legacy pool_size validation.
         template<typename Desc>
-        std::optional<std::string> pool_knobs_error(const Desc& c) {
+        std::optional<std::string> legacy_pool_size_error(const Desc& c) {
             if (c.pool_size < 1) {
                 return "pool_size must be an integer >= 1 (got " + std::to_string(c.pool_size) + ")";
-            }
-            if (c.min_pool_size != -1 && (c.min_pool_size < 0 || c.min_pool_size > c.pool_size)) {
-                return "min_pool_size must be between 0 and pool_size (" + std::to_string(c.pool_size) + "), got " +
-                       std::to_string(c.min_pool_size);
-            }
-            if (c.idle_timeout_ms < 0) {
-                return "idle_timeout_ms must be >= 0 (got " + std::to_string(c.idle_timeout_ms) + ")";
-            }
-            if (c.check_after_idle_ms < 0) {
-                return "check_after_idle_ms must be >= 0 (got " + std::to_string(c.check_after_idle_ms) + ")";
-            }
-            if (c.checkout_timeout_ms < 1) {
-                return "checkout_timeout_ms must be >= 1 (got " + std::to_string(c.checkout_timeout_ms) + ")";
-            }
-            if (c.connect_timeout_ms < 1) {
-                return "connect_timeout_ms must be >= 1 (got " + std::to_string(c.connect_timeout_ms) + ")";
-            }
-            if (c.statement_timeout_ms < 0) {
-                return "statement_timeout_ms must be >= 0 (got " + std::to_string(c.statement_timeout_ms) + ")";
-            }
-            if (c.connect_backoff_ms < 0) {
-                return "connect_backoff_ms must be >= 0 (got " + std::to_string(c.connect_backoff_ms) + ")";
             }
             return std::nullopt;
         }
 
-        template<typename Desc>
-        void read_pool_knobs(entry_reader_t& entry, Desc& desc) {
-            desc.pool_size = entry.integer("pool_size", default_pool_size);
-            desc.min_pool_size = entry.integer("min_pool_size", -1);
-            desc.idle_timeout_ms = entry.integer("idle_timeout_ms", default_idle_timeout_ms);
-            desc.check_after_idle_ms = entry.integer("check_after_idle_ms", default_check_after_idle_ms);
-            desc.checkout_timeout_ms = entry.integer("checkout_timeout_ms", default_checkout_timeout_ms);
-            desc.connect_timeout_ms = entry.integer("connect_timeout_ms", default_connect_timeout_ms);
-            desc.statement_timeout_ms = entry.integer("statement_timeout_ms", default_statement_timeout_ms);
-            desc.connect_backoff_ms = entry.integer("connect_backoff_ms", default_connect_backoff_ms);
+        std::string normalized_port(backend_type_t kind, const std::string& port) {
+            if (port.empty()) {
+                return std::to_string(default_port(kind));
+            }
+            auto parsed = otterstax::parse_port(port, std::pmr::new_delete_resource());
+            if (parsed.has_error()) {
+                return port;
+            }
+            return std::to_string(parsed.value());
+        }
+
+        core::error_t invalid_entry(const std::string& where,
+                                    const std::string& what,
+                                    std::pmr::memory_resource* resource) {
+            return core::error_t(core::error_code_t::invalid_parameter,
+                                 std::pmr::string{(where + ": " + what).c_str(), resource});
+        }
+
+        core::result_wrapper_t<BackendPoolConfig> parse_pool_block(const YAML::Node& pool_node,
+                                                                   const std::string& where,
+                                                                   std::pmr::memory_resource* resource) {
+            BackendPoolConfig pool;
+            if (!pool_node || pool_node.IsNull()) {
+                return pool;
+            }
+            if (!pool_node.IsMap()) {
+                return invalid_entry(where, "expected a mapping of pool settings", resource);
+            }
+            if (auto unknown = require_known_keys(pool_node, where, pool_keys, resource); unknown.contains_error()) {
+                return unknown;
+            }
+            auto read_int = [&](const char* key, std::int32_t fallback) -> core::result_wrapper_t<std::int32_t> {
+                if (!pool_node[key]) {
+                    return fallback;
+                }
+                auto v = yaml_scalar<std::int32_t>(pool_node[key], where + "." + key, resource);
+                if (v.has_error()) {
+                    return v.error();
+                }
+                return v.value();
+            };
+            auto max_size = read_int("max_size", default_pool_size);
+            if (max_size.has_error()) return max_size.error();
+            pool.max_size = max_size.value();
+
+            auto min_size = read_int("min_size", -1);
+            if (min_size.has_error()) return min_size.error();
+            pool.min_size = min_size.value();
+
+            auto idle_ms = read_int("idle_timeout_ms", default_idle_timeout_ms);
+            if (idle_ms.has_error()) return idle_ms.error();
+            pool.idle_timeout_ms = idle_ms.value();
+
+            auto check_ms = read_int("check_after_idle_ms", default_check_after_idle_ms);
+            if (check_ms.has_error()) return check_ms.error();
+            pool.check_after_idle_ms = check_ms.value();
+
+            auto checkout_ms = read_int("checkout_timeout_ms", default_checkout_timeout_ms);
+            if (checkout_ms.has_error()) return checkout_ms.error();
+            pool.checkout_timeout_ms = checkout_ms.value();
+
+            auto connect_ms = read_int("connect_timeout_ms", default_connect_timeout_ms);
+            if (connect_ms.has_error()) return connect_ms.error();
+            pool.connect_timeout_ms = connect_ms.value();
+
+            auto stmt_ms = read_int("statement_timeout_ms", default_statement_timeout_ms);
+            if (stmt_ms.has_error()) return stmt_ms.error();
+            pool.statement_timeout_ms = stmt_ms.value();
+
+            auto backoff_ms = read_int("connect_backoff_ms", default_connect_backoff_ms);
+            if (backoff_ms.has_error()) return backoff_ms.error();
+            pool.connect_backoff_ms = backoff_ms.value();
+
+            return pool;
+        }
+
+        core::error_t validate_backends_and_aliases(const ConnectionsConfig& cfg,
+                                                    std::pmr::memory_resource* resource) {
+            std::unordered_map<std::string, backend_type_t> backend_kinds;
+            for (std::size_t i = 0; i < cfg.backends.size(); ++i) {
+                const auto& b = cfg.backends[i];
+                const std::string where =
+                    "invalid " + std::string{backend_type_name(b.kind)} + " backend (name='" + b.name + "')";
+                if (auto err = validation_error(b)) {
+                    return invalid_entry(where, *err, resource);
+                }
+                if (!backend_kinds.emplace(b.name, b.kind).second) {
+                    return invalid_entry(where,
+                                         "backend name '" + b.name + "' is already taken by another backend",
+                                         resource);
+                }
+            }
+
+            std::unordered_map<std::string, std::string> seen_aliases;
+            for (std::size_t i = 0; i < cfg.aliases.size(); ++i) {
+                const auto& a = cfg.aliases[i];
+                const std::string where = "invalid alias (alias='" + a.alias + "')";
+                if (auto missing = first_missing({{"alias", &a.alias}, {"backend", &a.backend}})) {
+                    return invalid_entry(where, *missing, resource);
+                }
+                if (auto reserved = reserved_alias_error(a.alias)) {
+                    return invalid_entry(where, *reserved, resource);
+                }
+                if (!is_unquoted_identifier(a.alias)) {
+                    return invalid_entry(where,
+                                         "alias '" + a.alias +
+                                             "': an alias is written unquoted in SQL: lower-case letters, digits "
+                                             "and '_', not starting with a digit",
+                                         resource);
+                }
+                auto bk = backend_kinds.find(a.backend);
+                if (bk == backend_kinds.end()) {
+                    return invalid_entry(where, "unknown backend '" + a.backend + "'", resource);
+                }
+                if (!a.schema.empty() && bk->second != backend_type_t::PostgreSQL) {
+                    return invalid_entry(where,
+                                         "'schema' is only supported for postgresql backends (backend '" + a.backend +
+                                             "' is " + backend_type_name(bk->second) + ")",
+                                         resource);
+                }
+                auto [it, inserted] = seen_aliases.emplace(fold_alias(a.alias), a.alias);
+                if (!inserted) {
+                    return invalid_entry(where,
+                                         "alias is already taken by alias='" + it->second + "'",
+                                         resource);
+                }
+            }
+
+            std::unordered_map<std::string, std::size_t> seen_s3;
+            for (std::size_t i = 0; i < cfg.s3.size(); ++i) {
+                if (auto err = validation_error(cfg.s3[i])) {
+                    return invalid_connection("s3", "alias='" + cfg.s3[i].alias + "'", *err, resource);
+                }
+                if (!seen_s3.emplace(cfg.s3[i].alias, i).second) {
+                    return invalid_connection("s3",
+                                              "alias='" + cfg.s3[i].alias + "'",
+                                              "alias is already taken by another s3 entry",
+                                              resource);
+                }
+            }
+            return core::error_t::no_error();
         }
 
         // Fail fast: an incomplete connection must abort startup, not be silently
@@ -363,8 +453,8 @@ namespace config {
                     .password = entry.str("password"),
                     .database = entry.str("database"),
                     .table = entry.str("table"),
+                    .pool_size = entry.integer("pool_size", default_pool_size),
                 };
-                read_pool_knobs(entry, desc);
                 if (auto err = entry.take_error(); err.contains_error()) {
                     return err;
                 }
@@ -385,8 +475,8 @@ namespace config {
                     .database = entry.str("database"),
                     .schema = entry.str("schema"),
                     .table = entry.str("table"),
+                    .pool_size = entry.integer("pool_size", default_pool_size),
                 };
-                read_pool_knobs(entry, desc);
                 if (auto err = entry.take_error(); err.contains_error()) {
                     return err;
                 }
@@ -406,8 +496,8 @@ namespace config {
                     .password = entry.str("password"),
                     .database = entry.str("database"),
                     .table = entry.str("table"),
+                    .pool_size = entry.integer("pool_size", default_pool_size),
                 };
-                read_pool_knobs(entry, desc);
                 if (auto err = entry.take_error(); err.contains_error()) {
                     return err;
                 }
@@ -453,7 +543,277 @@ namespace config {
             return err;
         }
 
+        return resolve_connections_config(result, resource);
+    }
+
+    core::result_wrapper_t<ConnectionsConfig> parse_backends_and_aliases(const YAML::Node& backends_node,
+                                                                         const YAML::Node& aliases_node,
+                                                                         std::pmr::memory_resource* resource) {
+        ConnectionsConfig result;
+
+        if (backends_node && !backends_node.IsNull()) {
+            if (!backends_node.IsMap()) {
+                return invalid_entry("backends", "expected a mapping of backend sections", resource);
+            }
+            if (auto unknown = require_known_keys(backends_node,
+                                                  "backends",
+                                                  {"mysql", "postgresql", "clickhouse", "s3"},
+                                                  resource);
+                unknown.contains_error()) {
+                return unknown;
+            }
+
+            auto parse_sql_section = [&](const char* section, backend_type_t kind) -> core::error_t {
+                const auto seq = backends_node[section];
+                if (!seq || seq.IsNull()) {
+                    return core::error_t::no_error();
+                }
+                if (!seq.IsSequence()) {
+                    return invalid_entry(std::string{"backends."} + section, "expected a sequence of backends", resource);
+                }
+                std::size_t index = 0;
+                for (const auto& node : seq) {
+                    const std::string where =
+                        "backends." + std::string{section} + "[" + std::to_string(index) + "]";
+                    if (!node.IsMap()) {
+                        return invalid_entry(where, "expected a mapping of keys", resource);
+                    }
+                    if (auto unknown = require_known_keys(node, where, backend_keys, resource);
+                        unknown.contains_error()) {
+                        return unknown;
+                    }
+                    auto read_str = [&](const char* key) -> core::result_wrapper_t<std::string> {
+                        if (!node[key]) {
+                            return std::string{};
+                        }
+                        auto v = yaml_scalar<std::string>(node[key], where + "." + key, resource);
+                        if (v.has_error()) {
+                            return v.error();
+                        }
+                        return std::move(v.value());
+                    };
+                    BackendDesc desc;
+                    desc.kind = kind;
+                    auto name = read_str("name");
+                    if (name.has_error()) return name.error();
+                    desc.name = std::move(name.value());
+                    auto host = read_str("host");
+                    if (host.has_error()) return host.error();
+                    desc.host = std::move(host.value());
+                    auto port = read_str("port");
+                    if (port.has_error()) return port.error();
+                    desc.port = std::move(port.value());
+                    auto username = read_str("username");
+                    if (username.has_error()) return username.error();
+                    desc.username = std::move(username.value());
+                    auto password = read_str("password");
+                    if (password.has_error()) return password.error();
+                    desc.password = std::move(password.value());
+                    auto database = read_str("database");
+                    if (database.has_error()) return database.error();
+                    desc.database = std::move(database.value());
+
+                    auto pool = parse_pool_block(node["pool"], where + ".pool", resource);
+                    if (pool.has_error()) return pool.error();
+                    desc.pool = pool.value();
+
+                    result.backends.push_back(std::move(desc));
+                    ++index;
+                }
+                return core::error_t::no_error();
+            };
+
+            if (auto err = parse_sql_section("mysql", backend_type_t::MySQL); err.contains_error()) return err;
+            if (auto err = parse_sql_section("postgresql", backend_type_t::PostgreSQL); err.contains_error()) return err;
+            if (auto err = parse_sql_section("clickhouse", backend_type_t::ClickHouse); err.contains_error()) return err;
+
+            if (backends_node["s3"] && !backends_node["s3"].IsNull()) {
+                if (!backends_node["s3"].IsSequence()) {
+                    return invalid_entry("backends.s3", "expected a sequence of s3 credentials", resource);
+                }
+                std::size_t index = 0;
+                for (const auto& node : backends_node["s3"]) {
+                    entry_reader_t entry{node, "s3", index++, s3_keys, resource};
+                    S3CredentialDesc desc{
+                        .alias = entry.str("alias"),
+                        .access_key = entry.str("access_key"),
+                        .secret_key = entry.str("secret_key"),
+                        .region = entry.str("region"),
+                        .session_token = entry.str("session_token"),
+                        .endpoint = entry.str("endpoint"),
+                    };
+                    if (auto err = entry.take_error(); err.contains_error()) {
+                        return err;
+                    }
+                    result.s3.push_back(std::move(desc));
+                }
+            }
+        }
+
+        if (aliases_node && !aliases_node.IsNull()) {
+            if (!aliases_node.IsSequence()) {
+                return invalid_entry("aliases", "expected a sequence of alias mappings", resource);
+            }
+            std::size_t index = 0;
+            for (const auto& node : aliases_node) {
+                const std::string where = "aliases[" + std::to_string(index) + "]";
+                if (!node.IsMap()) {
+                    return invalid_entry(where, "expected a mapping of keys", resource);
+                }
+                if (auto unknown = require_known_keys(node, where, alias_keys, resource); unknown.contains_error()) {
+                    return unknown;
+                }
+                auto read_str = [&](const char* key) -> core::result_wrapper_t<std::string> {
+                    if (!node[key]) {
+                        return std::string{};
+                    }
+                    auto v = yaml_scalar<std::string>(node[key], where + "." + key, resource);
+                    if (v.has_error()) {
+                        return v.error();
+                    }
+                    return std::move(v.value());
+                };
+                AliasDesc desc;
+                auto alias = read_str("alias");
+                if (alias.has_error()) return alias.error();
+                desc.alias = std::move(alias.value());
+                auto backend = read_str("backend");
+                if (backend.has_error()) return backend.error();
+                desc.backend = std::move(backend.value());
+                auto schema = read_str("schema");
+                if (schema.has_error()) return schema.error();
+                desc.schema = std::move(schema.value());
+                auto table = read_str("table");
+                if (table.has_error()) return table.error();
+                desc.table = std::move(table.value());
+
+                result.aliases.push_back(std::move(desc));
+                ++index;
+            }
+        }
+
+        if (auto err = validate_backends_and_aliases(result, resource); err.contains_error()) {
+            return err;
+        }
         return result;
+    }
+
+    core::result_wrapper_t<ConnectionsConfig> resolve_connections_config(const ConnectionsConfig& input,
+                                                                         std::pmr::memory_resource* resource) {
+        ConnectionsConfig out = input;
+        if (!out.backends.empty() || !out.aliases.empty()) {
+            if (auto err = validate_backends_and_aliases(out, resource); err.contains_error()) {
+                return err;
+            }
+            return out;
+        }
+
+        // Translate legacy `mysql`/`postgresql`/`clickhouse` entries into `backends` + `aliases`
+        // with default BackendPoolConfig, preserving OTTERSTAX-224 sharing by
+        // (kind, host, normalized_port, username, database) and password equality check.
+        struct legacy_group_t {
+            std::size_t backend_index{0};
+            std::string first_alias;
+        };
+        std::unordered_map<std::string, legacy_group_t> groups;
+
+        auto add_legacy = [&](backend_type_t kind, const auto& entries) -> core::error_t {
+            for (const auto& c : entries) {
+                if (auto err = port_error(c.port)) {
+                    return invalid_connection(backend_type_name(kind), "alias='" + c.alias + "'", *err, resource);
+                }
+                if (c.pool_size < 1) {
+                    return invalid_connection(backend_type_name(kind),
+                                              "alias='" + c.alias + "'",
+                                              "pool_size must be at least 1 (got " + std::to_string(c.pool_size) + ")",
+                                              resource);
+                }
+                const std::string port = normalized_port(kind, c.port);
+                const std::string key = std::string{backend_type_name(kind)} + '\0' + c.host + '\0' + port + '\0' +
+                                        c.username + '\0' + c.database;
+                auto [it, inserted] = groups.emplace(key, legacy_group_t{});
+                if (inserted) {
+                    BackendDesc backend;
+                    backend.name = c.alias;
+                    backend.kind = kind;
+                    backend.host = c.host;
+                    backend.port = c.port;
+                    backend.username = c.username;
+                    backend.password = c.password;
+                    backend.database = c.database;
+                    backend.pool = BackendPoolConfig{};
+                    backend.pool.max_size = c.pool_size;
+                    backend.pool.min_size = -1; // eager pool_size for legacy compatibility
+                    it->second.backend_index = out.backends.size();
+                    it->second.first_alias = c.alias;
+                    out.backends.push_back(std::move(backend));
+                } else {
+                    auto& existing = out.backends[it->second.backend_index];
+                    if (existing.password != c.password) {
+                        const std::string what = "Invalid connection '" + c.alias +
+                                                 "': it targets the same backend as connection '" +
+                                                 it->second.first_alias + "' but with a different password";
+                        return core::error_t(core::error_code_t::invalid_parameter,
+                                             std::pmr::string{what.c_str(), resource});
+                    }
+                    existing.pool.max_size += c.pool_size;
+                }
+                AliasDesc alias;
+                alias.alias = c.alias;
+                alias.backend = out.backends[it->second.backend_index].name;
+                if constexpr (requires { c.schema; }) {
+                    alias.schema = c.schema;
+                }
+                alias.table = c.table;
+                out.aliases.push_back(std::move(alias));
+            }
+            return core::error_t::no_error();
+        };
+
+        if (auto err = add_legacy(backend_type_t::MySQL, out.mysql); err.contains_error()) return err;
+        if (auto err = add_legacy(backend_type_t::PostgreSQL, out.postgresql); err.contains_error()) return err;
+        if (auto err = add_legacy(backend_type_t::ClickHouse, out.clickhouse); err.contains_error()) return err;
+        return out;
+    }
+
+    std::optional<std::string> validation_error(const BackendPoolConfig& p) {
+        if (p.max_size < 1) {
+            return "pool.max_size must be an integer >= 1 (got " + std::to_string(p.max_size) + ")";
+        }
+        if (p.min_size != -1 && (p.min_size < 0 || p.min_size > p.max_size)) {
+            return "pool.min_size must be between 0 and max_size (" + std::to_string(p.max_size) + "), got " +
+                   std::to_string(p.min_size);
+        }
+        if (p.idle_timeout_ms < 0) {
+            return "pool.idle_timeout_ms must be >= 0 (got " + std::to_string(p.idle_timeout_ms) + ")";
+        }
+        if (p.check_after_idle_ms < 0) {
+            return "pool.check_after_idle_ms must be >= 0 (got " + std::to_string(p.check_after_idle_ms) + ")";
+        }
+        if (p.checkout_timeout_ms < 1) {
+            return "pool.checkout_timeout_ms must be >= 1 (got " + std::to_string(p.checkout_timeout_ms) + ")";
+        }
+        if (p.connect_timeout_ms < 1) {
+            return "pool.connect_timeout_ms must be >= 1 (got " + std::to_string(p.connect_timeout_ms) + ")";
+        }
+        if (p.statement_timeout_ms < 0) {
+            return "pool.statement_timeout_ms must be >= 0 (got " + std::to_string(p.statement_timeout_ms) + ")";
+        }
+        if (p.connect_backoff_ms < 0) {
+            return "pool.connect_backoff_ms must be >= 0 (got " + std::to_string(p.connect_backoff_ms) + ")";
+        }
+        return std::nullopt;
+    }
+
+    std::optional<std::string> validation_error(const BackendDesc& b) {
+        if (auto missing = first_missing(
+                {{"name", &b.name}, {"host", &b.host}, {"username", &b.username}, {"database", &b.database}})) {
+            return missing;
+        }
+        if (auto port = port_error(b.port)) {
+            return port;
+        }
+        return validation_error(b.pool);
     }
 
     // port is intentionally not required: an empty port makes the connector fall
@@ -466,7 +826,7 @@ namespace config {
                 c.port)) {
             return err;
         }
-        return pool_knobs_error(c);
+        return legacy_pool_size_error(c);
     }
 
     std::optional<std::string> validation_error(const PgConnectionDesc& c) {
@@ -476,7 +836,7 @@ namespace config {
                 c.port)) {
             return err;
         }
-        return pool_knobs_error(c);
+        return legacy_pool_size_error(c);
     }
 
     std::optional<std::string> validation_error(const ChConnectionDesc& c) {
@@ -486,7 +846,7 @@ namespace config {
                 c.port)) {
             return err;
         }
-        return pool_knobs_error(c);
+        return legacy_pool_size_error(c);
     }
 
     std::optional<std::string> validation_error(const S3CredentialDesc& c) {

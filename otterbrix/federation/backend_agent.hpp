@@ -36,12 +36,12 @@
 #include <variant>
 #include <vector>
 
-// One physical connection of a backend: the agent a connection actor (connection_actor.hpp) leases
+// One physical connection of a backend: the agent a connection actor (alias_actor.hpp) leases
 // from its backend_pool_t and hands a statement to, shaped like otterbrix's agent_disk_t. A
 // cooperative actor on the runtime's backends pool (runtime_t::backends_scheduler()): the actor
 // sends it a message and schedules it there; the agent runs the statement on that pool thread,
 // translates the answer (tsl::mysql_to_chunk / pg_to_chunk / ch_to_chunk), settles the actor's
-// future and wakes the actor that issued the call (connection_actor_t::wake). It owns its connector
+// future and wakes the actor that issued the call (alias_actor_t::wake). It owns its connector
 // (connectors/*/connector.hpp) and the connector's io_context, which it runs on the calling thread
 // for the length of each statement, so the connector's deadlines and cancel() work as on any
 // io_context. One statement at a time: the actor sends an agent the next one only after the answer
@@ -114,7 +114,7 @@ namespace otterstax::federation {
     // together with it. Empty for any other text (a statement refused before its mutation existed).
     std::vector<std::string> ch_failed_mutations(std::string_view message);
 
-    class connection_actor_t;
+    class alias_actor_t;
 
     class backend_agent_t final : public actor_zeta::basic_actor<backend_agent_t> {
     public:
@@ -181,7 +181,7 @@ namespace otterstax::federation {
         unique_future<rows_t> read(std::string sql,
                                    std::vector<std::optional<std::string>> declared,
                                    std::uint64_t metadata,
-                                   connection_actor_t* waker);
+                                   alias_actor_t* waker);
         // The rows the backend reports it wrote: MySQL's affected rows (for an UPDATE the rows it
         // matched, mysql_update_rows_matched), PostgreSQL's command tag, ClickHouse's written_rows
         // for an INSERT and 0 for a mutation, which reports nothing. `strict_store`: the statement
@@ -190,7 +190,7 @@ namespace otterstax::federation {
         // DELETE writes, as the generator names it (ClickHouse: database.table), where a ClickHouse
         // mutation that failed is killed (write_ch).
         unique_future<core::result_wrapper_t<write_answer_t>>
-        write(std::string sql, write_kind_t kind, bool strict_store, qualified_name_t table, connection_actor_t* waker);
+        write(std::string sql, write_kind_t kind, bool strict_store, qualified_name_t table, alias_actor_t* waker);
         // One transaction step (transaction_statement). A failed COMMIT / ROLLBACK replaces the
         // connection's session (close, reconnect: the backend rolls back what it held); an unpin
         // after a step that opened the transaction rolls it back and answers invalid_parameter;
@@ -198,11 +198,11 @@ namespace otterstax::federation {
         // failed statement broke (broken_) takes only its ROLLBACK, and the ROLLBACK TO a savepoint
         // set before the failure on PostgreSQL; its COMMIT rolls it back and is refused, and so is a
         // PostgreSQL COMMIT the server answers with the tag ROLLBACK.
-        unique_future<core::error_t> step(transaction_step_t step, std::string savepoint, connection_actor_t* waker);
+        unique_future<core::error_t> step(transaction_step_t step, std::string savepoint, alias_actor_t* waker);
         // The tables of `scope` (connection, database, schema — PostgreSQL's: empty → every user
         // schema —, table: empty → every base table) with their columns.
         unique_future<core::result_wrapper_t<discovered_tables_t>> discover(qualified_name_t scope,
-                                                                            connection_actor_t* waker);
+                                                                            alias_actor_t* waker);
 
         using dispatch_traits = actor_zeta::dispatch_traits<&backend_agent_t::read,
                                                             &backend_agent_t::write,
@@ -288,7 +288,7 @@ namespace otterstax::federation {
         std::optional<std::chrono::steady_clock::time_point> last_used_at_;
         // The actor to wake when the current message settles; set before the handler runs and
         // cleared on wake (one message at a time).
-        connection_actor_t* waker_{nullptr};
+        alias_actor_t* waker_{nullptr};
         // cancel() ran: no statement and no reconnect any more.
         std::atomic<bool> cancelled_{false};
         std::atomic<bool> open_{false};

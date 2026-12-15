@@ -213,7 +213,7 @@ TEST_CASE("scans: a connection whose connect failed answers at once until the in
     CHECK(second_took < std::chrono::milliseconds(300));
     // A discovery (the registration after a miss) too.
     const qualified_name_t scope{core::connection_name_t{"pg"}, core::dbname_t{"shop"}, core::schema_t{"public"}, core::relname_t{"t"}};
-    auto [needs_sched, future] = actor_zeta::send(&stack.actor("pg"), &fed::connection_actor_t::discover, scope);
+    auto [needs_sched, future] = actor_zeta::send(&stack.actor("pg"), &fed::alias_actor_t::discover, scope);
     static_cast<void>(needs_sched);
     const auto discover_started = std::chrono::steady_clock::now();
     auto discovered = wait_ready(std::move(future));

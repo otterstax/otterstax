@@ -134,23 +134,23 @@ silently in force. Error messages live on the `std::pmr::memory_resource*` passe
 - `config::ConnectionRetryConfig` — `{ int max_attempts = 1; int delay_ms = 1000; }`
   (plain data, lives in `config/connections/connection_config.hpp`). Startup retry policy
   for opening backend connections. `max_attempts <= 1` = single attempt.
-- `config::ConnectionsConfig` — `{ vector<MysqlConnectionDesc> mysql;
-  vector<PgConnectionDesc> postgresql; vector<ChConnectionDesc> clickhouse;
-  vector<S3CredentialDesc> s3; }`. The descriptor structs are plain data
-  (`alias/host/port/username/password/database[/schema]/table` for backends,
-  plus `int pool_size = default_pool_size` (4) on each of them;
-  `alias/access_key/secret_key/region/session_token/endpoint` for s3). PostgreSQL
-  `schema` empty (the default) = every user schema of the database, a name = that
-  schema only; a MySQL / ClickHouse connection sees every user database of its server,
-  its `database` being the default namespace (and, with `table`, that table's database).
-  `pool_size` (validated `>= 1`) is the number of physical connections this entry
-  contributes to its **backend pool**. Entries whose
-  `(dialect, host, port, username, database)` match share one pool (`backend_key_t`); its
-  capacity is the sum of their `pool_size`, so an idle sibling's connections can be borrowed
-  and the next statement waits for a free slot up to the checkout timeout (60 s, then
-  `io_error`; `otterbrix/federation/CLAUDE.md`). The port is normalized to the dialect default;
-  the password is not identity — a same-key entry with a different password refuses startup,
-  and no password is ever logged.
+- `config::ConnectionsConfig` — unified `backends` (`vector<BackendDesc>`, each with
+  `BackendPoolConfig`) + `aliases` (`vector<AliasDesc>`) + `s3` (`vector<S3CredentialDesc>`,
+  `alias/access_key/secret_key/region/session_token/endpoint`),
+  plus legacy `mysql` / `postgresql` / `clickhouse` vectors populated by `connections:`.
+  In the new `backends:` + `aliases:` format (`parse_backends_and_aliases`), each `BackendDesc`
+  owns one `backend_pool_t` keyed by `name` (with optional `pool:` knobs `max_size`, `min_size`,
+  `idle_timeout_ms`, `check_after_idle_ms`, `checkout_timeout_ms`, `connect_timeout_ms`,
+  `statement_timeout_ms`, `connect_backoff_ms`), and `aliases:` binds SQL aliases to declared
+  backends by `backend`. Legacy `connections:` accepts only classic fields + `pool_size` (no new
+  pool knobs) and `resolve_connections_config` translates it into `backends` + `aliases` with
+  default `BackendPoolConfig`, grouping same `(dialect, host, port, username, database)` entries
+  with summed `pool_size` and password equality check (mixing `connections:` with
+  `backends:`/`aliases:` in one file is `invalid_parameter`). PostgreSQL `schema` empty (the
+  default) = every user schema of the database, a name = that schema only; a MySQL / ClickHouse
+  alias sees every user database of its server, its `database` being the default namespace (and,
+  with `table`, that table's database). The port is normalized to the dialect default; no password
+  is ever logged.
 
 ## Parsing split
 
@@ -227,7 +227,7 @@ main.cpp
         backend: pool_size agents, the first connected and discovering on the startup thread — retried up
         to connection_retry.max_attempts (delay_ms between tries); connections sharing a backend_key_t
         contribute their agents to one backend_pool_t (a same-key password mismatch returns 1); after
-        every pool is frozen, one connection_actor_t per connection is spawned over its group's pool
+        every pool is frozen, one alias_actor_t per connection is spawned over its group's pool
   → engine_t::open(runtime, server_config.engine, remote->primitives())
   → the s3 connector / file / S3 / Kafka actors spawned (main's locals)
   → backends::register_s3_aliases(resource, s3_connector, server_config.connections)

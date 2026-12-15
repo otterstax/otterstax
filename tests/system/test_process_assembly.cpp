@@ -157,8 +157,8 @@ namespace {
 
     // main.cpp's actors after the engine, in its order (Kafka, declared last,
     // destroyed first); no Kafka poller without a broker.
-    struct connection_actors_t {
-        connection_actors_t(std::pmr::memory_resource* resource, actor_zeta::address_t dispatcher)
+    struct alias_actors_t {
+        alias_actors_t(std::pmr::memory_resource* resource, actor_zeta::address_t dispatcher)
             : s3_connector(actor_zeta::spawn<conn::s3::ConnectorManager>(resource))
             , file(actor_zeta::spawn<conn::file::FileManager>(resource))
             , s3(actor_zeta::spawn<db::S3Manager>(resource, s3_connector->address(), file->address()))
@@ -219,7 +219,7 @@ namespace {
     std::unique_ptr<otterstax::session::session_factory_t> open_sessions(otterstax::runtime::runtime_t& runtime,
                                                                          otterstax::runtime::engine_t& engine,
                                                                          otterstax::backends::remote_backends_t& remote,
-                                                                         const connection_actors_t& actors) {
+                                                                         const alias_actors_t& actors) {
         REQUIRE_FALSE(otterstax::backends::register_remote_tables(runtime.resource(), engine, remote).contains_error());
         auto services = otterstax::session::make_session_services(runtime.resource(),
                                                                   engine.dispatcher_address(),
@@ -313,7 +313,7 @@ TEST_CASE("process modules: built and destroyed unstarted on a fresh data dir th
             otterstax::runtime::runtime_t runtime(otterstax::test::test_runtime_config());
             auto remote = open_remote(runtime);
             auto engine = open_engine(runtime, dir, *remote);
-            auto actors = std::make_unique<connection_actors_t>(runtime.resource(), engine->dispatcher_address());
+            auto actors = std::make_unique<alias_actors_t>(runtime.resource(), engine->dispatcher_address());
             // The s3 connector actor initialises Arrow's S3 subsystem while it is
             // being spawned. Arrow requires the process to FinalizeS3 before
             // exit or it may segfault during static teardown; the server does
@@ -350,7 +350,7 @@ TEST_CASE("process modules: shutdown runs frontends then sessions then backends 
         otterstax::runtime::runtime_t runtime(otterstax::test::test_runtime_config());
         auto remote = open_remote(runtime);
         auto engine = open_engine(runtime, dir, *remote);
-        auto actors = std::make_unique<connection_actors_t>(runtime.resource(), engine->dispatcher_address());
+        auto actors = std::make_unique<alias_actors_t>(runtime.resource(), engine->dispatcher_address());
         auto sessions = open_sessions(runtime, *engine, *remote, *actors);
         auto servers = std::make_unique<servers_t>(runtime, *sessions, local_ports());
 
@@ -422,7 +422,7 @@ TEST_CASE("process modules: shutdown waits for a remote statement in flight") {
         auto remote = open_remote(runtime, connections, connectors);
         REQUIRE(remote->discovered().size() == 1);
         auto engine = open_engine(runtime, dir, *remote);
-        auto actors = std::make_unique<connection_actors_t>(runtime.resource(), engine->dispatcher_address());
+        auto actors = std::make_unique<alias_actors_t>(runtime.resource(), engine->dispatcher_address());
         auto sessions = open_sessions(runtime, *engine, *remote, *actors);
         auto servers = std::make_unique<servers_t>(runtime, *sessions, local_ports());
 

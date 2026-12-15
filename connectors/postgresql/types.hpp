@@ -23,7 +23,6 @@ namespace pg {
         std::string username;
         std::string password;
         std::string database;
-        std::string schema{"public"};  // PostgreSQL schema, defaults to "public"
         std::string table;             // Table name for this connection
 
         // Reconnect settings

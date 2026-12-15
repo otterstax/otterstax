@@ -161,7 +161,7 @@ SQL generation for the backends, exercised via `sql_gen::generate_query`.
 
 The query block (the aggregate that reads the remote table, with its clauses) is parsed once by
 `GreenplumParser` before the timing loop — the shape a connection actor's offer hands the generator
-(`otterbrix/federation/connection_actor_offer.cpp`); only `generate_query` is timed.
+(`otterbrix/federation/alias_actor_offer.cpp`); only `generate_query` is timed.
 
 | Benchmark | Backend | Block |
 |-----------|---------|-------|

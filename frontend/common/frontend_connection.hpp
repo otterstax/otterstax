@@ -127,7 +127,7 @@ namespace frontend {
         // connection waiting for its statement — for a backend agent another
         // connection's block holds, say — never keeps the pool from reading
         // the client whose quit / Terminate frees that agent (the session's
-        // close ends the block through connection_actor_t::end_session, never
+        // close ends the block through alias_actor_t::end_session, never
         // through one of the engine's executors). A COMMIT / ROLLBACK of that
         // client is a statement for an engine executor: with every executor
         // (four) running a statement that waits for the agent, it still waits

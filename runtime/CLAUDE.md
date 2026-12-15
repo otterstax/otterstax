@@ -113,7 +113,7 @@ configuration::config make_engine_configuration(const config::EngineConfig&);
   exec / disk stop. The runtime then marks its engine pools spent.
 - **`primitives`** are the host's backend map (`components/planner/host_hooks.hpp`):
   `backend_address_t{connection, address, max_rows_per_write}` for every configured
-  connection, each on that connection actor (`federation::connection_actor_t`). `open_engine`
+  connection, each on that connection actor (`federation::alias_actor_t`). `open_engine`
   reads it once and every executor copies it, so the array need not outlive the call,
   but the actors must outlive the engine. Empty is an engine with no connection (a
   statement reaching a connection's database is refused, the engine runs on). The

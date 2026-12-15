@@ -54,6 +54,21 @@ namespace config {
     core::result_wrapper_t<ConnectionsConfig> parse_connections(const YAML::Node& connections_node,
                                                                 std::pmr::memory_resource* resource);
 
+    // Parse the `backends:` and `aliases:` subtrees of config.yaml into ConnectionsConfig.
+    // `backends` holds physical backend pools (`mysql` / `postgresql` / `clickhouse`, each with an
+    // optional `pool:` block) and `s3` credentials; `aliases` binds SQL aliases to declared backends
+    // by name. Every entry and reference is validated up front.
+    core::result_wrapper_t<ConnectionsConfig> parse_backends_and_aliases(const YAML::Node& backends_node,
+                                                                         const YAML::Node& aliases_node,
+                                                                         std::pmr::memory_resource* resource);
+
+    // Normalize a ConnectionsConfig into the unified `backends` + `aliases` form.
+    // If `backends`/`aliases` are already populated, validates cross-references and returns a copy.
+    // Otherwise translates legacy `mysql`/`postgresql`/`clickhouse` entries into `backends` + `aliases`
+    // with default BackendPoolConfig (preserving legacy same-backend sharing & password check).
+    core::result_wrapper_t<ConnectionsConfig> resolve_connections_config(const ConnectionsConfig& input,
+                                                                         std::pmr::memory_resource* resource);
+
     // Per-descriptor validation. Returns a human-readable message naming the first
     // missing required field, the reserved alias or the malformed port, or
     // std::nullopt if the entry is complete enough to register. Parsing itself is lenient (missing keys become
@@ -69,6 +84,8 @@ namespace config {
     // rule the connectors apply when opening the backend. mysql/postgresql/clickhouse
     // take an optional integer `pool_size` (default `default_pool_size`, 4) that must be >= 1; a value
     // that is not an integer is rejected at parse time like a non-scalar field.
+    std::optional<std::string> validation_error(const BackendPoolConfig& p);
+    std::optional<std::string> validation_error(const BackendDesc& b);
     std::optional<std::string> validation_error(const MysqlConnectionDesc& c);
     std::optional<std::string> validation_error(const PgConnectionDesc& c);
     std::optional<std::string> validation_error(const ChConnectionDesc& c);

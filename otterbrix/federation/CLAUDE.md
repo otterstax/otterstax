@@ -13,7 +13,7 @@ part lower case); otterbrix resolves every
 name, plans every statement and reaches the table's rows only through the eighteen messages of its
 storage contract (`services/disk/storage_contract.hpp`), sent to the address the map of
 `open_engine` gives the connection. OtterStax answers them with one actor per configured connection,
-`connection_actor_t`, which turns each message into SQL of the connection's dialect
+`alias_actor_t`, which turns each message into SQL of the connection's dialect
 (`otterbrix/query_generation/`) and leases a slot from its **backend pool**, `backend_pool_t` — the
 physical connections (`backend_agent_t`, one each, over `connectors/`) of every connection whose
 `backend_key_t` matches, shared.
@@ -22,10 +22,10 @@ physical connections (`backend_agent_t`, one each, over `connectors/`) of every 
 
 | File | What |
 |------|------|
-| `connection_actor.hpp/.cpp` | `connection_actor_t`: the loop (manager_disk_t's shape: `actor_mixin`, `services::loop_thread_t`, an inbox under a mutex, `co_await actor_zeta::dispatch`), the eighteen handlers plus `discover` and `end_session`, the pool checkout (`acquire` / `release`, delegated to `backend_pool_t`), the host's side (`registration_session`, `set_names_table`, `load_tables`, `stage_table` / `stage_column` / `unstage_*`), `backend_address()` (its entry of the map `open_engine` takes), `max_rows_per_write` (PostgreSQL / MySQL 1000, ClickHouse 10 000) |
+| `alias_actor.hpp/.cpp` | `alias_actor_t`: the loop (manager_disk_t's shape: `actor_mixin`, `services::loop_thread_t`, an inbox under a mutex, `co_await actor_zeta::dispatch`), the eighteen handlers plus `discover` and `end_session`, the pool checkout (`acquire` / `release`, delegated to `backend_pool_t`), the host's side (`registration_session`, `set_names_table`, `load_tables`, `stage_table` / `stage_column` / `unstage_*`), `backend_address()` (its entry of the map `open_engine` takes), `max_rows_per_write` (PostgreSQL / MySQL 1000, ClickHouse 10 000) |
 | `backend_pool.hpp/.cpp` | `backend_pool_t` / `backend_key_t`: the shared physical connections of one backend — slots, transaction pins keyed by `(owner, transaction)`, the FIFO checkout waiters, `cancel_all`; allocated once at startup, then called from the actors' loop threads under one mutex |
-| `backend_agent.hpp/.cpp` | `backend_agent_t`: one physical connection (agent_disk_t's shape: a `basic_actor` on the runtime's backends pool); messages `read` / `write` / `step` / `discover`, each with a `connection_actor_t*` waker, `connect` / `discover_now` (startup), `check_session` (every session it opens) / `session_refused`, `cancel`; the transaction statements of each dialect (`transaction_statement`), `mysql_update_rows_matched`, `pg_commit_rolled_back`. It names only the backend in its logs/errors; the connection actor adds the alias |
-| `otterbrix/federation/connection_actor_offer.cpp` | `storage_offer`'s probe and the statement of a take (`take_sql`) |
+| `backend_agent.hpp/.cpp` | `backend_agent_t`: one physical connection (agent_disk_t's shape: a `basic_actor` on the runtime's backends pool); messages `read` / `write` / `step` / `discover`, each with a `alias_actor_t*` waker, `connect` / `discover_now` (startup), `check_session` (every session it opens) / `session_refused`, `cancel`; the transaction statements of each dialect (`transaction_statement`), `mysql_update_rows_matched`, `pg_commit_rolled_back`. It names only the backend in its logs/errors; the connection actor adds the alias |
+| `otterbrix/federation/alias_actor_offer.cpp` | `storage_offer`'s probe and the statement of a take (`take_sql`) |
 | `otterbrix/federation/reachability.hpp` | `reachability_t`: the mark a failed connect of a backend leaves for 10 s, owned by the pool and read by its agents before they connect |
 | `conform.hpp/.cpp` | `conform_to_result`: a backend's answer held to the columns otterbrix planned, by otterbrix's own explicit casts |
 | `otterbrix/federation/metadata.hpp` | `federation.public.remote_names` (the host table of the backends' spelling), `fold_identifier`, `remote_table_name_t`, `generator_name`, `discovered_table_t` / `discovered_tables_t` |
@@ -35,14 +35,14 @@ physical connections (`backend_agent_t`, one each, over `connectors/`) of every 
 - **Loop.** `enqueue_impl` pushes the message into the inbox and wakes the loop; the loop starts each
   message's behavior and resumes the coroutines whose awaited future is ready. An agent's answer
   settles on a backends-pool thread, and an actor-zeta future wakes nobody, so the agent wakes the
-  issuing actor itself through `connection_actor_t::wake()` (a workaround for actor-zeta's missing
+  issuing actor itself through `alias_actor_t::wake()` (a workaround for actor-zeta's missing
   self-wake); idle, the loop sleeps (a 1 s bound while something is in flight).
   Every handler's Tracy zone closes before its first `co_await` (the coroutines interleave on the
   loop thread).
 - **Pool.** The agents do not belong to the actor: `backend_pool_t` owns them and is shared by every
   connection with the same `(dialect, host, port, username, database)`. Its capacity is the sum of
   their `pool_size` (with lazy opening above the summed `min_pool_size` and idle reaping after
-  `idle_timeout_ms` driven by `connection_actor_t::loop_body`, never closing pinned slots or the last
+  `idle_timeout_ms` driven by `alias_actor_t::loop_body`, never closing pinned slots or the last
   open slot while another slot is connecting). `free_locked()` prefers already-open slots. The actor
   leases a slot: its transaction's pinned slot, else a free one; with
   none free it appends a waiter to the pool (no thread held) up to the checkout timeout (default 60 s,

@@ -229,7 +229,7 @@ namespace {
             auto* actor = remote.actor(scope.connection.t);
             REQUIRE(actor != nullptr);
             auto [needs_sched, future] =
-                actor_zeta::send(actor, &otterstax::federation::connection_actor_t::discover, scope);
+                actor_zeta::send(actor, &otterstax::federation::alias_actor_t::discover, scope);
             static_cast<void>(needs_sched);
             REQUIRE(otterstax::test::poll_until_ready(future, std::chrono::seconds(30)));
             return std::move(future).take_ready();

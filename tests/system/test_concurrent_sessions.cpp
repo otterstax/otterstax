@@ -273,7 +273,7 @@ namespace {
 
     // The startup discovery's table (id, name) handed to the connection's actor, as the
     // registration does once the engine is open (oid `table_oid`).
-    fed::connection_actor_t& actor_with_table(otterstax::backends::remote_backends_t& remote,
+    fed::alias_actor_t& actor_with_table(otterstax::backends::remote_backends_t& remote,
                                            const std::string& alias,
                                            const std::string& container) {
         auto* actor = remote.actor(alias);
@@ -306,10 +306,10 @@ namespace {
 
     // One read of the table through the connection's actor (otterbrix's storage_fetch_next_batch,
     // an autocommit statement), polled from the calling thread: the rows it answered, or the error.
-    thread_verdict scan_once(fed::connection_actor_t& actor) {
+    thread_verdict scan_once(fed::alias_actor_t& actor) {
         thread_verdict verdict;
         auto [needs_sched, future] = actor_zeta::send(&actor,
-                                                      &fed::connection_actor_t::storage_fetch_next_batch,
+                                                      &fed::alias_actor_t::storage_fetch_next_batch,
                                                       components::session::session_id_t{},
                                                       table_oid,
                                                       std::uint64_t{0},
@@ -332,9 +332,9 @@ namespace {
     }
 
     // One discovery through the connection's actor (its discover message).
-    thread_verdict discover_once(fed::connection_actor_t& actor, const qualified_name_t& scope) {
+    thread_verdict discover_once(fed::alias_actor_t& actor, const qualified_name_t& scope) {
         thread_verdict verdict;
-        auto [needs_sched, future] = actor_zeta::send(&actor, &fed::connection_actor_t::discover, scope);
+        auto [needs_sched, future] = actor_zeta::send(&actor, &fed::alias_actor_t::discover, scope);
         static_cast<void>(needs_sched);
         if (!poll_until_ready(future, THREAD_POLL_TIMEOUT)) {
             verdict.what = "discovery did not settle";

@@ -200,14 +200,14 @@ namespace otterstax::session {
         OTX_ZONE_N("query_session::close");
         // Every connection actor ends what the connection holds of it at once: its statements waiting
         // for a backend connection leave the queue, its transaction rolls back on the agent it holds
-        // and frees it (connection_actor_t::end_session). Not left to the engine's ROLLBACK below: that
+        // and frees it (alias_actor_t::end_session). Not left to the engine's ROLLBACK below: that
         // is a statement for one of the engine's executors, each running one statement at a time, and
         // all of them may be running statements of other blocks that wait for the very agent this
         // connection's block holds. Not awaited.
         for (const auto& connection : services_.connections) {
             try {
                 [[maybe_unused]] auto [needs_sched, future] =
-                    actor_zeta::send(connection.actor, &federation::connection_actor_t::end_session, engine_session_);
+                    actor_zeta::send(connection.actor, &federation::alias_actor_t::end_session, engine_session_);
             } catch (const std::exception& e) {
                 log_->error("query_session: cannot end the session on connection {} ({}); its transaction there "
                             "ends with the engine's ROLLBACK",
@@ -1017,7 +1017,7 @@ namespace otterstax::session {
             // The connection actor discovers the table on one of its agents; this
             // session's thread does not wait for the backend (the session awaits the answer).
             auto [needs_sched, discovered] =
-                actor_zeta::send(connection.actor, &federation::connection_actor_t::discover, scope);
+                actor_zeta::send(connection.actor, &federation::alias_actor_t::discover, scope);
             static_cast<void>(needs_sched); // the actor's own loop runs it
             auto reply = co_await std::move(discovered);
             std::vector<logical_plan::execution_plan_t> plans;

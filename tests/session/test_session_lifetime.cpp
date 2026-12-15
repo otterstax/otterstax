@@ -314,7 +314,7 @@ namespace {
         return options;
     }
 
-    otterstax::federation::connection_actor_t& orders_actor(session_stack_owner& owner) {
+    otterstax::federation::alias_actor_t& orders_actor(session_stack_owner& owner) {
         for (const auto& connection : owner.remote().connections()) {
             if (connection.name == "orders") {
                 REQUIRE(connection.actor != nullptr);

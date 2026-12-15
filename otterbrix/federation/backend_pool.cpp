@@ -3,7 +3,7 @@
 
 #include "otterbrix/federation/backend_pool.hpp"
 
-#include "otterbrix/federation/connection_actor.hpp"
+#include "otterbrix/federation/alias_actor.hpp"
 #include "utility/tracy_profiler.hpp"
 
 #include <algorithm>
@@ -59,12 +59,12 @@ namespace otterstax::federation {
         min_size_ += min_contribution ? std::min(*min_contribution, added) : added;
     }
 
-    void backend_pool_t::add_owner(connection_actor_t* owner) {
+    void backend_pool_t::add_owner(alias_actor_t* owner) {
         std::lock_guard guard(mutex_);
         owners_.insert(owner);
     }
 
-    void backend_pool_t::drop_owner(connection_actor_t* owner) {
+    void backend_pool_t::drop_owner(alias_actor_t* owner) {
         std::lock_guard guard(mutex_);
         for (auto& slot : slots_) {
             if (slot.holder == owner) {
@@ -213,7 +213,7 @@ namespace otterstax::federation {
         return found == pins_.end() ? std::nullopt : std::optional<slot_id_t>{found->second};
     }
 
-    backend_pool_t::unique_future backend_pool_t::acquire(connection_actor_t* owner,
+    backend_pool_t::unique_future backend_pool_t::acquire(alias_actor_t* owner,
                                                           std::optional<std::uint64_t> transaction,
                                                           const components::session::session_id_t& session,
                                                           bool ending,
@@ -355,19 +355,19 @@ namespace otterstax::federation {
         }
     }
 
-    bool backend_pool_t::pinned(const connection_actor_t* owner, std::uint64_t transaction) const {
+    bool backend_pool_t::pinned(const alias_actor_t* owner, std::uint64_t transaction) const {
         std::lock_guard guard(mutex_);
         return pins_.contains(pin_t{owner, transaction});
     }
 
-    std::size_t backend_pool_t::pinned_by(const connection_actor_t* owner) const {
+    std::size_t backend_pool_t::pinned_by(const alias_actor_t* owner) const {
         std::lock_guard guard(mutex_);
         return static_cast<std::size_t>(std::count_if(pins_.begin(), pins_.end(), [owner](const auto& entry) {
             return entry.first.owner == owner;
         }));
     }
 
-    std::size_t backend_pool_t::waiting_by(const connection_actor_t* owner) const {
+    std::size_t backend_pool_t::waiting_by(const alias_actor_t* owner) const {
         std::lock_guard guard(mutex_);
         return static_cast<std::size_t>(
             std::count_if(waiters_.begin(), waiters_.end(), [owner](const waiter_t& waiter) {
@@ -404,7 +404,7 @@ namespace otterstax::federation {
         }
     }
 
-    void backend_pool_t::cancel_waiters(connection_actor_t* owner, const components::session::session_id_t& session) {
+    void backend_pool_t::cancel_waiters(alias_actor_t* owner, const components::session::session_id_t& session) {
         OTX_ZONE_N("backend_pool::cancel_waiters");
         std::lock_guard guard(mutex_);
         for (auto it = waiters_.begin(); it != waiters_.end();) {

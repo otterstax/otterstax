@@ -109,7 +109,7 @@ answer the RPC awaits (`begin` … `finish`) keeps the Spark session from
 expiring until the wait ends; a release still closes it at once. A connection
 may go away in the middle of a statement:
 
-- `close()` first sends `connection_actor_t::end_session` to the connection actor of
+- `close()` first sends `alias_actor_t::end_session` to the connection actor of
   every connection (not awaited): the connection's statements waiting for a
   backend connection leave the actor's queue (`connection_closed`) and its
   transaction rolls back there on the agent it holds, which is free again at

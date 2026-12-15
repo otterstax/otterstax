@@ -170,7 +170,7 @@ parquet / csv / ndjson loaders over it) answers that run itself — otterbrix's 
 cuts the pieces — and `otterstax::engine::load_table` inserts it as it is; an empty file is
 one chunk of its columns and no row (`create_table_plan` names the table's columns from the
 run's first chunk). A backend translator builds its whole answer as ONE chunk, which the
-federation's connection actor hands the engine page by page (`connection_actor_t::next_page`:
+federation's connection actor hands the engine page by page (`alias_actor_t::next_page`:
 `data_chunk_t::partial_copy` windows of at most 1024 rows, slices of the source's
 reference-counted buffers, so no row is copied). A column-less chunk is never cut: a
 zero-column window would be the engine pipeline's drain sentinel. The translators of a

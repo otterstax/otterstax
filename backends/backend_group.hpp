@@ -4,7 +4,7 @@
 #pragma once
 
 #include "otterbrix/federation/backend_pool.hpp"
-#include "otterbrix/federation/connection_actor.hpp"
+#include "otterbrix/federation/alias_actor.hpp"
 
 #include <memory>
 #include <memory_resource>
@@ -25,7 +25,7 @@ namespace otterstax::backends {
         backend_group_t& operator=(const backend_group_t&) = delete;
 
         federation::backend_pool_t pool_;
-        std::vector<federation::connection_actor_ptr> actors_;
+        std::vector<federation::alias_actor_ptr> actors_;
         std::vector<std::string> aliases_;
     };
 

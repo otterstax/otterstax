@@ -67,7 +67,7 @@ namespace otterstax::backends {
     //    their first statement; one whose server cannot be written to is left
     //    out at once). Connections whose backend_key_t matches contribute their
     //    agents to one backend_pool_t; all pools are frozen, then one
-    //    connection_actor_t per connection is spawned over its group's pool;
+    //    alias_actor_t per connection is spawned over its group's pool;
     //  - after the engine opened: backends::register_remote_tables
     //    (backends.hpp) registers the discovery in the engine's catalog.
     //
@@ -110,7 +110,7 @@ namespace otterstax::backends {
         // out is not among them.
         [[nodiscard]] std::vector<catalog::configured_connection_t> connections() const;
         // The connection actor of a configured connection (null for another name).
-        [[nodiscard]] federation::connection_actor_t* actor(std::string_view alias) const noexcept;
+        [[nodiscard]] federation::alias_actor_t* actor(std::string_view alias) const noexcept;
         // The session the registration runs on: DDL of it reaches no backend.
         [[nodiscard]] const components::session::session_id_t& registration_session() const noexcept {
             return registration_session_;

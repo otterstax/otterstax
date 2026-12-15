@@ -89,7 +89,7 @@ namespace otterstax::federation {
     using components::catalog::oid_t;
 
     // A connection of config.yaml as the actor serves it.
-    struct connection_t {
+    struct alias_t {
         std::string name; // as config.yaml spells it; otterbrix knows it folded (fold_identifier)
         backend_type_t kind{backend_type_t::PostgreSQL};
     };
@@ -129,7 +129,7 @@ namespace otterstax::federation {
     // The rows one write message carries at most (backend_address_t::max_rows_per_write).
     std::uint64_t max_rows_per_write(backend_type_t kind) noexcept;
 
-    class connection_actor_t final : public actor_zeta::actor::actor_mixin<connection_actor_t> {
+    class alias_actor_t final : public actor_zeta::actor::actor_mixin<alias_actor_t> {
     public:
         template<typename T>
         using unique_future = actor_zeta::unique_future<T>;
@@ -141,13 +141,13 @@ namespace otterstax::federation {
         // otterbrix frees them on its threads. `backend_pool`: the physical connections of this
         // connection's backend, owned by the caller (backend_group_t) and outliving the actor. A loop
         // thread the OS refuses is construction_error().
-        connection_actor_t(std::pmr::memory_resource* resource,
-                           connection_t connection,
+        alias_actor_t(std::pmr::memory_resource* resource,
+                           alias_t alias,
                            session_id_t registration_session,
                            backend_pool_t& backend_pool);
-        connection_actor_t(const connection_actor_t&) = delete;
-        connection_actor_t& operator=(const connection_actor_t&) = delete;
-        ~connection_actor_t();
+        alias_actor_t(const alias_actor_t&) = delete;
+        alias_actor_t& operator=(const alias_actor_t&) = delete;
+        ~alias_actor_t();
 
         std::pmr::memory_resource* resource() const noexcept { return resource_; }
         auto make_type() const noexcept -> const char* { return "otterstax_backend"; }
@@ -161,7 +161,7 @@ namespace otterstax::federation {
 
         // ---- the host's side: thread-safe, not messages ----
 
-        const connection_t& connection() const noexcept { return connection_; }
+        const alias_t& alias() const noexcept { return alias_; }
         // The entry of the map open_engine reads: the connection (folded), this actor, its
         // max_rows_per_write. The name lives in the actor.
         components::planner::backend_address_t backend_address() noexcept;
@@ -282,44 +282,44 @@ namespace otterstax::federation {
         // The contract, checked; the dispatch is the contract's eighteen in its order, then discover
         // and end_session.
         using contract_check = actor_zeta::implements<services::disk::storage_contract,
-                                                      &connection_actor_t::storage_fetch_next_batch,
-                                                      &connection_actor_t::storage_close_cursor,
-                                                      &connection_actor_t::storage_total_rows,
-                                                      &connection_actor_t::storage_append,
-                                                      &connection_actor_t::storage_update,
-                                                      &connection_actor_t::storage_delete_rows,
-                                                      &connection_actor_t::create_storage_disk,
-                                                      &connection_actor_t::mark_storage_dropped_many,
-                                                      &connection_actor_t::add_storage_column,
-                                                      &connection_actor_t::stamp_column_dropped,
-                                                      &connection_actor_t::storage_prepare,
-                                                      &connection_actor_t::storage_release_prepared,
-                                                      &connection_actor_t::abort_transaction,
-                                                      &connection_actor_t::storage_offer,
-                                                      &connection_actor_t::storage_run_block,
-                                                      &connection_actor_t::storage_close_block,
-                                                      &connection_actor_t::storage_release_block,
-                                                      &connection_actor_t::storage_run_write>;
-        using dispatch_traits = actor_zeta::dispatch_traits<&connection_actor_t::storage_fetch_next_batch,
-                                                            &connection_actor_t::storage_close_cursor,
-                                                            &connection_actor_t::storage_total_rows,
-                                                            &connection_actor_t::storage_append,
-                                                            &connection_actor_t::storage_update,
-                                                            &connection_actor_t::storage_delete_rows,
-                                                            &connection_actor_t::create_storage_disk,
-                                                            &connection_actor_t::mark_storage_dropped_many,
-                                                            &connection_actor_t::add_storage_column,
-                                                            &connection_actor_t::stamp_column_dropped,
-                                                            &connection_actor_t::storage_prepare,
-                                                            &connection_actor_t::storage_release_prepared,
-                                                            &connection_actor_t::abort_transaction,
-                                                            &connection_actor_t::storage_offer,
-                                                            &connection_actor_t::storage_run_block,
-                                                            &connection_actor_t::storage_close_block,
-                                                            &connection_actor_t::storage_release_block,
-                                                            &connection_actor_t::storage_run_write,
-                                                            &connection_actor_t::discover,
-                                                            &connection_actor_t::end_session>;
+                                                      &alias_actor_t::storage_fetch_next_batch,
+                                                      &alias_actor_t::storage_close_cursor,
+                                                      &alias_actor_t::storage_total_rows,
+                                                      &alias_actor_t::storage_append,
+                                                      &alias_actor_t::storage_update,
+                                                      &alias_actor_t::storage_delete_rows,
+                                                      &alias_actor_t::create_storage_disk,
+                                                      &alias_actor_t::mark_storage_dropped_many,
+                                                      &alias_actor_t::add_storage_column,
+                                                      &alias_actor_t::stamp_column_dropped,
+                                                      &alias_actor_t::storage_prepare,
+                                                      &alias_actor_t::storage_release_prepared,
+                                                      &alias_actor_t::abort_transaction,
+                                                      &alias_actor_t::storage_offer,
+                                                      &alias_actor_t::storage_run_block,
+                                                      &alias_actor_t::storage_close_block,
+                                                      &alias_actor_t::storage_release_block,
+                                                      &alias_actor_t::storage_run_write>;
+        using dispatch_traits = actor_zeta::dispatch_traits<&alias_actor_t::storage_fetch_next_batch,
+                                                            &alias_actor_t::storage_close_cursor,
+                                                            &alias_actor_t::storage_total_rows,
+                                                            &alias_actor_t::storage_append,
+                                                            &alias_actor_t::storage_update,
+                                                            &alias_actor_t::storage_delete_rows,
+                                                            &alias_actor_t::create_storage_disk,
+                                                            &alias_actor_t::mark_storage_dropped_many,
+                                                            &alias_actor_t::add_storage_column,
+                                                            &alias_actor_t::stamp_column_dropped,
+                                                            &alias_actor_t::storage_prepare,
+                                                            &alias_actor_t::storage_release_prepared,
+                                                            &alias_actor_t::abort_transaction,
+                                                            &alias_actor_t::storage_offer,
+                                                            &alias_actor_t::storage_run_block,
+                                                            &alias_actor_t::storage_close_block,
+                                                            &alias_actor_t::storage_release_block,
+                                                            &alias_actor_t::storage_run_write,
+                                                            &alias_actor_t::discover,
+                                                            &alias_actor_t::end_session>;
 
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);
 
@@ -457,7 +457,7 @@ namespace otterstax::federation {
                                                  std::span<const registered_column_t> columns,
                                                  bool with_table) const;
         services::disk::host_rows_t names_delete(std::size_t key_column, std::span<const oid_t> keys) const;
-        // storage_offer's probe (connection_actor_offer.cpp): what of `block` the dialect can say.
+        // storage_offer's probe (alias_actor_offer.cpp): what of `block` the dialect can say.
         core::result_wrapper_t<std::pmr::vector<services::disk::block_take_t>>
         offer_block(const execution_context_t& ctx,
                     std::unique_ptr<components::logical_plan::detached_block_t> block,
@@ -471,7 +471,7 @@ namespace otterstax::federation {
                                                      sql_gen::statement_needs_t* needs = nullptr) const;
 
         std::pmr::memory_resource* resource_;
-        connection_t connection_;
+        alias_t alias_;
         std::string folded_name_;
         session_id_t registration_session_;
         components::casts::cast_registry_t casts_;
@@ -518,5 +518,5 @@ namespace otterstax::federation {
         services::loop_thread_t loop_thread_;
     };
 
-    using connection_actor_ptr = std::unique_ptr<connection_actor_t, actor_zeta::pmr::deleter_t>;
+    using alias_actor_ptr = std::unique_ptr<alias_actor_t, actor_zeta::pmr::deleter_t>;
 } // namespace otterstax::federation

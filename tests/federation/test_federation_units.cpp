@@ -60,7 +60,7 @@ TEST_CASE("the map open_engine takes: one address per connection, its own actor'
                                 {"b", backend_type_t::MySQL, "bill", ""},
                                 {"c", backend_type_t::ClickHouse, "ev", ""}});
     stack.open();
-    std::vector<fedtest::fed::connection_actor_t*> actors;
+    std::vector<fedtest::fed::alias_actor_t*> actors;
     for (const char* name : {"a", "b", "c"}) {
         auto address = stack.actor(name).backend_address();
         CHECK(address.connection == name);

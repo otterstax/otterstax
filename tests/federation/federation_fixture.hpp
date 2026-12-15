@@ -10,7 +10,7 @@
 // backend is involved.
 
 #include "catalog/registration.hpp"
-#include "otterbrix/federation/connection_actor.hpp"
+#include "otterbrix/federation/alias_actor.hpp"
 #include "otterbrix/federation/backend_agent.hpp"
 #include "tests/mock/fake_backend.hpp"
 
@@ -88,7 +88,7 @@ namespace fedtest {
         }
 
         fake_backend_t& backend(const std::string& name) { return *backends_[index(name)]; }
-        fed::connection_actor_t& actor(const std::string& name) { return *actors_.at(index(name)); }
+        fed::alias_actor_t& actor(const std::string& name) { return *actors_.at(index(name)); }
 
         std::vector<cat::configured_connection_t> connections() {
             std::vector<cat::configured_connection_t> out;
@@ -124,8 +124,8 @@ namespace fedtest {
                     fed::backend_key_t{spec.kind, spec.name, "", "", spec.database},
                     pool_.get()));
                 backend_pools_.back()->add_agents(std::move(agents));
-                actors_.push_back(actor_zeta::spawn<fed::connection_actor_t>(&resource_,
-                                                                          fed::connection_t{spec.name, spec.kind},
+                actors_.push_back(actor_zeta::spawn<fed::alias_actor_t>(&resource_,
+                                                                          fed::alias_t{spec.name, spec.kind},
                                                                           registration_session_,
                                                                           *backend_pools_.at(i)));
                 REQUIRE_FALSE(actors_.back()->construction_error().contains_error());
@@ -228,7 +228,7 @@ namespace fedtest {
         components::session::session_id_t registration_session_;
         std::unique_ptr<actor_zeta::scheduler::sharing_scheduler> pool_;
         std::vector<std::unique_ptr<fed::backend_pool_t>> backend_pools_;
-        std::vector<fed::connection_actor_ptr> actors_;
+        std::vector<fed::alias_actor_ptr> actors_;
         std::vector<components::planner::backend_address_t> addresses_;
         std::optional<engine_t> engine_;
         components::session::session_id_t session_;

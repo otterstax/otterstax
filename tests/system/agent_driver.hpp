@@ -55,7 +55,7 @@ namespace otterstax::test {
             auto [needs_sched, future] = actor_zeta::send(agent_.get(),
                                                           method,
                                                           std::forward<Args>(args)...,
-                                                          static_cast<federation::connection_actor_t*>(nullptr));
+                                                          static_cast<federation::alias_actor_t*>(nullptr));
             if (needs_sched) {
                 pool_.enqueue(agent_.get());
             }

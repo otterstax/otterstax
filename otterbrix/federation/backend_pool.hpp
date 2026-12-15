@@ -32,7 +32,7 @@
 #include <vector>
 
 namespace otterstax::federation {
-    class connection_actor_t;
+    class alias_actor_t;
 
     enum class slot_id_t : std::size_t
     {
@@ -54,7 +54,7 @@ namespace otterstax::federation {
     };
 
     struct lease_request_t {
-        connection_actor_t* owner{nullptr};
+        alias_actor_t* owner{nullptr};
         std::optional<std::uint64_t> transaction;
         components::session::session_id_t session;
         bool ending{false};
@@ -78,8 +78,8 @@ namespace otterstax::federation {
 
         void add_agents(std::vector<backend_agent_ptr> agents,
                         std::optional<std::size_t> min_contribution = std::nullopt);
-        void add_owner(connection_actor_t* owner);
-        void drop_owner(connection_actor_t* owner);
+        void add_owner(alias_actor_t* owner);
+        void drop_owner(alias_actor_t* owner);
 
         [[nodiscard]] std::pmr::memory_resource* resource() const noexcept { return resource_; }
         [[nodiscard]] const backend_key_t& key() const noexcept { return key_; }
@@ -105,7 +105,7 @@ namespace otterstax::federation {
         template<typename Method, typename... Args>
         auto execute(lease_request_t request,
                      Method method,
-                     Args... args) -> std::invoke_result_t<Method, backend_agent_t*, Args..., connection_actor_t*> {
+                     Args... args) -> std::invoke_result_t<Method, backend_agent_t*, Args..., alias_actor_t*> {
             auto slot = co_await acquire(request.owner,
                                          request.transaction,
                                          request.session,
@@ -134,15 +134,15 @@ namespace otterstax::federation {
             co_return std::move(result);
         }
 
-        [[nodiscard]] bool pinned(const connection_actor_t* owner, std::uint64_t transaction) const;
-        [[nodiscard]] std::size_t pinned_by(const connection_actor_t* owner) const;
-        [[nodiscard]] std::size_t waiting_by(const connection_actor_t* owner) const;
+        [[nodiscard]] bool pinned(const alias_actor_t* owner, std::uint64_t transaction) const;
+        [[nodiscard]] std::size_t pinned_by(const alias_actor_t* owner) const;
+        [[nodiscard]] std::size_t waiting_by(const alias_actor_t* owner) const;
         [[nodiscard]] std::size_t waiting() const;
 
         // Expires waiters past deadline (waiters for their own transaction's pinned slot never expire).
         void expire_waiters(std::chrono::steady_clock::time_point now);
         // Cancels `owner`'s non-ending waiters of `session` with connection_closed.
-        void cancel_waiters(connection_actor_t* owner, const components::session::session_id_t& session);
+        void cancel_waiters(alias_actor_t* owner, const components::session::session_id_t& session);
         void cancel_all() noexcept;
 
     private:
@@ -150,7 +150,7 @@ namespace otterstax::federation {
 
         // Leases a slot (the transaction's pinned slot, else a free one) or queues a waiter.
         // `ending`: transaction-ending step, only runs on the transaction's pinned slot.
-        unique_future acquire(connection_actor_t* owner,
+        unique_future acquire(alias_actor_t* owner,
                               std::optional<std::uint64_t> transaction,
                               const components::session::session_id_t& session,
                               bool ending,
@@ -160,12 +160,12 @@ namespace otterstax::federation {
         [[nodiscard]] backend_agent_t* agent(slot_id_t slot) const noexcept;
 
         struct pin_t {
-            const connection_actor_t* owner{nullptr};
+            const alias_actor_t* owner{nullptr};
             std::uint64_t transaction{0};
             friend bool operator==(const pin_t&, const pin_t&) = default;
             friend bool operator<(const pin_t& left, const pin_t& right) noexcept {
                 if (left.owner != right.owner) {
-                    return std::less<const connection_actor_t*>{}(left.owner, right.owner);
+                    return std::less<const alias_actor_t*>{}(left.owner, right.owner);
                 }
                 return left.transaction < right.transaction;
             }
@@ -176,11 +176,11 @@ namespace otterstax::federation {
             bool closing{false};
             std::optional<pin_t> pin;
             // The owner the slot is leased to while busy (pinned or not): drop_owner frees it.
-            connection_actor_t* holder{nullptr};
+            alias_actor_t* holder{nullptr};
             std::chrono::steady_clock::time_point idle_since{std::chrono::steady_clock::now()};
         };
         struct waiter_t {
-            connection_actor_t* owner{nullptr};
+            alias_actor_t* owner{nullptr};
             components::session::session_id_t session;
             std::optional<std::uint64_t> transaction;
             // The transaction is not pinned yet: the slot a grant gives it is pinned then.
@@ -212,6 +212,6 @@ namespace otterstax::federation {
         std::vector<slot_t> slots_;
         std::map<pin_t, slot_id_t> pins_;
         std::deque<waiter_t> waiters_;
-        std::set<const connection_actor_t*> owners_;
+        std::set<const alias_actor_t*> owners_;
     };
 } // namespace otterstax::federation

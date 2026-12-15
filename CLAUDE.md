@@ -53,28 +53,36 @@ service:
     flight_sql_io: { threads: 0 }
     spark_connect_io: { threads: 0 }
 
-connections:
+backends:
   mysql:
-    - { alias: mysql, host: demo-mariadb, port: "3306", username: demo, password: demo, database: bill, table: "" }
+    - { name: mysql_main, host: demo-mariadb, port: "3306", username: demo, password: demo, database: bill, pool: { max_size: 4, min_size: 1 } }
   postgresql:
-    - { alias: pg, host: demo-postgres, port: "5432", username: demo, password: demo, database: shop, schema: shop, table: "" }
+    - { name: pg_main, host: demo-postgres, port: "5432", username: demo, password: demo, database: shop, pool: { max_size: 4, min_size: 1 } }
   clickhouse:
-    - { alias: ch, host: demo-clickhouse, port: "9000", username: demo, password: demo, database: ev, table: "", pool_size: 2 }
+    - { name: ch_main, host: demo-clickhouse, port: "9000", username: demo, password: demo, database: ev, pool: { max_size: 4 } }
   s3:
     - { alias: demo_s3, access_key: rustfsadmin, secret_key: rustfsadmin, region: us-east-1, endpoint: demo-rustfs:9000 }
+
+aliases:
+  - { alias: mysql, backend: mysql_main, table: "" }
+  - { alias: pg, backend: pg_main, schema: shop, table: "" }
+  - { alias: ch, backend: ch_main, table: "" }
 ```
 
-- `port` is an optional string (empty = the dialect's default; the pool key normalizes it).
-  `pool_size` (default 4, `config::default_pool_size`) = maximum physical connections this
-  entry contributes to its **backend pool**. Entries of `connections:` whose
-  `(dialect, host, port, username, database)` match share one pool; its capacity is the sum of
-  their `pool_size`. Optional per-entry pool/driver knobs: `min_pool_size` (default `-1` = `pool_size`,
-  eager; `0..pool_size` opens lazily above `min_pool_size` and shrinks after `idle_timeout_ms`),
-  `idle_timeout_ms` (default 60 000; 0 disables shrinking), `check_after_idle_ms` (default 30 000;
-  0 pings before every statement), `checkout_timeout_ms` (default 60 000), `connect_timeout_ms`
-  (default 10 000), `statement_timeout_ms` (default 90 000; 0 = unbounded), `connect_backoff_ms`
-  (default 10 000). Shared-pool entries must agree on `password`, `idle_timeout_ms`,
-  `check_after_idle_ms`, and `connect_backoff_ms` (mismatch refuses startup; passwords are never printed).
+- `backends:` declares physical backend pools (`mysql`, `postgresql`, `clickhouse`, each keyed by
+  unique `name`, plus `s3` credentials); `aliases:` binds SQL aliases to declared backends by
+  `backend: <name>`. Each `BackendDesc` owns one `backend_pool_t` (two entries may target the same
+  physical server to isolate workloads). Optional `pool:` block on each SQL backend: `max_size`
+  (default 4, `config::default_pool_size`), `min_size` (default `-1` = `max_size`, eager;
+  `0..max_size` opens lazily above `min_size` and shrinks after `idle_timeout_ms`), `idle_timeout_ms`
+  (default 60 000; 0 disables shrinking), `check_after_idle_ms` (default 30 000; 0 pings before every
+  statement), `checkout_timeout_ms` (default 60 000), `connect_timeout_ms` (default 10 000),
+  `statement_timeout_ms` (default 90 000; 0 = unbounded), `connect_backoff_ms` (default 10 000).
+- Legacy `connections:` (without `backends:`/`aliases:`, mixing both is `invalid_parameter`) is still
+  accepted with classic fields + `pool_size` only (no new pool knobs) and translated into `backends`
+  + `aliases` with default `BackendPoolConfig` (matching `(dialect, host, port, username, database)`
+  entries share one backend with summed `pool_size` and must agree on `password`).
+- `port` is an optional string (empty = the dialect's default).
 - `schema` (PostgreSQL): a name = only that schema, empty = every user schema of the database.
   A MySQL / ClickHouse connection sees every user database of its server (each a namespace);
   its `database:` is the connection's default namespace (and, with `table:`, that table's database).
@@ -118,7 +126,7 @@ main.cpp
   → backends::remote_backends_t::open(connections, connection_retry)
        per connection: pool_size backend_agent_t (connect), discovery on the first agent (retried);
        connections with the same backend_key_t contribute their agents to one backend_pool_t,
-       owned by a backend_group_t; after every pool is frozen, one connection_actor_t per
+       owned by a backend_group_t; after every pool is frozen, one alias_actor_t per
        connection is spawned over its group's pool. An unreachable connection keeps its actor and
        unconnected agents; a bad descriptor, a same-key password mismatch → return 1
   → runtime::engine_t::open(runtime, engine, remote->primitives())
@@ -312,8 +320,8 @@ Frontend (MySQL / PostgreSQL / Flight SQL / Spark Connect)          frontend/CLA
        transactions, engine settings, describe and prepared statements
   → otterbrix: names, plan, optimizer, execution
        a local table → otterbrix's disk
-       a table of a connection → that connection's connection_actor_t (storage_contract messages)
-  → connection_actor_t (one per configured connection, its own loop thread)
+       a table of a connection → that connection's alias_actor_t (storage_contract messages)
+  → alias_actor_t (one per configured connection, its own loop thread)
        otterbrix/federation/CLAUDE.md
        storage_offer: the blocks the dialect says whole (a SELECT block, a JOIN of the
        connection, an UPDATE / DELETE) become ONE statement (sql_gen); the rest is read
@@ -323,7 +331,7 @@ Frontend (MySQL / PostgreSQL / Flight SQL / Spark Connect)          frontend/CLA
        waiters, owns the pins and the backend's reachability mark, and wakes the leasing actor
   → backend_agent_t (one physical connection each, backends pool)
        runs the statement on its connector, translates the rows (tsl::*_to_chunk), wakes the
-       actor that issued the call (`connection_actor_t::wake`); it names only the backend — the connection actor
+       actor that issued the call (`alias_actor_t::wake`); it names only the backend — the connection actor
        adds its own alias to errors
   → the answer back through the engine's cursor → the session → the frontend
        (asio_future_bridge.hpp; Spark: await_future.hpp)
@@ -375,7 +383,7 @@ Frontend (MySQL / PostgreSQL / Flight SQL / Spark Connect)          frontend/CLA
 - `qualified_name_t` — `connection.database.schema.table`, an empty part = not written.
 - `backend_type_t` (`otterbrix/backend_type.hpp`) — `{MySQL, PostgreSQL, ClickHouse}`: the dialect
   `sql_gen` writes, the one spelling of a backend's kind.
-- `federation::connection_actor_t` — the storage of one configured connection (the engine's
+- `federation::alias_actor_t` — the storage of one configured connection (the engine's
   "backend actor"); it owns the connection's tables, transactions, DDL and discovery.
 - `federation::backend_pool_t` / `backend_key_t` — the physical connections of one backend, shared
   by every connection with the same `(dialect, host, port, username, database)`. The pool owns the
@@ -384,9 +392,9 @@ Frontend (MySQL / PostgreSQL / Flight SQL / Spark Connect)          frontend/CLA
 - `backends::backend_group_t` — owns one pool and the connection actors that use it. The pool is
   declared first and the actors second, so the actors are destroyed first; an actor holds
   `backend_pool_t&` and that order is its lifetime contract.
-- `federation::backend_agent_t` — one physical connection. Its messages carry a `connection_actor_t*` waker (the actor
+- `federation::backend_agent_t` — one physical connection. Its messages carry a `alias_actor_t*` waker (the actor
   to wake when the answer settles); it names only the backend in logs/errors, and the connection
-  actor adds its alias on top (`connection_actor_t::agent_error`).
+  actor adds its alias on top (`alias_actor_t::agent_error`).
 - `remote_backends_t::primitives()` — the connection → actor address map `open_engine` takes.
 - `catalog::configured_connection_t` / `connection_discovery_t` — a configured connection with its
   actor / what its startup discovery found.
@@ -463,9 +471,9 @@ Every main function MUST carry a Tracy zone: an actor handler (every method in `
 
 - `#include "utility/tracy_profiler.hpp"` (with the project's own includes, after the unit's header).
 - `OTX_ZONE_N("Scope::function")` as the **first statement**, a stable qualified name
-  (`"query_session::execute"`, `"catalog::registration_plans"`, `"connection_actor::storage_offer"`).
+  (`"query_session::execute"`, `"catalog::registration_plans"`, `"alias_actor::storage_offer"`).
 - **Coroutines that can resume on another thread or interleave on one** (`query_session_t` on the
-  sessions pool, `connection_actor_t` on its loop): open the zone in a nested block
+  sessions pool, `alias_actor_t` on its loop): open the zone in a nested block
   `{ OTX_ZONE_N(...); ... }` that closes before the first `co_await` — a Tracy zone must end on the
   thread that began it, in LIFO order. Only `assert`s, objects living for the whole coroutine
   (`Timer`, `erase_on_exit_t`) and the variables the block fills may precede it; work after a
@@ -544,7 +552,7 @@ resolution, transactions, generated ids, types — re-runs the example and updat
 | `config/` | `config` | `config.yaml` reader: `service:` + `connections:` (no connector dependency). `config/CLAUDE.md` |
 | `runtime/` | `runtime` | `runtime_t` (memory resource, the pools general / exec / disk / sessions / backends) and `engine_t` (the embedded otterbrix). `runtime/CLAUDE.md` |
 | `backends/` | `backends` | `remote_backends_t` (one `backend_group_t` per physical backend: `backend_pool_t` + its connection actors; startup discovery with `backends/connection_retry.hpp`, `primitives()`), `register_s3_aliases`, `register_remote_tables` |
-| `otterbrix/federation/` | `otterstax_federation` | `connection_actor_t` (storage contract, `storage_offer`, transactions, DDL), `backend_pool_t` (agent leases, pins, waiters), `backend_agent_t`, `reachability_t`, `conform_to_result`, `federation.public.remote_names`. `otterbrix/federation/CLAUDE.md` |
+| `otterbrix/federation/` | `otterstax_federation` | `alias_actor_t` (storage contract, `storage_offer`, transactions, DDL), `backend_pool_t` (agent leases, pins, waiters), `backend_agent_t`, `reachability_t`, `conform_to_result`, `federation.public.remote_names`. `otterbrix/federation/CLAUDE.md` |
 | `catalog/` | `catalog`, `catalog_discovery` | discovery queries / replies (`catalog/discovery.hpp`), registration in otterbrix's catalog (`catalog/registration.hpp`), owned names (`catalog/ownership.hpp`). `catalog/CLAUDE.md` |
 | `session/` | `session` | `query_session_t`, `session_factory_t`, `make_session_services`, `plan_inspection`. `session/CLAUDE.md` |
 | `otterbrix/` | `otterbrix_local` | parser (`otterbrix/parser/`), `sql_gen` (`otterbrix/query_generation/`), translators (`otterbrix/translators/`), engine requests (`otterbrix/operators/engine_requests.hpp`), s3 / file grammar (`otterbrix/parser/grammar_extention/`). `otterbrix/CLAUDE.md` |
@@ -576,7 +584,7 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   connection can occupy the whole shared pool and starve a sibling (measured, not yet capped). A
   client that closes its
   connection inside a block (a driver with autocommit off) frees the agent at once: the session's
-  close ends its transaction on every connection actor itself (`connection_actor_t::end_session`), not
+  close ends its transaction on every connection actor itself (`alias_actor_t::end_session`), not
   through otterbrix's ROLLBACK, which waits for one of otterbrix's executors (four, each running one
   statement at a time) — all of them may be running statements that wait for that agent. A COMMIT /
   ROLLBACK a client sends while every executor runs such a waiting statement still waits for an

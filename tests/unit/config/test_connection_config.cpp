@@ -1206,50 +1206,138 @@ TEST_CASE("parse_connections: the refusal of the alias federation says what the 
     CHECK(mentions(err, "federation.kafka"));
 }
 
-TEST_CASE("parse_connections: pool and driver timeout knobs parse and validate") {
-    const auto parsed = config::parse_connections(connections_node("connections:\n"
-                                                                   "  postgresql:\n"
-                                                                   "    - alias: pg\n"
-                                                                   "      host: h\n"
-                                                                   "      username: u\n"
-                                                                   "      database: d\n"
-                                                                   "      pool_size: 8\n"
-                                                                   "      min_pool_size: 2\n"
-                                                                   "      idle_timeout_ms: 45000\n"
-                                                                   "      check_after_idle_ms: 15000\n"
-                                                                   "      checkout_timeout_ms: 20000\n"
-                                                                   "      connect_timeout_ms: 5000\n"
-                                                                   "      statement_timeout_ms: 30000\n"
-                                                                   "      connect_backoff_ms: 3000\n"),
-                                                  resource());
+TEST_CASE("parse_backends_and_aliases: pool knobs, shared aliases, isolated backends and validation") {
+    const auto doc = YAML::Load("backends:\n"
+                                "  postgresql:\n"
+                                "    - name: pg_oltp\n"
+                                "      host: 127.0.0.1\n"
+                                "      port: \"5432\"\n"
+                                "      username: u\n"
+                                "      password: p\n"
+                                "      database: d\n"
+                                "      pool:\n"
+                                "        max_size: 8\n"
+                                "        min_size: 2\n"
+                                "        idle_timeout_ms: 45000\n"
+                                "        check_after_idle_ms: 15000\n"
+                                "        checkout_timeout_ms: 20000\n"
+                                "        connect_timeout_ms: 5000\n"
+                                "        statement_timeout_ms: 30000\n"
+                                "        connect_backoff_ms: 3000\n"
+                                "    - name: pg_reports\n"
+                                "      host: 127.0.0.1\n"
+                                "      port: \"5432\"\n"
+                                "      username: u\n"
+                                "      password: p\n"
+                                "      database: d\n"
+                                "      pool:\n"
+                                "        max_size: 2\n"
+                                "        statement_timeout_ms: 120000\n"
+                                "  s3:\n"
+                                "    - alias: s3_main\n"
+                                "      access_key: ak\n"
+                                "      secret_key: sk\n"
+                                "aliases:\n"
+                                "  - alias: pg_pub\n"
+                                "    backend: pg_oltp\n"
+                                "    schema: public\n"
+                                "  - alias: pg_bill\n"
+                                "    backend: pg_oltp\n"
+                                "    schema: billing\n"
+                                "  - alias: pg_rep\n"
+                                "    backend: pg_reports\n");
+    const auto parsed = config::parse_backends_and_aliases(doc["backends"], doc["aliases"], resource());
     REQUIRE_FALSE(parsed.has_error());
-    REQUIRE(parsed.value().postgresql.size() == 1);
-    const auto& pg = parsed.value().postgresql.front();
-    CHECK(pg.pool_size == 8);
-    CHECK(pg.min_pool_size == 2);
-    CHECK(pg.effective_min_pool_size() == 2);
-    CHECK(pg.idle_timeout_ms == 45000);
-    CHECK(pg.check_after_idle_ms == 15000);
-    CHECK(pg.checkout_timeout_ms == 20000);
-    CHECK(pg.connect_timeout_ms == 5000);
-    CHECK(pg.statement_timeout_ms == 30000);
-    CHECK(pg.connect_backoff_ms == 3000);
+    REQUIRE(parsed.value().backends.size() == 2);
+    REQUIRE(parsed.value().aliases.size() == 3);
+    REQUIRE(parsed.value().s3.size() == 1);
 
-    // min_pool_size > pool_size is rejected
-    auto err_min = parse_error(connections_node("connections:\n  mysql:\n    - { alias: my, host: h, username: u, "
-                                                "database: d, pool_size: 2, min_pool_size: 3 }\n"));
-    CHECK(err_min.type == core::error_code_t::invalid_parameter);
-    CHECK(mentions(err_min, "min_pool_size"));
+    const auto& oltp = parsed.value().backends[0];
+    CHECK(oltp.name == "pg_oltp");
+    CHECK(oltp.kind == backend_type_t::PostgreSQL);
+    CHECK(oltp.pool.max_size == 8);
+    CHECK(oltp.pool.min_size == 2);
+    CHECK(oltp.pool.effective_min_size() == 2);
+    CHECK(oltp.pool.idle_timeout_ms == 45000);
+    CHECK(oltp.pool.check_after_idle_ms == 15000);
+    CHECK(oltp.pool.checkout_timeout_ms == 20000);
+    CHECK(oltp.pool.connect_timeout_ms == 5000);
+    CHECK(oltp.pool.statement_timeout_ms == 30000);
+    CHECK(oltp.pool.connect_backoff_ms == 3000);
+
+    const auto& rep = parsed.value().backends[1];
+    CHECK(rep.name == "pg_reports");
+    CHECK(rep.pool.max_size == 2);
+    CHECK(rep.pool.effective_min_size() == 2);
+    CHECK(rep.pool.statement_timeout_ms == 120000);
+
+    CHECK(parsed.value().aliases[0].alias == "pg_pub");
+    CHECK(parsed.value().aliases[0].backend == "pg_oltp");
+    CHECK(parsed.value().aliases[0].schema == "public");
+    CHECK(parsed.value().aliases[1].backend == "pg_oltp");
+    CHECK(parsed.value().aliases[2].backend == "pg_reports");
+
+    // min_size > max_size is rejected
+    const auto bad_min = YAML::Load("backends:\n  mysql:\n    - { name: my, host: h, username: u, database: d, "
+                                    "pool: { max_size: 2, min_size: 3 } }\n");
+    auto err_min = config::parse_backends_and_aliases(bad_min["backends"], bad_min["aliases"], resource());
+    REQUIRE(err_min.has_error());
+    CHECK(err_min.error().type == core::error_code_t::invalid_parameter);
+    CHECK(mentions(err_min.error(), "min_size"));
 
     // checkout_timeout_ms < 1 is rejected
-    auto err_chk = parse_error(connections_node("connections:\n  clickhouse:\n    - { alias: ch, host: h, username: u, "
-                                                "database: d, checkout_timeout_ms: 0 }\n"));
-    CHECK(err_chk.type == core::error_code_t::invalid_parameter);
-    CHECK(mentions(err_chk, "checkout_timeout_ms"));
+    const auto bad_chk = YAML::Load("backends:\n  clickhouse:\n    - { name: ch, host: h, username: u, database: d, "
+                                    "pool: { checkout_timeout_ms: 0 } }\n");
+    auto err_chk = config::parse_backends_and_aliases(bad_chk["backends"], bad_chk["aliases"], resource());
+    REQUIRE(err_chk.has_error());
+    CHECK(err_chk.error().type == core::error_code_t::invalid_parameter);
+    CHECK(mentions(err_chk.error(), "checkout_timeout_ms"));
 
     // negative statement_timeout_ms is rejected
-    auto err_stmt = parse_error(connections_node("connections:\n  postgresql:\n    - { alias: pg, host: h, username: "
-                                                 "u, database: d, statement_timeout_ms: -1 }\n"));
-    CHECK(err_stmt.type == core::error_code_t::invalid_parameter);
-    CHECK(mentions(err_stmt, "statement_timeout_ms"));
+    const auto bad_stmt = YAML::Load("backends:\n  postgresql:\n    - { name: pg, host: h, username: u, database: d, "
+                                     "pool: { statement_timeout_ms: -1 } }\n");
+    auto err_stmt = config::parse_backends_and_aliases(bad_stmt["backends"], bad_stmt["aliases"], resource());
+    REQUIRE(err_stmt.has_error());
+    CHECK(err_stmt.error().type == core::error_code_t::invalid_parameter);
+    CHECK(mentions(err_stmt.error(), "statement_timeout_ms"));
+
+    // unknown backend reference in aliases is rejected
+    const auto bad_ref = YAML::Load("backends:\n  postgresql:\n    - { name: pg, host: h, username: u, database: d }\n"
+                                    "aliases:\n  - { alias: a, backend: missing }\n");
+    auto err_ref = config::parse_backends_and_aliases(bad_ref["backends"], bad_ref["aliases"], resource());
+    REQUIRE(err_ref.has_error());
+    CHECK(mentions(err_ref.error(), "unknown backend"));
+
+    // schema on non-postgresql backend is rejected
+    const auto bad_schema = YAML::Load("backends:\n  mysql:\n    - { name: my, host: h, username: u, database: d }\n"
+                                       "aliases:\n  - { alias: a, backend: my, schema: s }\n");
+    auto err_schema = config::parse_backends_and_aliases(bad_schema["backends"], bad_schema["aliases"], resource());
+    REQUIRE(err_schema.has_error());
+    CHECK(mentions(err_schema.error(), "schema"));
+}
+
+TEST_CASE("parse_connections: legacy format rejects new pool knobs and translates to backends+aliases") {
+    // Legacy connections do not accept new pool knobs
+    auto err_legacy = parse_error(connections_node(
+        "connections:\n  postgresql:\n    - { alias: pg, host: h, username: u, database: d, min_pool_size: 1 }\n"));
+    CHECK(err_legacy.type == core::error_code_t::invalid_parameter);
+    CHECK(mentions(err_legacy, "unknown key"));
+
+    // Legacy entries targeting the same server translate into one backend with summed pool_size and default knobs
+    const auto parsed = config::parse_connections(
+        connections_node("connections:\n"
+                         "  postgresql:\n"
+                         "    - { alias: pg_a, host: 127.0.0.1, port: \"5432\", username: u, password: p, database: d, "
+                         "schema: s1, pool_size: 3 }\n"
+                         "    - { alias: pg_b, host: 127.0.0.1, port: \"5432\", username: u, password: p, database: d, "
+                         "schema: s2, pool_size: 2 }\n"),
+        resource());
+    REQUIRE_FALSE(parsed.has_error());
+    REQUIRE(parsed.value().backends.size() == 1);
+    REQUIRE(parsed.value().aliases.size() == 2);
+    CHECK(parsed.value().backends[0].pool.max_size == 5);
+    CHECK(parsed.value().backends[0].pool.effective_min_size() == 5);
+    CHECK(parsed.value().backends[0].pool.statement_timeout_ms == config::default_statement_timeout_ms);
+    CHECK(parsed.value().aliases[0].backend == parsed.value().backends[0].name);
+    CHECK(parsed.value().aliases[1].backend == parsed.value().backends[0].name);
 }

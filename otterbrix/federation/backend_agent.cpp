@@ -4,7 +4,7 @@
 #include "backend_agent.hpp"
 
 #include "catalog/discovery.hpp"
-#include "otterbrix/federation/connection_actor.hpp"
+#include "otterbrix/federation/alias_actor.hpp"
 #include "otterbrix/translators/error.hpp"
 #include "otterbrix/translators/input/ch_to_chunk.hpp"
 #include "otterbrix/translators/input/mysql_to_chunk.hpp"
@@ -563,7 +563,7 @@ namespace otterstax::federation {
     backend_agent_t::read(std::string sql,
                           std::vector<std::optional<std::string>> declared,
                           std::uint64_t metadata,
-                          connection_actor_t* waker) {
+                          alias_actor_t* waker) {
         OTX_ZONE_N("backend_agent::read");
         waker_ = waker;
         if (!in_transaction_) {
@@ -616,7 +616,7 @@ namespace otterstax::federation {
                            write_kind_t kind,
                            bool strict_store,
                            qualified_name_t table,
-                           connection_actor_t* waker) {
+                           alias_actor_t* waker) {
         OTX_ZONE_N("backend_agent::write");
         waker_ = waker;
         if (!in_transaction_) {
@@ -663,7 +663,7 @@ namespace otterstax::federation {
     }
 
     backend_agent_t::unique_future<core::error_t>
-    backend_agent_t::step(transaction_step_t step, std::string savepoint, connection_actor_t* waker) {
+    backend_agent_t::step(transaction_step_t step, std::string savepoint, alias_actor_t* waker) {
         OTX_ZONE_N("backend_agent::step");
         waker_ = waker;
         if (kind_ == backend_type_t::ClickHouse) {
@@ -749,7 +749,7 @@ namespace otterstax::federation {
     }
 
     backend_agent_t::unique_future<core::result_wrapper_t<discovered_tables_t>>
-    backend_agent_t::discover(qualified_name_t scope, connection_actor_t* waker) {
+    backend_agent_t::discover(qualified_name_t scope, alias_actor_t* waker) {
         OTX_ZONE_N("backend_agent::discover");
         waker_ = waker;
         co_return discover_now(scope);

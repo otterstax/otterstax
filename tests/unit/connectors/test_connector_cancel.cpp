@@ -37,7 +37,6 @@
 #include <vector>
 
 namespace {
-
     namespace asio = boost::asio;
     using asio::ip::tcp;
     using namespace std::chrono_literals;
@@ -259,7 +258,6 @@ namespace {
             otterstax::run_with_owned_handler<otterstax::asio_error_t, PGresult*>(connector, sql, handler),
             std::pmr::new_delete_resource());
     }
-
 } // namespace
 
 TEST_CASE("pg Connector: the connection string asks for TCP keepalive") {
@@ -383,5 +381,101 @@ TEST_CASE("mysql Connector: cancel() ends a connect the server never answers, an
     const auto again = std::chrono::steady_clock::now();
     CHECK(connector->tryReconnect().contains_error());
     CHECK(std::chrono::steady_clock::now() - again < 1s);
+    connector.reset();
+}
+
+TEST_CASE("pg Connector: statement_timeout cuts a silent query and marks last_error_timed_out") {
+    fake_pg_server server;
+    pg::connect_params params;
+    params.host = "127.0.0.1";
+    params.port = server.port();
+    params.username = "user";
+    params.password = "pass";
+    params.database = "db";
+    params.max_reconnect_attempts = 1;
+    auto connector = pg::make_pg_connector(std::pmr::new_delete_resource(), params, "timeout_pg");
+    connector->set_statement_timeout(200ms);
+    REQUIRE_FALSE(connector->connect().contains_error());
+
+    thread_pool_manager pool{2};
+    pool.start();
+    auto handler = [](PGresult*) -> otterstax::asio_error_t { return {}; };
+    const auto started = std::chrono::steady_clock::now();
+    auto running = otterstax::spawn_marshaled<otterstax::asio_error_t>(
+        pool.ctx(),
+        otterstax::run_with_owned_handler<otterstax::asio_error_t, PGresult*>(*connector, "SELECT 1", handler),
+        std::pmr::new_delete_resource());
+    REQUIRE(running.wait_for(3s) == std::future_status::ready);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    CHECK(elapsed >= 150ms);
+    CHECK(elapsed < 2s);
+    const auto outcome = running.get();
+    REQUIRE(outcome.contains_error());
+    CHECK(outcome.type == core::error_code_t::io_error);
+    CHECK(std::string{outcome.what.c_str()}.find("timed out") != std::string::npos);
+    CHECK(connector->last_error_timed_out());
+    CHECK(connector->status() == pg::Status::Disconnected);
+
+    connector.reset();
+    pool.stop();
+}
+
+TEST_CASE("ch Connector: statement_timeout cuts a silent query and marks last_error_timed_out") {
+    fake_ch_server server;
+    ch::connect_params params;
+    params.host = "127.0.0.1";
+    params.port = server.port();
+    params.username = "default";
+    params.password = "";
+    params.database = "default";
+    params.max_reconnect_attempts = 1;
+    auto connector = ch::make_ch_connector(std::pmr::new_delete_resource(), params, "timeout_ch");
+    connector->set_statement_timeout(250ms);
+    REQUIRE_FALSE(connector->connect().contains_error());
+
+    thread_pool_manager pool{2};
+    pool.start();
+    auto handler = [](const ch::select_result_t&) -> otterstax::asio_error_t { return {}; };
+    const auto started = std::chrono::steady_clock::now();
+    auto running = otterstax::spawn_marshaled<otterstax::asio_error_t>(
+        pool.ctx(),
+        otterstax::run_with_owned_handler<otterstax::asio_error_t, const ch::select_result_t&>(*connector,
+                                                                                               "SELECT 1",
+                                                                                               handler),
+        std::pmr::new_delete_resource());
+    REQUIRE(running.wait_for(3s) == std::future_status::ready);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    CHECK(elapsed < 2s);
+    const auto outcome = running.get();
+    REQUIRE(outcome.contains_error());
+    CHECK(outcome.type == core::error_code_t::io_error);
+    CHECK(connector->last_error_timed_out());
+
+    connector.reset();
+    pool.stop();
+}
+
+TEST_CASE("mysql Connector: custom connect_timeout bounds a silent server") {
+    asio::io_context listener_io;
+    tcp::acceptor silent(listener_io, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+    silent.listen();
+    const auto port = silent.local_endpoint().port();
+
+    asio::io_context io;
+    boost::mysql::connect_params params;
+    params.server_address.emplace_host_and_port("127.0.0.1", port);
+    params.username = "user";
+    params.password = "pass";
+    params.ssl = boost::mysql::ssl_mode::disable;
+    auto connector = mysql::make_mysql_connector(std::pmr::new_delete_resource(), io, params, "timeout_my");
+    connector->set_connect_timeout(150ms);
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto outcome = connector->connect();
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    REQUIRE(outcome.contains_error());
+    CHECK(outcome.type == core::error_code_t::io_error);
+    // 1 connect + 3 reconnect attempts at 150 ms + 200 ms delays = ~1.2 s (well under default 40 s).
+    CHECK(elapsed < 4s);
     connector.reset();
 }

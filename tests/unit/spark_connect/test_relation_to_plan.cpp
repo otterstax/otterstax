@@ -30,7 +30,6 @@
 #include <string_view>
 
 namespace {
-
     namespace sc = ::spark::connect;
     namespace cl = components::logical_plan;
     namespace ce = components::expressions;
@@ -272,7 +271,6 @@ namespace {
         }
         return nullptr;
     }
-
 } // namespace
 
 // ── Read.NamedTable ───────────────────────────────────────────────────────────
@@ -978,7 +976,7 @@ TEST_CASE("relation_to_plan: a remote read under a derived table keeps its windo
     const auto& inner = derived_inner(plan_root(statement));
     CHECK(child_kinds(inner) == "limit");
 
-    // The inner block — the read and its window — is what the backend actor
+    // The inner block — the read and its window — is what the connection actor
     // takes as one statement of the backend.
     CHECK(remote_read(plan_root(statement)) == inner.get());
     CHECK(inner->target().connection.t == "a");

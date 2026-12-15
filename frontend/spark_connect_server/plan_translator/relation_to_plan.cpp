@@ -41,9 +41,7 @@
 #include <vector>
 
 namespace frontend::spark {
-
     namespace {
-
         namespace cl = components::logical_plan;
         namespace ce = components::expressions;
         namespace ct = components::types;
@@ -276,7 +274,7 @@ namespace frontend::spark {
         // the inner one's output as its input schema (validate_logical_plan.cpp, the
         // aggregate's data child) and the planner runs the inner plan as its source.
         // A remote read stays the inner aggregate: the engine resolves its name, and
-        // the connection's backend actor takes the inner block as one statement of
+        // the connection actor takes the inner block as one statement of
         // the backend where its dialect says it (storage_offer); the outer aggregate
         // runs in the engine.
         cl::node_ptr derive(cl::node_ptr node, std::pmr::memory_resource* resource) {
@@ -1284,7 +1282,6 @@ namespace frontend::spark {
                     return false;
             }
         }
-
     } // namespace
 
     core::result_wrapper_t<qualified_name_t> parse_table_identifier(std::string_view ident,
@@ -1361,5 +1358,4 @@ namespace frontend::spark {
     }
 
     bool contains_window(const sc::Relation& rel) { return relation_contains_window(rel); }
-
 } // namespace frontend::spark

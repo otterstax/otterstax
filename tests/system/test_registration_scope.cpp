@@ -42,7 +42,7 @@ namespace {
     }
 
     config::MysqlConnectionDesc mysql_entry(const char* alias, const char* table = "") {
-        return config::MysqlConnectionDesc{.alias = alias, .host = "fake", .database = "shop", .table = table};
+        return config::MysqlConnectionDesc{.alias = alias, .host = alias, .database = "shop", .table = table};
     }
 
     std::uint64_t rows_of(const core::result_wrapper_t<session_payload>& result) {

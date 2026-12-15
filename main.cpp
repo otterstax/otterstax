@@ -147,7 +147,7 @@ int main(int argc, char* argv[]) {
     otterstax::runtime::runtime_t runtime(runtime_config);
 
     // The remote connections, opened and discovered before the engine, and a
-    // backend actor for each configured connection: the engine opens with its
+    // connection actor for each configured connection: the engine opens with its
     // address for each of them. A backend that is down is logged and kept (its
     // statements fail at the connection, or reach it once it is back); a
     // descriptor the backend cannot accept, or an actor that cannot start, is

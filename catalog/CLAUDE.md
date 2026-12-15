@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `catalog/` (CMake target `catalog`) holds the registration of the connections' tables in otterbrix's
 catalog, the discovery queries, and the database names user DDL must leave alone. otterbrix's catalog
 is the only catalog: a remote table is rows of `pg_database` (`datconnection`), `pg_namespace`,
-`pg_class`, `pg_attribute`; the backend's spelling is the backend actor's
+`pg_class`, `pg_attribute`; the backend's spelling is the connection actor's
 (`otterbrix/federation/CLAUDE.md`).
 
 | File | What |
@@ -23,7 +23,7 @@ Nothing here throws; every failure is a `core::result_wrapper_t` / `core::error_
 
 ## Registration (`catalog/registration.hpp`)
 
-Every statement runs on the backend actor's registration session, so no SQL reaches a backend.
+Every statement runs on the connection actor's registration session, so no SQL reaches a backend.
 
 - **Startup** (`register_connections`, through `backends::register_remote_tables`): `CREATE DATABASE IF
   NOT EXISTS federation` and `federation.public.remote_names`; the catalog's tables of every connection
@@ -80,7 +80,7 @@ Every statement runs on the backend actor's registration session, so no SQL reac
   spelling); a discovery that fails at the connection (`io_error` / `connection_closed`: the
   connection lost or never opened, marked unreachable, no free connection) is the statement's answer
   instead of the miss, one the backend answered without the table leaves the miss; the
-  session discovers it (the backend actor's `discover`), runs `registration_plans` on the registration
+  session discovers it (the connection actor's `discover`), runs `registration_plans` on the registration
   session — inside a block too — and runs the statement once more only when its failure left the
   session outside a block. Every route a statement takes to the engine does so (a run, a describe —
   every prepare —, a Spark DataFrame plan with the frontend's translation as its rebuild, COPY's

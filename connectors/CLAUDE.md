@@ -11,7 +11,8 @@ owns one connector and the `io_context` it runs on. `connectors/file/` and `conn
 (synchronous `enqueue_impl`), called from the query session and from `db::S3Manager` (`integration/s3`).
 
 Connections come from `config.yaml` once at startup (root `CLAUDE.md`, "Connection Config"):
-`backends::remote_backends_t::open` builds `pool_size` agents per remote connection, each through the
+`backends::remote_backends_t::open` contributes `pool_size` agents per remote connection to its
+backend pool, each through the
 connector factory of its kind (`backends::connector_factories_t`: `mysql::make_mysql_connector`,
 `pg::make_pg_connector`, `ch::make_ch_connector`; tests pass mocks), and
 `backends::register_s3_aliases` (`backends/backends.hpp`) calls the s3 actor's `add_credentials`.
@@ -57,10 +58,13 @@ fails. `tests/test_{mysql,pg}_client_mysql_backend.py::test_float_column_reads_b
 The `any_connection` is built on a strand of the agent's `io_context`: `asio::cancel_after` (boost 1.88
 `timed_cancel_op`) completes through two handlers sharing a ref_count, and only a strand as their
 associated executor keeps them from destroying the final handler uninvoked (broken promise at
-connect). `connectWithTimeout` spawns one `async_connect` under `cancel_after(10 s)` on the strand and
+connect). `connectWithTimeout` spawns one `async_connect` under `cancel_after(connect_timeout_)` on the strand and
 runs the `io_context` on the calling thread (`run_one_for`) until it completed; `tryReconnect` makes
-three attempts 200 ms apart. A statement runs on the strand too (`runQuery_` → `runOnStrand_`), pinging
-first. Both spawn on the connector's own `strand_`, never `conn_.get_executor()`: a reconnect replaces
+three attempts 200 ms apart. A statement runs on the strand too (`runQuery_` → `runOnStrand_`) under
+`cancel_after(statement_timeout_)` (no redundant per-statement `async_ping`: liveness is checked by
+`backend_agent_t` after `check_after_idle_ms` via bounded `async_ping`); on statement timeout it sends
+best-effort `KILL QUERY <id>` (using `CONNECTION_ID()` captured in `check_session`) and resets the
+connection. Both spawn on the connector's own `strand_`, never `conn_.get_executor()`: a reconnect replaces
 the stream that executor is read from (a TSAN race over a multi-threaded `io_context`). `close()` uses the non-throwing `close(ec, diag)` (also from the destructor; a reset socket's
 `COM_QUIT` fails with `broken_pipe`, logged as `warn`). `tests/unit/utility/test_mysql_connector.cpp`
 pins both against a fake server.
@@ -81,15 +85,17 @@ Handlers take a `ch::select_result_t` — the blocks plus `written_rows`, the su
 `async_insert` reports none); a lightweight DELETE and `ALTER TABLE … UPDATE` are mutations that report
 nothing, so the agent's `write` answers 0 for them.
 
-**PostgreSQL.** `PQexec` blocks the calling thread for the whole statement. The connection string asks
+**PostgreSQL.** Statements run via non-blocking libpq (`PQsendQuery` + `PQflush` + `poll()` + `PQconsumeInput`/`PQgetResult`)
+under `statement_timeout_` (and `isConnected()` under `connect_timeout_`). On timeout the connector marks
+`last_error_timed_out()`, sends a bounded non-blocking `SELECT pg_cancel_backend(pid)` (avoiding libpq 15's
+unbounded `PQcancel`), and resets the connection. The connection string asks
 for TCP keepalive (`keepalives=1 keepalives_idle=30 keepalives_interval=10 keepalives_count=3`,
-`connect_params`): a host that vanished without FIN / RST fails the running statement after ~60 s of
-silence; a live server running a long statement answers the probes. The connect is bounded (10 s); a
-statement is not.
+`connect_params`): a host that vanished without FIN / RST fails after ~60 s of silence even when
+`statement_timeout_ms` is 0.
 
 ## cancel(): aborting the statement in flight
 
-The shutdown cancels every agent (`backend_actor_t::cancel_agents`) before it stops the backends pool.
+The shutdown cancels every agent (`backend_pool_t::cancel_all`, once per physical backend) before it stops the backends pool.
 `cancel()` (any thread, never blocks; the default does nothing — test stubs) aborts the running
 statement and leaves the connector refusing every later statement and connect ("was cancelled"):
 

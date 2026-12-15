@@ -160,11 +160,11 @@ namespace {
         stack_options_t options;
         options.connectors = fake_servers_t::connectors();
         options.connections.postgresql.push_back(
-            config::PgConnectionDesc{.alias = "pg", .host = "fake", .database = "shop", .schema = "public"});
+            config::PgConnectionDesc{.alias = "pg", .host = "pg", .database = "shop", .schema = "public"});
         options.connections.postgresql.push_back(
-            config::PgConnectionDesc{.alias = "pgb", .host = "fake", .database = "shop", .schema = "sales"});
+            config::PgConnectionDesc{.alias = "pgb", .host = "pgb", .database = "shop", .schema = "sales"});
         options.connections.mysql.push_back(
-            config::MysqlConnectionDesc{.alias = "my", .host = "fake", .database = "shop"});
+            config::MysqlConnectionDesc{.alias = "my", .host = "my", .database = "shop"});
         return options;
     }
 

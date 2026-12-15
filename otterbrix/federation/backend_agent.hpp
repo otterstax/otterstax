@@ -25,6 +25,7 @@
 #include <boost/asio/io_context.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <memory_resource>
@@ -35,15 +36,17 @@
 #include <variant>
 #include <vector>
 
-// One physical connection of a connection of config.yaml: the agent its backend actor
-// (backend_actor.hpp) hands a statement to, shaped like otterbrix's agent_disk_t. A cooperative actor
-// on the runtime's backends pool (runtime_t::backends_scheduler()): the actor sends it a message and
-// schedules it there; the agent runs the statement on that pool thread, translates the answer
-// (tsl::mysql_to_chunk / pg_to_chunk / ch_to_chunk), settles the actor's future and wakes the actor's
-// loop. It owns its connector (connectors/*/connector.hpp) and the connector's io_context, which it
-// runs on the calling thread for the length of each statement, so the connector's deadlines and
-// cancel() work as on any io_context. One statement at a time: the actor sends an agent the next
-// one only after the answer to the last.
+// One physical connection of a backend: the agent a connection actor (connection_actor.hpp) leases
+// from its backend_pool_t and hands a statement to, shaped like otterbrix's agent_disk_t. A
+// cooperative actor on the runtime's backends pool (runtime_t::backends_scheduler()): the actor
+// sends it a message and schedules it there; the agent runs the statement on that pool thread,
+// translates the answer (tsl::mysql_to_chunk / pg_to_chunk / ch_to_chunk), settles the actor's
+// future and wakes the actor that issued the call (connection_actor_t::wake). It owns its connector
+// (connectors/*/connector.hpp) and the connector's io_context, which it runs on the calling thread
+// for the length of each statement, so the connector's deadlines and cancel() work as on any
+// io_context. One statement at a time: the actor sends an agent the next one only after the answer
+// to the last. A shared pool's agent serves several connection actors; its errors and logs name the
+// backend (log_label_), never a connection alias — the connection actor names its own alias on top.
 namespace otterstax::federation {
     enum class write_kind_t : std::uint8_t
     {
@@ -111,6 +114,8 @@ namespace otterstax::federation {
     // together with it. Empty for any other text (a statement refused before its mutation existed).
     std::vector<std::string> ch_failed_mutations(std::string_view message);
 
+    class connection_actor_t;
+
     class backend_agent_t final : public actor_zeta::basic_actor<backend_agent_t> {
     public:
         template<typename T>
@@ -122,8 +127,8 @@ namespace otterstax::federation {
                                          std::unique_ptr<ch::IConnector>>;
 
         // `resource` must be thread-safe: the rows and the error texts the agent answers live on it
-        // and are read on the actor's thread. `connection`: config.yaml's alias, for the messages.
-        backend_agent_t(std::pmr::memory_resource* resource, std::string connection);
+        // and are read on the actor's thread.
+        backend_agent_t(std::pmr::memory_resource* resource, std::string log_label);
         backend_agent_t(const backend_agent_t&) = delete;
         backend_agent_t& operator=(const backend_agent_t&) = delete;
         ~backend_agent_t();
@@ -141,10 +146,19 @@ namespace otterstax::federation {
         // Opens the connection (the connector's connect: its deadline, its retries) and checks the
         // session it opened (check_session).
         [[nodiscard]] core::error_t connect();
-        // Who the agent wakes after it answered: the backend actor's loop.
-        void set_owner(void (*wake)(void*) noexcept, void* owner) noexcept;
         // The connection's reachability the agent marks and reads (none: every connect is tried).
         void set_reachability(reachability_t* reachability) noexcept { reachability_ = reachability; }
+        // Minimum idle time before ready() pings the backend again (0 = ping before every statement).
+        void set_check_after_idle(std::chrono::milliseconds interval) noexcept { check_after_idle_ = interval; }
+        // Marks an agent whose connector was not opened at startup so its first statement connects lazily.
+        void mark_lazy() noexcept {
+            reopen_ = true;
+            open_.store(false, std::memory_order_release);
+        }
+        // Closes an idle physical connection; the next statement reconnects lazily.
+        void close_idle() noexcept;
+        [[nodiscard]] bool is_open() const noexcept { return open_.load(std::memory_order_acquire); }
+        [[nodiscard]] bool is_connecting() const noexcept { return connecting_.load(std::memory_order_acquire); }
         // The discovery of the discover message, run on the calling thread (the startup: before
         // the agent is handed to its actor).
         [[nodiscard]] core::result_wrapper_t<discovered_tables_t> discover_now(const qualified_name_t& scope);
@@ -158,14 +172,16 @@ namespace otterstax::federation {
         // any thread; never blocks.
         void cancel() noexcept;
 
-        // ---- messages (the backend actor's) ----
+        // ---- messages (the connection actor's) ----
 
         // The rows of `sql`, as one chunk of the input translator. `declared` (ClickHouse): per result
         // column, the system.columns type of the table column it reads as it is (nullopt: computed).
         // `metadata`: the connection's discovery count; a PostgreSQL agent that read its ENUM labels
         // under another count reads them again first.
-        unique_future<rows_t>
-        read(std::string sql, std::vector<std::optional<std::string>> declared, std::uint64_t metadata);
+        unique_future<rows_t> read(std::string sql,
+                                   std::vector<std::optional<std::string>> declared,
+                                   std::uint64_t metadata,
+                                   connection_actor_t* waker);
         // The rows the backend reports it wrote: MySQL's affected rows (for an UPDATE the rows it
         // matched, mysql_update_rows_matched), PostgreSQL's command tag, ClickHouse's written_rows
         // for an INSERT and 0 for a mutation, which reports nothing. `strict_store`: the statement
@@ -174,7 +190,7 @@ namespace otterstax::federation {
         // DELETE writes, as the generator names it (ClickHouse: database.table), where a ClickHouse
         // mutation that failed is killed (write_ch).
         unique_future<core::result_wrapper_t<write_answer_t>>
-        write(std::string sql, write_kind_t kind, bool strict_store, qualified_name_t table);
+        write(std::string sql, write_kind_t kind, bool strict_store, qualified_name_t table, connection_actor_t* waker);
         // One transaction step (transaction_statement). A failed COMMIT / ROLLBACK replaces the
         // connection's session (close, reconnect: the backend rolls back what it held); an unpin
         // after a step that opened the transaction rolls it back and answers invalid_parameter;
@@ -182,10 +198,11 @@ namespace otterstax::federation {
         // failed statement broke (broken_) takes only its ROLLBACK, and the ROLLBACK TO a savepoint
         // set before the failure on PostgreSQL; its COMMIT rolls it back and is refused, and so is a
         // PostgreSQL COMMIT the server answers with the tag ROLLBACK.
-        unique_future<core::error_t> step(transaction_step_t step, std::string savepoint);
+        unique_future<core::error_t> step(transaction_step_t step, std::string savepoint, connection_actor_t* waker);
         // The tables of `scope` (connection, database, schema — PostgreSQL's: empty → every user
         // schema —, table: empty → every base table) with their columns.
-        unique_future<core::result_wrapper_t<discovered_tables_t>> discover(qualified_name_t scope);
+        unique_future<core::result_wrapper_t<discovered_tables_t>> discover(qualified_name_t scope,
+                                                                            connection_actor_t* waker);
 
         using dispatch_traits = actor_zeta::dispatch_traits<&backend_agent_t::read,
                                                             &backend_agent_t::write,
@@ -203,6 +220,8 @@ namespace otterstax::federation {
         // The connector's tryReconnect, under the reachability mark, then check_session.
         template<typename Connector>
         [[nodiscard]] core::error_t reconnect(Connector& connector);
+        [[nodiscard]] core::error_t reconnect_current();
+        [[nodiscard]] bool can_retry_stale(const core::error_t& failed) const noexcept;
         // Whether the session a connect just opened can be written to, asked of every session
         // (the server may have been replaced or reconfigured since the last one): MySQL's
         // `SELECT @@SESSION.sql_mode` — under NO_BACKSLASH_ESCAPES the generated literals, which
@@ -259,16 +278,21 @@ namespace otterstax::federation {
         [[nodiscard]] core::error_t fetch_enums(pg::IConnector& connector);
 
         std::pmr::memory_resource* resource_;
-        std::string connection_;
+        std::string log_label_;
         backend_type_t kind_{backend_type_t::PostgreSQL};
         log_t log_;
         boost::asio::io_context io_;
         connector_t connector_;
-        void (*wake_)(void*) noexcept = nullptr;
-        void* owner_ = nullptr;
         reachability_t* reachability_ = nullptr;
+        std::chrono::milliseconds check_after_idle_{30'000};
+        std::optional<std::chrono::steady_clock::time_point> last_used_at_;
+        // The actor to wake when the current message settles; set before the handler runs and
+        // cleared on wake (one message at a time).
+        connection_actor_t* waker_{nullptr};
         // cancel() ran: no statement and no reconnect any more.
         std::atomic<bool> cancelled_{false};
+        std::atomic<bool> open_{false};
+        std::atomic<bool> connecting_{false};
         // The last session opened did not pass check_session — refused, or the check itself
         // failed — and was closed: the next statement connects again rather than reading the
         // connector's closed state as final.

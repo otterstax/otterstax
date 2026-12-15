@@ -34,7 +34,6 @@
 #include <vector>
 
 namespace ch {
-
     namespace asio = boost::asio;
     using asio::awaitable;
     using asio::co_spawn;
@@ -81,6 +80,9 @@ namespace ch {
         // The default does nothing: a connector that cannot abort (a test stub) lets its statement
         // finish.
         virtual void cancel() noexcept {}
+        virtual void set_connect_timeout(std::chrono::milliseconds) noexcept {}
+        virtual void set_statement_timeout(std::chrono::milliseconds) noexcept {}
+        virtual bool last_error_timed_out() const noexcept { return false; }
 
         virtual asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>>
         runQuery(std::string_view query,
@@ -105,6 +107,11 @@ namespace ch {
         bool isClosed() const noexcept override;
         std::string alias() const noexcept override;
         void cancel() noexcept override;
+        void set_connect_timeout(std::chrono::milliseconds timeout) noexcept override { connect_timeout_ = timeout; }
+        void set_statement_timeout(std::chrono::milliseconds timeout) noexcept override {
+            statement_timeout_ = timeout;
+        }
+        bool last_error_timed_out() const noexcept override { return last_timed_out_; }
 
         // The native descriptor of the driver's live socket, tracked so cancel() can shut it down
         // from another thread: set when the driver's socket is created, cleared (under the same
@@ -168,10 +175,14 @@ namespace ch {
     private:
         // A driver client over a socket factory that records its descriptor in socket_.
         std::unique_ptr<clickhouse::Client> open_client() const;
+        void shutdown_socket() noexcept;
 
         std::pmr::memory_resource* resource_;
         std::shared_ptr<socket_slot_t> socket_{std::make_shared<socket_slot_t>()};
         std::atomic<bool> cancelled_{false};
+        bool last_timed_out_{false};
+        std::chrono::milliseconds connect_timeout_{10'000};
+        std::chrono::milliseconds statement_timeout_{90'000};
         std::unique_ptr<clickhouse::Client> client_;
         connect_params params_;
         Status status_;
@@ -185,6 +196,6 @@ namespace ch {
     using connector_factory = std::unique_ptr<IConnector> (*)(std::pmr::memory_resource*, connect_params, std::string);
 
     // The real connector, as production builds it (remote_backends_t's default factory).
-    std::unique_ptr<IConnector> make_ch_connector(std::pmr::memory_resource* resource, connect_params params, std::string alias);
-
+    std::unique_ptr<IConnector>
+    make_ch_connector(std::pmr::memory_resource* resource, connect_params params, std::string alias);
 } // namespace ch

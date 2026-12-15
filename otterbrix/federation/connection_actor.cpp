@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025-2026  OtterStax
 
-#include "backend_actor.hpp"
+#include "connection_actor.hpp"
 
 #include "otterbrix/federation/backend_agent.hpp"
 #include "otterbrix/federation/conform.hpp"
@@ -15,17 +15,15 @@
 #include <utility>
 
 namespace otterstax::federation {
-
     namespace disk = services::disk;
     using components::types::complex_logical_type;
     using components::types::logical_type;
     using components::vector::data_chunk_t;
 
     namespace {
-
-        // An agent wakes the loop when it settled its answer (backend_agent_t::set_owner); this only
-        // bounds a wait on a future something else settles without waking it (and the checkout
-        // timeout's precision).
+        // An agent wakes the actor that issued the call when it settled the answer (wake());
+        // this only bounds a wait on a future something else settles without waking it (and the
+        // checkout timeout's precision).
         constexpr auto safety_interval = std::chrono::seconds(1);
 
         // storage_total_rows: an estimate is an answer (it only orders the sides of a hash join), and
@@ -37,19 +35,6 @@ namespace otterstax::federation {
         // otterbrix numbers the commands of a transaction block from 1; a statement of its own runs
         // with command 0.
         bool in_block(const components::table::transaction_data& txn) noexcept { return txn.command_id != 0; }
-
-        std::string kind_name(backend_type_t kind) {
-            switch (kind) {
-                case backend_type_t::MySQL:
-                    return "MySQL";
-                case backend_type_t::PostgreSQL:
-                    return "PostgreSQL";
-                case backend_type_t::ClickHouse:
-                    return "ClickHouse";
-            }
-            return "unknown";
-        }
-
     } // namespace
 
     std::vector<registered_column_t> visible_columns(const registered_table_t& table, uint64_t transaction) {
@@ -69,59 +54,47 @@ namespace otterstax::federation {
         return kind == backend_type_t::ClickHouse ? 10000 : 1000;
     }
 
-    backend_actor_t::backend_actor_t(std::pmr::memory_resource* resource,
-                                     connection_t connection,
-                                     session_id_t registration_session,
-                                     std::vector<backend_agent_ptr> agents,
-                                     pool_t* pool)
+    connection_actor_t::connection_actor_t(std::pmr::memory_resource* resource,
+                                           connection_t connection,
+                                           session_id_t registration_session,
+                                           backend_pool_t& backend_pool)
         : resource_(resource)
         , connection_(std::move(connection))
         , folded_name_(fold_identifier(connection_.name))
         , registration_session_(std::move(registration_session))
         , casts_(resource)
-        , pool_(pool) {
+        , backend_pool_(backend_pool) {
         components::casts::register_default_casts(casts_);
-        agents_.reserve(agents.size());
-        for (auto& agent : agents) {
-            agent->set_owner(&backend_actor_t::wake_hook, this);
-            agent->set_reachability(&reachability_);
-            agents_.push_back(agent_slot_t{std::move(agent), false, std::nullopt});
-        }
+        backend_pool_.add_owner(this);
         construction_error_ =
-            loop_thread_.start<backend_actor_t, &backend_actor_t::loop_body>(resource_, "otterstax_backend", this);
+            loop_thread_.start<connection_actor_t, &connection_actor_t::loop_body>(resource_,
+                                                                                   "otterstax_backend",
+                                                                                   this);
     }
 
-    void backend_actor_t::wake_hook(void* self) noexcept { static_cast<backend_actor_t*>(self)->wake(); }
-
-    backend_actor_t::~backend_actor_t() {
+    connection_actor_t::~connection_actor_t() {
         running_.store(false, std::memory_order_release);
         wake();
         loop_thread_.join();
         in_flight_.clear();
-        waiters_.clear();
+        // The pool outlives the actor (backend_group_t declares it first): its pins and waiters must
+        // not name a destroyed owner.
+        backend_pool_.drop_owner(this);
         std::lock_guard guard(mutex_);
         for (auto* raw : inbox_) {
             actor_zeta::mailbox::message_ptr drained{raw};
         }
         inbox_.clear();
-        // The agents go with agents_: the pool they ran on stopped before (cancel_agents, then the
-        // pool's stop), so no job of theirs exists any more.
     }
 
-    components::planner::backend_address_t backend_actor_t::backend_address() noexcept {
+    components::planner::backend_address_t connection_actor_t::backend_address() noexcept {
         return components::planner::backend_address_t{folded_name_, address(), max_rows_per_write(connection_.kind)};
-    }
-
-    void backend_actor_t::cancel_agents() noexcept {
-        OTX_ZONE_N("backend_actor::cancel_agents");
-        for (auto& slot : agents_) {
-            slot.agent->cancel();
-        }
     }
 
     // ---- the loop (manager_disk_t::loop_body's shape) ----
 
-    std::pair<bool, actor_zeta::detail::enqueue_result> backend_actor_t::enqueue_impl(actor_zeta::mailbox::message_ptr msg) {
+    std::pair<bool, actor_zeta::detail::enqueue_result>
+    connection_actor_t::enqueue_impl(actor_zeta::mailbox::message_ptr msg) {
         {
             std::lock_guard guard(mutex_);
             inbox_.push_back(msg.release());
@@ -131,7 +104,7 @@ namespace otterstax::federation {
         return {false, actor_zeta::detail::enqueue_result::success};
     }
 
-    void backend_actor_t::wake() noexcept {
+    void connection_actor_t::wake() noexcept {
         {
             std::lock_guard guard(mutex_);
             poked_ = true;
@@ -139,16 +112,23 @@ namespace otterstax::federation {
         cv_.notify_one();
     }
 
-    void backend_actor_t::loop_body() {
+    void connection_actor_t::loop_body() {
         while (running_.load(std::memory_order_acquire)) {
+            // Query pool state BEFORE taking actor mutex_ to preserve lock order (pool -> actor).
+            const bool has_idle_excess = backend_pool_.has_idle_excess();
+            const auto idle_timeout = backend_pool_.idle_timeout();
             std::deque<actor_zeta::mailbox::message*> arrived;
             {
                 std::unique_lock lock(mutex_);
                 auto woken = [this] { return poked_ || !running_.load(std::memory_order_acquire); };
-                if (in_flight_.empty()) {
+                if (in_flight_.empty() && !has_idle_excess) {
                     cv_.wait(lock, woken);
                 } else {
-                    cv_.wait_for(lock, safety_interval, woken);
+                    auto wait_bound = std::chrono::duration_cast<std::chrono::milliseconds>(safety_interval);
+                    if (idle_timeout.count() > 0 && idle_timeout < wait_bound) {
+                        wait_bound = std::max(idle_timeout, std::chrono::milliseconds{10});
+                    }
+                    cv_.wait_for(lock, wait_bound, woken);
                 }
                 loop_passes_.fetch_add(1, std::memory_order_relaxed);
                 poked_ = false;
@@ -160,7 +140,9 @@ namespace otterstax::federation {
                 }
                 return;
             }
-            expire_waiters();
+            const auto now = std::chrono::steady_clock::now();
+            backend_pool_.expire_waiters(now);
+            backend_pool_.reap_idle(now);
             // The message stays in its slot: the coroutine holds a raw pointer to it across suspensions.
             for (auto* raw : arrived) {
                 in_flight_.emplace_back();
@@ -184,67 +166,67 @@ namespace otterstax::federation {
         }
     }
 
-    actor_zeta::behavior_t backend_actor_t::behavior(actor_zeta::mailbox::message* msg) {
+    actor_zeta::behavior_t connection_actor_t::behavior(actor_zeta::mailbox::message* msg) {
         switch (msg->command()) {
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_fetch_next_batch>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_fetch_next_batch, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_fetch_next_batch>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_fetch_next_batch, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_close_cursor>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_close_cursor, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_close_cursor>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_close_cursor, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_total_rows>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_total_rows, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_total_rows>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_total_rows, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_append>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_append, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_append>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_append, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_update>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_update, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_update>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_update, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_delete_rows>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_delete_rows, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_delete_rows>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_delete_rows, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::create_storage_disk>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::create_storage_disk, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::create_storage_disk>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::create_storage_disk, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::mark_storage_dropped_many>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::mark_storage_dropped_many, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::mark_storage_dropped_many>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::mark_storage_dropped_many, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::add_storage_column>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::add_storage_column, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::add_storage_column>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::add_storage_column, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::stamp_column_dropped>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::stamp_column_dropped, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::stamp_column_dropped>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::stamp_column_dropped, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_prepare>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_prepare, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_prepare>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_prepare, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_release_prepared>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_release_prepared, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_release_prepared>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_release_prepared, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::abort_transaction>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::abort_transaction, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::abort_transaction>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::abort_transaction, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_offer>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_offer, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_offer>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_offer, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_run_block>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_run_block, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_run_block>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_run_block, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_close_block>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_close_block, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_close_block>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_close_block, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_release_block>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_release_block, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_release_block>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_release_block, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::storage_run_write>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::storage_run_write, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::storage_run_write>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::storage_run_write, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::discover>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::discover, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::discover>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::discover, msg);
                 break;
-            case actor_zeta::msg_id<backend_actor_t, &backend_actor_t::end_session>:
-                co_await actor_zeta::dispatch(this, &backend_actor_t::end_session, msg);
+            case actor_zeta::msg_id<connection_actor_t, &connection_actor_t::end_session>:
+                co_await actor_zeta::dispatch(this, &connection_actor_t::end_session, msg);
                 break;
             default:
                 break;
@@ -253,12 +235,12 @@ namespace otterstax::federation {
 
     // ---- the host's side ----
 
-    void backend_actor_t::set_names_table(oid_t oid) {
+    void connection_actor_t::set_names_table(oid_t oid) {
         std::lock_guard guard(tables_mutex_);
         names_table_ = oid;
     }
 
-    void backend_actor_t::load_tables(std::vector<registered_table_t> tables) {
+    void connection_actor_t::load_tables(std::vector<registered_table_t> tables) {
         std::lock_guard guard(tables_mutex_);
         for (auto& table : tables) {
             const auto oid = table.oid;
@@ -266,28 +248,28 @@ namespace otterstax::federation {
         }
     }
 
-    void backend_actor_t::stage_table(registered_table_t table) {
+    void connection_actor_t::stage_table(registered_table_t table) {
         std::lock_guard guard(tables_mutex_);
         auto key = fold_identifier(table.name.to_string());
         staged_tables_[std::move(key)] = std::move(table);
     }
 
-    void backend_actor_t::stage_column(oid_t table, std::string name, std::string remote, std::string remote_type) {
+    void connection_actor_t::stage_column(oid_t table, std::string name, std::string remote, std::string remote_type) {
         std::lock_guard guard(tables_mutex_);
         staged_columns_[{table, std::move(name)}] = {std::move(remote), std::move(remote_type)};
     }
 
-    void backend_actor_t::unstage_table(const qualified_name_t& name) {
+    void connection_actor_t::unstage_table(const qualified_name_t& name) {
         std::lock_guard guard(tables_mutex_);
         staged_tables_.erase(fold_identifier(name.to_string()));
     }
 
-    void backend_actor_t::unstage_column(oid_t table, const std::string& name) {
+    void connection_actor_t::unstage_column(oid_t table, const std::string& name) {
         std::lock_guard guard(tables_mutex_);
         staged_columns_.erase({table, name});
     }
 
-    std::optional<registered_table_t> backend_actor_t::table(oid_t oid) const {
+    std::optional<registered_table_t> connection_actor_t::table(oid_t oid) const {
         std::lock_guard guard(tables_mutex_);
         auto found = tables_.find(oid);
         if (found == tables_.end()) {
@@ -298,21 +280,22 @@ namespace otterstax::federation {
 
     // ---- helpers (loop thread) ----
 
-    core::error_t backend_actor_t::error(core::error_code_t code, const std::string& what) const {
+    core::error_t connection_actor_t::error(core::error_code_t code, const std::string& what) const {
         return core::error_t{code, std::pmr::string{what, resource_}};
     }
 
-    bool backend_actor_t::owns(const qualified_name_t& name) const {
+    bool connection_actor_t::owns(const qualified_name_t& name) const {
         return fold_identifier(name.connection.t) == folded_name_;
     }
 
-    std::optional<registered_table_t> backend_actor_t::table_locked(oid_t oid) const { return table(oid); }
+    std::optional<registered_table_t> connection_actor_t::table_locked(oid_t oid) const { return table(oid); }
 
-    qualified_name_t backend_actor_t::generator_target(const registered_table_t& table) const {
+    qualified_name_t connection_actor_t::generator_target(const registered_table_t& table) const {
         return generator_name(connection_.kind, remote_table_name_t{table.container, table.container, table.remote});
     }
 
-    backend_actor_t::participant_t& backend_actor_t::participant(uint64_t transaction, const session_id_t& session) {
+    connection_actor_t::participant_t& connection_actor_t::participant(uint64_t transaction,
+                                                                       const session_id_t& session) {
         auto [found, inserted] = transactions_.try_emplace(transaction);
         if (inserted) {
             found->second.session = session;
@@ -320,8 +303,8 @@ namespace otterstax::federation {
         return found->second;
     }
 
-    std::optional<uint64_t> backend_actor_t::pin_of(const components::table::transaction_data& txn,
-                                                    const session_id_t& session) {
+    std::optional<uint64_t> connection_actor_t::pin_of(const components::table::transaction_data& txn,
+                                                       const session_id_t& session) {
         if (connection_.kind == backend_type_t::ClickHouse) {
             return std::nullopt;
         }
@@ -336,8 +319,8 @@ namespace otterstax::federation {
         return txn.transaction_id;
     }
 
-    std::vector<backend_actor_t::step_t>
-    backend_actor_t::before_statement(const components::table::transaction_data& txn, const session_id_t& session) {
+    std::vector<connection_actor_t::step_t>
+    connection_actor_t::before_statement(const components::table::transaction_data& txn, const session_id_t& session) {
         std::vector<step_t> steps;
         if (connection_.kind == backend_type_t::ClickHouse) {
             return steps;
@@ -360,7 +343,7 @@ namespace otterstax::federation {
         return steps;
     }
 
-    void backend_actor_t::end_tables(uint64_t transaction, bool committed) {
+    void connection_actor_t::end_tables(uint64_t transaction, bool committed) {
         std::vector<oid_t> forget;
         std::vector<oid_t> created;
         if (auto found = transactions_.find(transaction); found != transactions_.end()) {
@@ -393,128 +376,45 @@ namespace otterstax::federation {
 
     // ---- the agents ----
 
-    std::optional<std::size_t> backend_actor_t::free_for(const std::optional<uint64_t>& transaction) const {
-        if (transaction) {
-            if (auto pinned = pins_.find(*transaction); pinned != pins_.end()) {
-                return agents_[pinned->second].busy ? std::nullopt : std::optional<std::size_t>{pinned->second};
-            }
-        }
-        for (std::size_t i = 0; i < agents_.size(); ++i) {
-            if (!agents_[i].busy && !agents_[i].transaction) {
-                return i;
-            }
-        }
-        return std::nullopt;
-    }
-
-    void backend_actor_t::take(std::size_t agent, const std::optional<uint64_t>& transaction) {
-        agents_[agent].busy = true;
-        if (transaction && !agents_[agent].transaction) {
-            agents_[agent].transaction = transaction;
-            pins_[*transaction] = agent;
-            pinned_.store(pins_.size(), std::memory_order_relaxed);
-        }
-    }
-
-    backend_actor_t::unique_future<core::result_wrapper_t<std::size_t>>
-    backend_actor_t::acquire(std::optional<uint64_t> transaction, const session_id_t& session, bool ending) {
-        actor_zeta::promise<core::result_wrapper_t<std::size_t>> promise(resource_);
-        auto future = promise.get_future();
+    template<typename Method, typename... Args>
+    auto connection_actor_t::dispatch_to_pool(std::optional<uint64_t> transaction,
+                                              const session_id_t& session,
+                                              bool ending,
+                                              Method method,
+                                              Args&&... args) {
+        using future_t = std::invoke_result_t<Method, backend_agent_t*, std::decay_t<Args>..., connection_actor_t*>;
+        using value_t = typename actor_zeta::type_traits::is_unique_future<future_t>::value_type;
         if (transaction && !ending) {
             // A transaction whose connection closed ended on the backend (end_session): an agent it
             // took now would be pinned to it with nobody left to end it.
             if (auto found = transactions_.find(*transaction); found != transactions_.end() && found->second.closed) {
+                actor_zeta::promise<value_t> promise(resource_);
+                auto future = promise.get_future();
                 promise.set_value(error(core::error_code_t::connection_closed, "the connection is closed"));
                 return future;
             }
         }
-        if (agents_.empty()) {
-            promise.set_value(error(core::error_code_t::io_error,
-                                    "connection \"" + connection_.name + "\" has no connection open"));
-            return future;
-        }
-        if (auto agent = free_for(transaction)) {
-            take(*agent, transaction);
-            promise.set_value(*agent);
-            return future;
-        }
         const auto timeout = std::chrono::milliseconds{checkout_timeout_ms_.load(std::memory_order_relaxed)};
-        waiters_.push_back(
-            waiter_t{transaction, session, ending, std::move(promise), std::chrono::steady_clock::now() + timeout});
-        waiting_.store(waiters_.size(), std::memory_order_relaxed);
-        return future;
+        lease_request_t request{this, transaction, session, ending, timeout, connection_.name};
+        return backend_pool_.execute(std::move(request), method, std::forward<Args>(args)...);
     }
 
-    void backend_actor_t::release(std::size_t agent, bool unpin) {
-        auto& slot = agents_[agent];
-        slot.busy = false;
-        if (unpin && slot.transaction) {
-            pins_.erase(*slot.transaction);
-            slot.transaction.reset();
-            pinned_.store(pins_.size(), std::memory_order_relaxed);
-        }
-        serve_waiters();
-    }
-
-    void backend_actor_t::serve_waiters() {
-        for (auto it = waiters_.begin(); it != waiters_.end();) {
-            if (auto agent = free_for(it->transaction)) {
-                take(*agent, it->transaction);
-                it->promise.set_value(*agent);
-                it = waiters_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        waiting_.store(waiters_.size(), std::memory_order_relaxed);
-    }
-
-    void backend_actor_t::expire_waiters() {
-        const auto now = std::chrono::steady_clock::now();
-        for (auto it = waiters_.begin(); it != waiters_.end();) {
-            // A statement waiting for its own transaction's agent waits for the statement of the
-            // transaction that holds it, however long: no other agent could take it, and an end of
-            // the transaction (COMMIT / ROLLBACK) given up would leave the agent pinned.
-            if (it->deadline > now || (it->transaction && pins_.contains(*it->transaction))) {
-                ++it;
-                continue;
-            }
-            it->promise.set_value(error(core::error_code_t::io_error,
-                                        "no free connection of \"" + connection_.name + "\" within " +
-                                            std::to_string(checkout_timeout_ms_.load(std::memory_order_relaxed)) +
-                                            " ms (pool_size " + std::to_string(agents_.size()) + ")"));
-            it = waiters_.erase(it);
-        }
-        waiting_.store(waiters_.size(), std::memory_order_relaxed);
-    }
-
-    template<typename Method, typename... Args>
-    auto backend_actor_t::send_to(std::size_t agent, Method method, Args&&... args) {
-        auto* target = agents_[agent].agent.get();
-        auto [needs_sched, future] = actor_zeta::send(target, method, std::forward<Args>(args)...);
-        if (needs_sched) {
-            pool_->enqueue(target);
-        }
-        return std::move(future);
-    }
-
-    backend_actor_t::unique_future<core::error_t>
-    backend_actor_t::run_steps(uint64_t transaction, session_id_t session, std::vector<step_t> steps) {
+    connection_actor_t::unique_future<core::error_t>
+    connection_actor_t::run_steps(uint64_t transaction, session_id_t session, std::vector<step_t> steps) {
         for (auto& step : steps) {
             if (step.step) {
                 const bool ends = *step.step == transaction_step_t::commit ||
-                                  *step.step == transaction_step_t::rollback ||
-                                  *step.step == transaction_step_t::unpin;
+                                  *step.step == transaction_step_t::rollback || *step.step == transaction_step_t::unpin;
                 // An end of a transaction that holds no agent has nothing to end.
-                if (ends && !pins_.contains(transaction)) {
+                if (ends && !backend_pool_.pinned(this, transaction)) {
                     continue;
                 }
-                auto agent = co_await acquire(transaction, session, ends);
-                if (agent.has_error()) {
-                    co_return agent.error();
-                }
-                auto refused = co_await send_to(agent.value(), &backend_agent_t::step, *step.step, std::move(step.savepoint));
-                release(agent.value(), ends);
+                auto refused = co_await dispatch_to_pool(transaction,
+                                                         session,
+                                                         ends,
+                                                         &backend_agent_t::step,
+                                                         *step.step,
+                                                         std::move(step.savepoint));
                 if (refused.contains_error()) {
                     co_return refused;
                 }
@@ -531,19 +431,20 @@ namespace otterstax::federation {
         co_return core::error_t::no_error();
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<std::vector<data_chunk_t>>>
-    backend_actor_t::read(std::optional<uint64_t> transaction,
-                          session_id_t session,
-                          std::string sql,
-                          std::vector<std::optional<std::string>> declared,
-                          std::vector<complex_logical_type> types,
-                          core::date::time_zone_t timezone) {
-        auto agent = co_await acquire(transaction, session);
-        if (agent.has_error()) {
-            co_return agent.error();
-        }
-        auto rows = co_await send_to(agent.value(), &backend_agent_t::read, sql, std::move(declared), metadata_);
-        release(agent.value(), false);
+    connection_actor_t::unique_future<core::result_wrapper_t<std::vector<data_chunk_t>>>
+    connection_actor_t::read(std::optional<uint64_t> transaction,
+                             session_id_t session,
+                             std::string sql,
+                             std::vector<std::optional<std::string>> declared,
+                             std::vector<complex_logical_type> types,
+                             core::date::time_zone_t timezone) {
+        auto rows = co_await dispatch_to_pool(transaction,
+                                              session,
+                                              false,
+                                              &backend_agent_t::read,
+                                              sql,
+                                              std::move(declared),
+                                              backend_pool_.metadata());
         if (rows.has_error()) {
             co_return rows.error();
         }
@@ -556,32 +457,32 @@ namespace otterstax::federation {
         co_return std::move(rows.value());
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<write_answer_t>>
-    backend_actor_t::write(std::optional<uint64_t> transaction,
-                           session_id_t session,
-                           std::string sql,
-                           write_kind_t kind,
-                           bool strict_store,
-                           qualified_name_t table) {
-        auto agent = co_await acquire(transaction, session);
-        if (agent.has_error()) {
-            co_return agent.error();
-        }
-        auto written =
-            co_await send_to(agent.value(), &backend_agent_t::write, std::move(sql), kind, strict_store, std::move(table));
-        release(agent.value(), false);
-        co_return written;
+    connection_actor_t::unique_future<core::result_wrapper_t<write_answer_t>>
+    connection_actor_t::write(std::optional<uint64_t> transaction,
+                              session_id_t session,
+                              std::string sql,
+                              write_kind_t kind,
+                              bool strict_store,
+                              qualified_name_t table) {
+        co_return co_await dispatch_to_pool(transaction,
+                                            session,
+                                            false,
+                                            &backend_agent_t::write,
+                                            std::move(sql),
+                                            kind,
+                                            strict_store,
+                                            std::move(table));
     }
 
-    disk::fetch_batch_t backend_actor_t::open_cursor(std::vector<data_chunk_t> chunks,
-                                                     std::vector<complex_logical_type> types) {
+    disk::fetch_batch_t connection_actor_t::open_cursor(std::vector<data_chunk_t> chunks,
+                                                        std::vector<complex_logical_type> types) {
         const auto id = next_cursor_id_++;
         cursors_.emplace(id, cursor_t{std::move(chunks), 0, 0, std::move(types)});
         // A cursor just opened is there.
         return std::move(next_page(id).value());
     }
 
-    core::result_wrapper_t<disk::fetch_batch_t> backend_actor_t::next_page(uint64_t cursor_id) {
+    core::result_wrapper_t<disk::fetch_batch_t> connection_actor_t::next_page(uint64_t cursor_id) {
         auto found = cursors_.find(cursor_id);
         if (found == cursors_.end()) {
             return error(core::error_code_t::invalid_parameter,
@@ -608,10 +509,11 @@ namespace otterstax::federation {
         return disk::fetch_batch_t{std::move(page), cursor_id};
     }
 
-    std::pmr::vector<data_chunk_t> backend_actor_t::returned_rows(std::vector<data_chunk_t> chunks) {
+    std::pmr::vector<data_chunk_t> connection_actor_t::returned_rows(std::vector<data_chunk_t> chunks) {
         std::pmr::vector<data_chunk_t> out{resource_};
         for (const auto& chunk : chunks) {
-            for (std::uint64_t offset = 0; offset < chunk.size(); offset += components::vector::DEFAULT_VECTOR_CAPACITY) {
+            for (std::uint64_t offset = 0; offset < chunk.size();
+                 offset += components::vector::DEFAULT_VECTOR_CAPACITY) {
                 const auto count =
                     std::min<std::uint64_t>(chunk.size() - offset, components::vector::DEFAULT_VECTOR_CAPACITY);
                 out.push_back(chunk.partial_copy(resource_, offset, count));
@@ -620,9 +522,9 @@ namespace otterstax::federation {
         return out;
     }
 
-    disk::host_rows_t backend_actor_t::names_insert(const registered_table_t& table,
-                                                    std::span<const registered_column_t> columns,
-                                                    bool with_table) const {
+    disk::host_rows_t connection_actor_t::names_insert(const registered_table_t& table,
+                                                       std::span<const registered_column_t> columns,
+                                                       bool with_table) const {
         disk::host_rows_t rows{};
         rows.insert = std::pmr::vector<data_chunk_t>{resource_};
         rows.delete_keys = std::pmr::vector<data_chunk_t>{resource_};
@@ -635,8 +537,7 @@ namespace otterstax::federation {
         }
         std::pmr::vector<complex_logical_type> types{resource_};
         for (std::size_t i = 0; i < remote_names_layout::count; ++i) {
-            complex_logical_type type{i < remote_names_layout::remote_name ? logical_type::OID
-                                                                           : logical_type::TEXT};
+            complex_logical_type type{i < remote_names_layout::remote_name ? logical_type::OID : logical_type::TEXT};
             type.set_alias(std::string{remote_names_layout::names[i]});
             types.push_back(std::move(type));
         }
@@ -673,7 +574,7 @@ namespace otterstax::federation {
         return rows;
     }
 
-    disk::host_rows_t backend_actor_t::names_delete(std::size_t key_column, std::span<const oid_t> keys) const {
+    disk::host_rows_t connection_actor_t::names_delete(std::size_t key_column, std::span<const oid_t> keys) const {
         disk::host_rows_t rows{};
         rows.insert = std::pmr::vector<data_chunk_t>{resource_};
         rows.delete_keys = std::pmr::vector<data_chunk_t>{resource_};
@@ -690,7 +591,8 @@ namespace otterstax::federation {
         std::pmr::vector<complex_logical_type> types{resource_};
         types.push_back(type);
         for (std::size_t written = 0; written < keys.size(); written += components::vector::DEFAULT_VECTOR_CAPACITY) {
-            const auto count = std::min<std::size_t>(keys.size() - written, components::vector::DEFAULT_VECTOR_CAPACITY);
+            const auto count =
+                std::min<std::size_t>(keys.size() - written, components::vector::DEFAULT_VECTOR_CAPACITY);
             data_chunk_t chunk(resource_, types, count);
             for (std::size_t row = 0; row < count; ++row) {
                 chunk.set_value(0, row, keys[written + row]);
@@ -702,7 +604,6 @@ namespace otterstax::federation {
     }
 
     namespace {
-
         // engine column name -> the backend's spelling and the declared type.
         sql_gen::column_map_t column_map_of(const registered_table_t& table) {
             sql_gen::column_map_t map;
@@ -750,32 +651,32 @@ namespace otterstax::federation {
             }
             return by_schema ? name.schema.t : name.database.t;
         }
-
     } // namespace
 
     // ---- storage_contract ----
 
-    backend_actor_t::unique_future<core::result_wrapper_t<disk::fetch_batch_t>>
-    backend_actor_t::storage_fetch_next_batch(session_id_t session,
-                                              oid_t table_oid,
-                                              uint64_t cursor_id,
-                                              int64_t limit,
-                                              std::vector<size_t> projected_cols,
-                                              components::table::transaction_data txn) {
+    connection_actor_t::unique_future<core::result_wrapper_t<disk::fetch_batch_t>>
+    connection_actor_t::storage_fetch_next_batch(session_id_t session,
+                                                 oid_t table_oid,
+                                                 uint64_t cursor_id,
+                                                 int64_t limit,
+                                                 std::vector<size_t> projected_cols,
+                                                 components::table::transaction_data txn) {
         std::optional<uint64_t> transaction;
         std::vector<step_t> steps;
         std::string sql;
         std::vector<std::optional<std::string>> declared;
         std::vector<complex_logical_type> types;
         {
-            OTX_ZONE_N("backend_actor::storage_fetch_next_batch");
+            OTX_ZONE_N("connection_actor::storage_fetch_next_batch");
             if (cursor_id != 0) {
                 co_return next_page(cursor_id);
             }
             auto table = table_locked(table_oid);
             if (!table) {
                 co_return error(core::error_code_t::undefined_object,
-                                "the backend of OtterStax has no table of oid " + std::to_string(static_cast<std::uint32_t>(table_oid)));
+                                "the backend of OtterStax has no table of oid " +
+                                    std::to_string(static_cast<std::uint32_t>(table_oid)));
             }
             // projected_cols are positions among the columns of the transaction's snapshot.
             table->columns = visible_columns(*table, txn.transaction_id);
@@ -809,7 +710,8 @@ namespace otterstax::federation {
             }
         }
         if (!steps.empty()) {
-            if (auto refused = co_await run_steps(txn.transaction_id, session, std::move(steps)); refused.contains_error()) {
+            if (auto refused = co_await run_steps(txn.transaction_id, session, std::move(steps));
+                refused.contains_error()) {
                 co_return refused;
             }
         }
@@ -823,36 +725,37 @@ namespace otterstax::federation {
         co_return open_cursor(std::move(rows.value()), std::move(types));
     }
 
-    backend_actor_t::unique_future<void>
-    backend_actor_t::storage_close_cursor(session_id_t, oid_t, uint64_t cursor_id) {
-        OTX_ZONE_N("backend_actor::storage_close_cursor");
+    connection_actor_t::unique_future<void>
+    connection_actor_t::storage_close_cursor(session_id_t, oid_t, uint64_t cursor_id) {
+        OTX_ZONE_N("connection_actor::storage_close_cursor");
         cursors_.erase(cursor_id);
         co_return;
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<uint64_t>>
-    backend_actor_t::storage_total_rows(session_id_t, oid_t) {
-        OTX_ZONE_N("backend_actor::storage_total_rows");
+    connection_actor_t::unique_future<core::result_wrapper_t<uint64_t>>
+    connection_actor_t::storage_total_rows(session_id_t, oid_t) {
+        OTX_ZONE_N("connection_actor::storage_total_rows");
         co_return estimated_rows;
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<disk::write_receipt_t>>
-    backend_actor_t::storage_append(execution_context_t ctx,
-                                    oid_t table_oid,
-                                    std::pmr::vector<oid_t> attoids,
-                                    std::pmr::vector<data_chunk_t> data,
-                                    disk::insert_defaults_t defaults,
-                                    bool returning) {
+    connection_actor_t::unique_future<core::result_wrapper_t<disk::write_receipt_t>>
+    connection_actor_t::storage_append(execution_context_t ctx,
+                                       oid_t table_oid,
+                                       std::pmr::vector<oid_t> attoids,
+                                       std::pmr::vector<data_chunk_t> data,
+                                       disk::insert_defaults_t defaults,
+                                       bool returning) {
         std::optional<uint64_t> transaction;
         std::vector<step_t> steps;
         std::vector<std::string> statements;
         std::vector<complex_logical_type> types;
         {
-            OTX_ZONE_N("backend_actor::storage_append");
+            OTX_ZONE_N("connection_actor::storage_append");
             auto table = table_locked(table_oid);
             if (!table) {
                 co_return error(core::error_code_t::undefined_object,
-                                "the backend of OtterStax has no table of oid " + std::to_string(static_cast<std::uint32_t>(table_oid)));
+                                "the backend of OtterStax has no table of oid " +
+                                    std::to_string(static_cast<std::uint32_t>(table_oid)));
             }
             if (auto refused = refused_write(ctx, returning); refused.contains_error()) {
                 co_return refused;
@@ -923,7 +826,8 @@ namespace otterstax::federation {
                 for (const auto& column : write_columns) {
                     uint64_t defaults_in_chunk = 0;
                     const uint64_t* previous = nullptr;
-                    for (auto it = std::lower_bound(column.default_rows.begin(), column.default_rows.end(), chunk_first);
+                    for (auto it =
+                             std::lower_bound(column.default_rows.begin(), column.default_rows.end(), chunk_first);
                          it != column.default_rows.end() && *it < end_row;
                          ++it) {
                         if (previous == nullptr || *it != *previous) {
@@ -942,14 +846,14 @@ namespace otterstax::federation {
                                     "INSERT into remote table \"" + table->name.to_string() +
                                         "\" that writes no column (DEFAULT VALUES) is not supported");
                 }
-                auto sql = sql_gen::generate_insert_rows(
-                    connection_.kind,
-                    name,
-                    chunk_columns,
-                    chunk,
-                    resource_,
-                    returning ? std::span<const std::string>{all} : std::span<const std::string>{},
-                    sql_gen::insert_defaults_t{chunk_first});
+                auto sql = sql_gen::generate_insert_rows(connection_.kind,
+                                                         name,
+                                                         chunk_columns,
+                                                         chunk,
+                                                         resource_,
+                                                         returning ? std::span<const std::string>{all}
+                                                                   : std::span<const std::string>{},
+                                                         sql_gen::insert_defaults_t{chunk_first});
                 if (sql.has_error()) {
                     co_return sql.error();
                 }
@@ -961,7 +865,8 @@ namespace otterstax::federation {
             }
         }
         if (!steps.empty()) {
-            if (auto refused = co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps)); refused.contains_error()) {
+            if (auto refused = co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps));
+                refused.contains_error()) {
                 co_return refused;
             }
         }
@@ -993,41 +898,46 @@ namespace otterstax::federation {
         co_return std::move(receipt);
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<disk::update_receipt_t>>
-    backend_actor_t::storage_update(execution_context_t,
-                                    oid_t table_oid,
-                                    std::pmr::vector<components::vector::vector_t>,
-                                    std::pmr::vector<data_chunk_t>,
-                                    bool) {
-        OTX_ZONE_N("backend_actor::storage_update");
+    connection_actor_t::unique_future<core::result_wrapper_t<disk::update_receipt_t>>
+    connection_actor_t::storage_update(execution_context_t,
+                                       oid_t table_oid,
+                                       std::pmr::vector<components::vector::vector_t>,
+                                       std::pmr::vector<data_chunk_t>,
+                                       bool) {
+        OTX_ZONE_N("connection_actor::storage_update");
         auto table = table_locked(table_oid);
         co_return error(core::error_code_t::unimplemented_yet,
-                        "UPDATE of remote table \"" + (table ? table->name.to_string() : std::to_string(static_cast<std::uint32_t>(table_oid))) +
+                        "UPDATE of remote table \"" +
+                            (table ? table->name.to_string() : std::to_string(static_cast<std::uint32_t>(table_oid))) +
                             "\" runs only as one statement of its backend: OtterStax numbers no remote row");
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<disk::write_receipt_t>>
-    backend_actor_t::storage_delete_rows(execution_context_t, oid_t table_oid, components::table::row_id_batch_t, bool) {
-        OTX_ZONE_N("backend_actor::storage_delete_rows");
+    connection_actor_t::unique_future<core::result_wrapper_t<disk::write_receipt_t>>
+    connection_actor_t::storage_delete_rows(execution_context_t,
+                                            oid_t table_oid,
+                                            components::table::row_id_batch_t,
+                                            bool) {
+        OTX_ZONE_N("connection_actor::storage_delete_rows");
         auto table = table_locked(table_oid);
         co_return error(core::error_code_t::unimplemented_yet,
-                        "DELETE of remote table \"" + (table ? table->name.to_string() : std::to_string(static_cast<std::uint32_t>(table_oid))) +
+                        "DELETE of remote table \"" +
+                            (table ? table->name.to_string() : std::to_string(static_cast<std::uint32_t>(table_oid))) +
                             "\" runs only as one statement of its backend: OtterStax numbers no remote row");
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<disk::ddl_reply_t>>
-    backend_actor_t::create_storage_disk(execution_context_t ctx,
-                                         oid_t table_oid,
-                                         oid_t,
-                                         qualified_name_t name,
-                                         std::vector<components::table::column_definition_t> columns,
-                                         bool) {
+    connection_actor_t::unique_future<core::result_wrapper_t<disk::ddl_reply_t>>
+    connection_actor_t::create_storage_disk(execution_context_t ctx,
+                                            oid_t table_oid,
+                                            oid_t,
+                                            qualified_name_t name,
+                                            std::vector<components::table::column_definition_t> columns,
+                                            bool) {
         std::vector<step_t> steps;
         disk::host_rows_t rows{};
         registered_table_t table;
         std::optional<std::string> undo; // what drops the table again on MySQL / ClickHouse
         {
-            OTX_ZONE_N("backend_actor::create_storage_disk");
+            OTX_ZONE_N("connection_actor::create_storage_disk");
             if (!owns(name)) {
                 co_return error(core::error_code_t::undefined_object,
                                 "connection \"" + name.connection.t + "\" has no backend in OtterStax");
@@ -1066,8 +976,10 @@ namespace otterstax::federation {
                 for (const auto& column : table.columns) {
                     remote_columns.push_back(sql_gen::remote_column_t{column.remote, column.type});
                 }
-                auto sql =
-                    sql_gen::generate_create_table(connection_.kind, generator_target(table), remote_columns, resource_);
+                auto sql = sql_gen::generate_create_table(connection_.kind,
+                                                          generator_target(table),
+                                                          remote_columns,
+                                                          resource_);
                 if (sql.has_error()) {
                     co_return sql.error();
                 }
@@ -1088,12 +1000,13 @@ namespace otterstax::federation {
             }
         }
         if (!steps.empty()) {
-            if (auto refused = co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps)); refused.contains_error()) {
+            if (auto refused = co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps));
+                refused.contains_error()) {
                 co_return refused;
             }
         }
         {
-            OTX_ZONE_N("backend_actor::create_storage_disk::created");
+            OTX_ZONE_N("connection_actor::create_storage_disk::created");
             auto& state = participant(ctx.txn.transaction_id, ctx.session);
             state.created.push_back(table_oid);
             if (undo) {
@@ -1105,11 +1018,11 @@ namespace otterstax::federation {
         co_return disk::ddl_reply_t{false, std::move(rows)};
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<disk::ddl_reply_t>>
-    backend_actor_t::mark_storage_dropped_many(execution_context_t ctx,
-                                               std::pmr::vector<oid_t> table_oids,
-                                               std::pmr::vector<qualified_name_t>) {
-        OTX_ZONE_N("backend_actor::mark_storage_dropped_many");
+    connection_actor_t::unique_future<core::result_wrapper_t<disk::ddl_reply_t>>
+    connection_actor_t::mark_storage_dropped_many(execution_context_t ctx,
+                                                  std::pmr::vector<oid_t> table_oids,
+                                                  std::pmr::vector<qualified_name_t>) {
+        OTX_ZONE_N("connection_actor::mark_storage_dropped_many");
         const bool registration = ctx.session == registration_session_;
         for (auto oid : table_oids) {
             auto table = table_locked(oid);
@@ -1131,20 +1044,21 @@ namespace otterstax::federation {
         co_return disk::ddl_reply_t{false, names_delete(remote_names_layout::table_oid, table_oids)};
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<disk::ddl_reply_t>>
-    backend_actor_t::add_storage_column(execution_context_t ctx,
-                                        oid_t table_oid,
-                                        components::table::column_definition_t column) {
+    connection_actor_t::unique_future<core::result_wrapper_t<disk::ddl_reply_t>>
+    connection_actor_t::add_storage_column(execution_context_t ctx,
+                                           oid_t table_oid,
+                                           components::table::column_definition_t column) {
         std::vector<step_t> steps;
         disk::host_rows_t rows{};
         registered_column_t added{column.attoid(), column.name(), column.type(), column.name()};
         std::optional<std::string> undo; // what drops the column again on MySQL / ClickHouse
         {
-            OTX_ZONE_N("backend_actor::add_storage_column");
+            OTX_ZONE_N("connection_actor::add_storage_column");
             auto table = table_locked(table_oid);
             if (!table) {
                 co_return error(core::error_code_t::undefined_object,
-                                "the backend of OtterStax has no table of oid " + std::to_string(static_cast<std::uint32_t>(table_oid)));
+                                "the backend of OtterStax has no table of oid " +
+                                    std::to_string(static_cast<std::uint32_t>(table_oid)));
             }
             const bool registration = ctx.session == registration_session_;
             // The transaction's own until it ended (end_tables).
@@ -1182,12 +1096,13 @@ namespace otterstax::federation {
             }
         }
         if (!steps.empty()) {
-            if (auto refused = co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps)); refused.contains_error()) {
+            if (auto refused = co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps));
+                refused.contains_error()) {
                 co_return refused; // an ADD the backend refused added nothing: nothing to undo
             }
         }
         {
-            OTX_ZONE_N("backend_actor::add_storage_column::added");
+            OTX_ZONE_N("connection_actor::add_storage_column::added");
             auto& state = participant(ctx.txn.transaction_id, ctx.session);
             if (undo) {
                 state.on_abort.push_back(std::move(*undo));
@@ -1200,13 +1115,14 @@ namespace otterstax::federation {
         co_return disk::ddl_reply_t{false, std::move(rows)};
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<disk::ddl_reply_t>>
-    backend_actor_t::stamp_column_dropped(execution_context_t ctx, oid_t table_oid, oid_t attoid) {
-        OTX_ZONE_N("backend_actor::stamp_column_dropped");
+    connection_actor_t::unique_future<core::result_wrapper_t<disk::ddl_reply_t>>
+    connection_actor_t::stamp_column_dropped(execution_context_t ctx, oid_t table_oid, oid_t attoid) {
+        OTX_ZONE_N("connection_actor::stamp_column_dropped");
         auto table = table_locked(table_oid);
         if (!table) {
             co_return error(core::error_code_t::undefined_object,
-                            "the backend of OtterStax has no table of oid " + std::to_string(static_cast<std::uint32_t>(table_oid)));
+                            "the backend of OtterStax has no table of oid " +
+                                std::to_string(static_cast<std::uint32_t>(table_oid)));
         }
         auto column = std::find_if(table->columns.begin(), table->columns.end(), [attoid](const auto& c) {
             return c.attoid == attoid;
@@ -1223,8 +1139,10 @@ namespace otterstax::federation {
                 }
             }
             if (ctx.session != registration_session_) {
-                auto drop =
-                    sql_gen::generate_drop_column(connection_.kind, generator_target(*table), column->remote, resource_);
+                auto drop = sql_gen::generate_drop_column(connection_.kind,
+                                                          generator_target(*table),
+                                                          column->remote,
+                                                          resource_);
                 if (drop.has_error()) {
                     co_return drop.error();
                 }
@@ -1237,12 +1155,12 @@ namespace otterstax::federation {
         co_return disk::ddl_reply_t{false, names_delete(remote_names_layout::attoid, keys)};
     }
 
-    backend_actor_t::unique_future<core::error_t> backend_actor_t::storage_prepare(execution_context_t ctx,
-                                                                                    std::pmr::set<oid_t>) {
+    connection_actor_t::unique_future<core::error_t> connection_actor_t::storage_prepare(execution_context_t ctx,
+                                                                                         std::pmr::set<oid_t>) {
         std::vector<step_t> steps;
         bool commits = false;
         {
-            OTX_ZONE_N("backend_actor::storage_prepare");
+            OTX_ZONE_N("connection_actor::storage_prepare");
             auto found = transactions_.find(ctx.txn.transaction_id);
             if (found == transactions_.end()) {
                 co_return core::error_t::no_error();
@@ -1282,7 +1200,7 @@ namespace otterstax::federation {
             }
         }
         {
-            OTX_ZONE_N("backend_actor::storage_prepare::committed");
+            OTX_ZONE_N("connection_actor::storage_prepare::committed");
             if (auto found = transactions_.find(ctx.txn.transaction_id); found != transactions_.end()) {
                 auto& state = found->second;
                 state.began = false;
@@ -1299,11 +1217,11 @@ namespace otterstax::federation {
         co_return core::error_t::no_error();
     }
 
-    backend_actor_t::unique_future<void> backend_actor_t::storage_release_prepared(execution_context_t ctx,
-                                                                                   std::pmr::set<oid_t>) {
+    connection_actor_t::unique_future<void> connection_actor_t::storage_release_prepared(execution_context_t ctx,
+                                                                                         std::pmr::set<oid_t>) {
         std::vector<step_t> steps;
         {
-            OTX_ZONE_N("backend_actor::storage_release_prepared");
+            OTX_ZONE_N("connection_actor::storage_release_prepared");
             auto found = transactions_.find(ctx.txn.transaction_id);
             if (found == transactions_.end()) {
                 co_return;
@@ -1333,11 +1251,11 @@ namespace otterstax::federation {
         co_return;
     }
 
-    backend_actor_t::unique_future<core::error_t>
-    backend_actor_t::abort_transaction(execution_context_t ctx, uint64_t from_sub_id, std::pmr::set<oid_t>) {
+    connection_actor_t::unique_future<core::error_t>
+    connection_actor_t::abort_transaction(execution_context_t ctx, uint64_t from_sub_id, std::pmr::set<oid_t>) {
         std::vector<step_t> steps;
         {
-            OTX_ZONE_N("backend_actor::abort_transaction");
+            OTX_ZONE_N("connection_actor::abort_transaction");
             auto found = transactions_.find(ctx.txn.transaction_id);
             if (found == transactions_.end()) {
                 co_return core::error_t::no_error();
@@ -1372,26 +1290,28 @@ namespace otterstax::federation {
         co_return co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps));
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<std::pmr::vector<disk::block_take_t>>>
-    backend_actor_t::storage_offer(execution_context_t ctx,
-                                   components::logical_plan::detached_block_t block,
-                                   components::vector::storage_parameters parameters) {
-        OTX_ZONE_N("backend_actor::storage_offer");
-        co_return offer_block(ctx, std::make_unique<components::logical_plan::detached_block_t>(std::move(block)), parameters);
+    connection_actor_t::unique_future<core::result_wrapper_t<std::pmr::vector<disk::block_take_t>>>
+    connection_actor_t::storage_offer(execution_context_t ctx,
+                                      components::logical_plan::detached_block_t block,
+                                      components::vector::storage_parameters parameters) {
+        OTX_ZONE_N("connection_actor::storage_offer");
+        co_return offer_block(ctx,
+                              std::make_unique<components::logical_plan::detached_block_t>(std::move(block)),
+                              parameters);
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<disk::fetch_batch_t>>
-    backend_actor_t::storage_run_block(execution_context_t ctx,
-                                       std::pmr::string request,
-                                       uint64_t cursor_id,
-                                       components::vector::storage_parameters parameters) {
+    connection_actor_t::unique_future<core::result_wrapper_t<disk::fetch_batch_t>>
+    connection_actor_t::storage_run_block(execution_context_t ctx,
+                                          std::pmr::string request,
+                                          uint64_t cursor_id,
+                                          components::vector::storage_parameters parameters) {
         std::optional<uint64_t> transaction;
         std::vector<step_t> steps;
         std::string sql;
         std::vector<std::optional<std::string>> declared;
         std::vector<complex_logical_type> types;
         {
-            OTX_ZONE_N("backend_actor::storage_run_block");
+            OTX_ZONE_N("connection_actor::storage_run_block");
             if (cursor_id != 0) {
                 co_return next_page(cursor_id);
             }
@@ -1453,7 +1373,8 @@ namespace otterstax::federation {
             }
         }
         if (!steps.empty()) {
-            if (auto refused = co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps)); refused.contains_error()) {
+            if (auto refused = co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps));
+                refused.contains_error()) {
                 co_return refused;
             }
         }
@@ -1464,31 +1385,34 @@ namespace otterstax::federation {
         co_return open_cursor(std::move(rows.value()), std::move(types));
     }
 
-    backend_actor_t::unique_future<void> backend_actor_t::storage_close_block(execution_context_t, uint64_t cursor_id) {
-        OTX_ZONE_N("backend_actor::storage_close_block");
+    connection_actor_t::unique_future<void> connection_actor_t::storage_close_block(execution_context_t,
+                                                                                    uint64_t cursor_id) {
+        OTX_ZONE_N("connection_actor::storage_close_block");
         cursors_.erase(cursor_id);
         co_return;
     }
 
-    backend_actor_t::unique_future<void> backend_actor_t::storage_release_block(execution_context_t,
-                                                                                std::pmr::string request) {
-        OTX_ZONE_N("backend_actor::storage_release_block");
+    connection_actor_t::unique_future<void> connection_actor_t::storage_release_block(execution_context_t,
+                                                                                      std::pmr::string request) {
+        OTX_ZONE_N("connection_actor::storage_release_block");
         auto found = takes_.find(std::string{request});
         if (found != takes_.end()) {
             const auto block = found->second.block;
             takes_.erase(found);
-            if (std::none_of(takes_.begin(), takes_.end(), [block](const auto& take) { return take.second.block == block; })) {
+            if (std::none_of(takes_.begin(), takes_.end(), [block](const auto& take) {
+                    return take.second.block == block;
+                })) {
                 blocks_.erase(block);
             }
         }
         co_return;
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<disk::write_receipt_t>>
-    backend_actor_t::storage_run_write(execution_context_t ctx,
-                                       std::pmr::string request,
-                                       components::vector::storage_parameters parameters,
-                                       bool returning) {
+    connection_actor_t::unique_future<core::result_wrapper_t<disk::write_receipt_t>>
+    connection_actor_t::storage_run_write(execution_context_t ctx,
+                                          std::pmr::string request,
+                                          components::vector::storage_parameters parameters,
+                                          bool returning) {
         std::optional<uint64_t> transaction;
         std::vector<step_t> steps;
         std::string sql;
@@ -1497,7 +1421,7 @@ namespace otterstax::federation {
         std::vector<complex_logical_type> types;
         sql_gen::statement_needs_t needs;
         {
-            OTX_ZONE_N("backend_actor::storage_run_write");
+            OTX_ZONE_N("connection_actor::storage_run_write");
             auto found = takes_.find(std::string{request});
             if (found == takes_.end() || !found->second.write) {
                 co_return error(core::error_code_t::internal_error,
@@ -1508,7 +1432,7 @@ namespace otterstax::federation {
                 co_return refused;
             }
             kind = take.node->type() == components::logical_plan::node_type::delete_t ? write_kind_t::delete_
-                                                                                       : write_kind_t::update;
+                                                                                      : write_kind_t::update;
             auto generated = take_sql(take, &parameters, false, returning, &needs);
             if (generated.has_error()) {
                 co_return generated.error();
@@ -1528,7 +1452,8 @@ namespace otterstax::federation {
             }
         }
         if (!steps.empty()) {
-            if (auto refused = co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps)); refused.contains_error()) {
+            if (auto refused = co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps));
+                refused.contains_error()) {
                 co_return refused;
             }
         }
@@ -1555,25 +1480,24 @@ namespace otterstax::federation {
 
     // ---- the host's message ----
 
-    backend_actor_t::unique_future<core::result_wrapper_t<discovered_tables_t>>
-    backend_actor_t::discover(qualified_name_t scope) {
+    connection_actor_t::unique_future<core::result_wrapper_t<discovered_tables_t>>
+    connection_actor_t::discover(qualified_name_t scope) {
         // Nothing to do before the first co_await: the zone covers the work after the answer (the
         // agent's discovery has its own, backend_agent::discover).
-        auto agent = co_await acquire(std::nullopt, registration_session_);
-        if (agent.has_error()) {
-            co_return agent.error();
-        }
-        auto reply = co_await send_to(agent.value(), &backend_agent_t::discover, std::move(scope));
+        auto reply = co_await dispatch_to_pool(std::nullopt,
+                                               registration_session_,
+                                               false,
+                                               &backend_agent_t::discover,
+                                               std::move(scope));
         {
-            OTX_ZONE_N("backend_actor::discover");
-            release(agent.value(), false);
+            OTX_ZONE_N("connection_actor::discover");
             // What a table's reads hold to may have changed (a PostgreSQL ENUM type of a new table).
-            ++metadata_;
+            backend_pool_.bump_metadata();
         }
         co_return reply;
     }
 
-    std::vector<backend_actor_t::step_t> backend_actor_t::rollback_steps(participant_t& state) {
+    std::vector<connection_actor_t::step_t> connection_actor_t::rollback_steps(participant_t& state) {
         std::vector<step_t> steps;
         if (state.began) {
             steps.push_back(step_t{transaction_step_t::rollback, {}, {}, true});
@@ -1590,22 +1514,14 @@ namespace otterstax::federation {
         return steps;
     }
 
-    backend_actor_t::unique_future<void> backend_actor_t::end_session(session_id_t session) {
+    connection_actor_t::unique_future<void> connection_actor_t::end_session(session_id_t session) {
         std::vector<std::pair<uint64_t, std::vector<step_t>>> ends;
         {
-            OTX_ZONE_N("backend_actor::end_session");
+            OTX_ZONE_N("connection_actor::end_session");
             // Its statements waiting for an agent leave the queue: nobody waits for their answers. A
             // step that ends a transaction (a ROLLBACK otterbrix sent already) stays: given up, it would
             // leave its agent pinned.
-            for (auto it = waiters_.begin(); it != waiters_.end();) {
-                if (it->session == session && !it->ending) {
-                    it->promise.set_value(error(core::error_code_t::connection_closed, "the connection is closed"));
-                    it = waiters_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            waiting_.store(waiters_.size(), std::memory_order_relaxed);
+            backend_pool_.cancel_waiters(this, session);
             inserts_.erase(session);
             for (auto& [transaction, state] : transactions_) {
                 // A COMMIT that runs or ran ends as otterbrix decides (its release follows).
@@ -1627,7 +1543,7 @@ namespace otterstax::federation {
         co_return;
     }
 
-    core::error_t backend_actor_t::refused_write(const execution_context_t& ctx, bool returning) const {
+    core::error_t connection_actor_t::refused_write(const execution_context_t& ctx, bool returning) const {
         if (connection_.kind == backend_type_t::ClickHouse && in_block(ctx.txn)) {
             return error(core::error_code_t::unimplemented_yet,
                          "connection \"" + connection_.name +
@@ -1639,9 +1555,9 @@ namespace otterstax::federation {
         if (returning && connection_.kind == backend_type_t::ClickHouse) {
             return error(core::error_code_t::unimplemented_yet,
                          "RETURNING of a write to connection \"" + connection_.name + "\" (" +
-                             kind_name(connection_.kind) + ") is not supported: a ClickHouse write answers no rows");
+                             std::string{backend_type_name(connection_.kind)} +
+                             ") is not supported: a ClickHouse write answers no rows");
         }
         return core::error_t::no_error();
     }
-
 } // namespace otterstax::federation

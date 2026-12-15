@@ -90,7 +90,7 @@ connections:
       username: demo
       password: demo
       database: ev
-      pool_size: 2                     # optional: connections kept open (default 4)
+      pool_size: 2                     # optional: physical connections this entry contributes to its backend pool (default 4)
   s3:
     - alias: demo_s3                   # referenced by s3_alias = '...'
       access_key: rustfsadmin
@@ -334,8 +334,8 @@ writes `benchmark_results/<timestamp>/`.
 otterstax/
 ├── frontend/      # Flight SQL, MySQL, PostgreSQL, Spark Connect servers
 ├── session/       # query_session_t: one per client connection
-├── otterbrix/     # parser, SQL generator, translators, engine requests, federation (backend actors)
-├── backends/      # remote connections: agents and backend actors, startup discovery
+├── otterbrix/     # parser, SQL generator, translators, engine requests, federation (connection actors + backend pools)
+├── backends/      # remote connections: backend groups (pool + connection actors), startup discovery
 ├── catalog/       # discovery, registration in the engine's catalog, owned names
 ├── connectors/    # MySQL / PostgreSQL / ClickHouse / S3 / file connectors
 ├── integration/   # S3Manager, Kafka runtime

@@ -16,7 +16,7 @@ restart the server.
 
 Opening the connections lives one layer up — `remote_backends_t::open`
 (`backends/`: the MySQL / PostgreSQL / ClickHouse connections, their agents and
-backend actors, opened and discovered) and `backends::register_s3_aliases` (the s3
+connection actors, opened and discovered) and `backends::register_s3_aliases` (the s3
 aliases, `backends/backends.hpp`) — which keeps `config/` free of connector/actor dependencies.
 
 ## Structure
@@ -48,7 +48,7 @@ Nothing in `config/` throws. Every entry point returns a
 | a connection whose alias is `local`, `federation` or `main` in any case, in any section | `invalid_parameter` | the section + `alias='…'` + "reserved" + what the name is |
 | a backend alias (mysql / postgresql / clickhouse) that is not an unquoted SQL identifier (`[a-z_][a-z0-9_]*`) | `invalid_parameter` | the section + `alias='…'` + the rule ("unquoted") |
 | a backend alias (mysql / postgresql / clickhouse) equal to another one, or an s3 alias equal to another s3 alias | `invalid_parameter` | the section + `alias='…'` + "already taken by" the other entry |
-| a `pool_size` below 1, or one that is not an integer | `invalid_parameter` | the section + `alias='…'` (or entry position) + `pool_size` |
+| a `pool_size` below 1, `min_pool_size` outside `0..pool_size`, `checkout_timeout_ms`/`connect_timeout_ms` below 1, negative `idle_timeout_ms`/`check_after_idle_ms`/`statement_timeout_ms`/`connect_backoff_ms`, or a non-integer | `invalid_parameter` | the section + `alias='…'` (or entry position) + the field |
 | a `service.spark_connect.session_timeout_s` that is not an integer in [0, one year] | `invalid_parameter` | the field |
 | a key the reader does not know, at any level: the document (`service`, `connections`), `service`, each `service.*` section, a `service.runtime` pool, `connections` (`mysql` / `postgresql` / `clickhouse` / `s3`), a connection entry | `invalid_parameter` | `unknown key "<key>" in <place>` — `(document)`, `service.engine`, `service.runtime.general`, `connections`, `connections.mysql[0]` (the entry's position from 0) |
 
@@ -143,12 +143,14 @@ silently in force. Error messages live on the `std::pmr::memory_resource*` passe
   `schema` empty (the default) = every user schema of the database, a name = that
   schema only; a MySQL / ClickHouse connection sees every user database of its server,
   its `database` being the default namespace (and, with `table`, that table's database).
-  `pool_size` (validated `>= 1`) is the number of agents — one physical
-  connection each — `remote_backends_t::open` builds for the connection. A
-  transaction block holds one agent from its first statement to its end, so
-  `pool_size` blocks of one connection run at once and the next one waits for a
-  free agent up to the checkout timeout (60 s, then `io_error`;
-  `otterbrix/federation/CLAUDE.md`).
+  `pool_size` (validated `>= 1`) is the number of physical connections this entry
+  contributes to its **backend pool**. Entries whose
+  `(dialect, host, port, username, database)` match share one pool (`backend_key_t`); its
+  capacity is the sum of their `pool_size`, so an idle sibling's connections can be borrowed
+  and the next statement waits for a free slot up to the checkout timeout (60 s, then
+  `io_error`; `otterbrix/federation/CLAUDE.md`). The port is normalized to the dialect default;
+  the password is not identity — a same-key entry with a different password refuses startup,
+  and no password is ever logged.
 
 ## Parsing split
 
@@ -223,7 +225,9 @@ main.cpp
         first the descriptors the connector can never accept (a malformed port, pool_size < 1) — a
         configuration error, checked before any connection opens, returned so main returns 1 — then each
         backend: pool_size agents, the first connected and discovering on the startup thread — retried up
-        to connection_retry.max_attempts (delay_ms between tries) — and the connection's backend actor
+        to connection_retry.max_attempts (delay_ms between tries); connections sharing a backend_key_t
+        contribute their agents to one backend_pool_t (a same-key password mismatch returns 1); after
+        every pool is frozen, one connection_actor_t per connection is spawned over its group's pool
   → engine_t::open(runtime, server_config.engine, remote->primitives())
   → the s3 connector / file / S3 / Kafka actors spawned (main's locals)
   → backends::register_s3_aliases(resource, s3_connector, server_config.connections)
@@ -311,7 +315,8 @@ alias must match `[a-z_][a-z0-9_]*`, and an alias another backend entry (any
 backend section) or another s3 entry already takes aborts startup. `port` is an
 **optional string** (empty → driver default; otherwise a decimal integer in
 1..65535, anything else aborts startup). Every backend entry takes an optional
-`pool_size` (integer `>= 1`, default 4: the agents, one connection each).
+`pool_size` (integer `>= 1`, default 4: the physical connections the entry contributes to its
+backend pool).
 PostgreSQL `schema` empty = every user schema. `table` empty = every base table
 of the database (schema); a name = the connection is that one table: only it is
 registered (at startup and by a miss), and DDL of another table of the

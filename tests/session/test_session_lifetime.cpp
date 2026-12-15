@@ -50,7 +50,7 @@ namespace {
     constexpr auto kSlowFor = std::chrono::milliseconds(800);
 
     // A remote SELECT whose backend answers after kSlowFor: the session awaits
-    // the MySQL backend actor while the mock sleeps on its agent's backends-pool thread.
+    // the MySQL connection actor while the mock sleeps on its agent's backends-pool thread.
     std::unique_ptr<mysql::IConnector> slow_mysql_factory(std::pmr::memory_resource* resource,
                                                           boost::asio::io_context&,
                                                           boost::mysql::connect_params params,
@@ -226,9 +226,9 @@ TEST_CASE("session services: make_session_services refuses each empty address") 
     }
 }
 
-// The registration of a missed table needs the backend actor of every
+// The registration of a missed table needs the connection actor of every
 // configured connection.
-TEST_CASE("session services: connections without the backend actor are refused") {
+TEST_CASE("session services: connections without the connection actor are refused") {
     stack_options_t options;
     options.connections.mysql = otterstax::test::mock_mysql({"orders"});
     session_stack_owner owner(otterstax::test::unique_test_dir("otterstax_session_services_actor"), options);
@@ -314,7 +314,7 @@ namespace {
         return options;
     }
 
-    otterstax::federation::backend_actor_t& orders_actor(session_stack_owner& owner) {
+    otterstax::federation::connection_actor_t& orders_actor(session_stack_owner& owner) {
         for (const auto& connection : owner.remote().connections()) {
             if (connection.name == "orders") {
                 REQUIRE(connection.actor != nullptr);
@@ -341,7 +341,7 @@ namespace {
 // SELECT opened the block) frees the backend connection the block held at once. The engine's own
 // ROLLBACK of the closed session is a statement for one of its executors (four, each running one
 // statement at a time), and here every executor runs a statement of another block waiting for that
-// very connection: the agent comes back only because the session's close reaches the backend actor
+// very connection: the agent comes back only because the session's close reaches the connection actor
 // itself, never behind those statements.
 TEST_CASE("session close: a closed block's backend connection serves the blocks waiting for it at once") {
     session_stack_owner owner(otterstax::test::unique_test_dir("otterstax_session_close_pin"), one_agent_options());

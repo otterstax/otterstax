@@ -18,9 +18,7 @@
 #include <thread>
 
 namespace ch {
-
     namespace {
-
         // The driver bounds only the TCP connect on its own (5 s); every read
         // and write on the socket is a plain blocking recv()/send() with
         // SO_RCVTIMEO / SO_SNDTIMEO left at 0 unless the options set them — the
@@ -58,7 +56,9 @@ namespace ch {
         // Without it RetryGuard — the only user of retry_timeout, which is
         // therefore left alone — is never entered, and a query is SendQuery
         // plus reads, each bounded.
-        clickhouse::ClientOptions client_options(const connect_params& params) {
+        clickhouse::ClientOptions client_options(const connect_params& params,
+                                                 std::chrono::milliseconds connect_timeout,
+                                                 std::chrono::milliseconds recv_timeout) {
             clickhouse::ClientOptions opts;
             opts.SetHost(params.host)
                 .SetPort(params.port)
@@ -67,9 +67,9 @@ namespace ch {
                 .SetDefaultDatabase(params.database)
                 .SetPingBeforeQuery(false)
                 .SetSendRetries(driver_connect_attempts)
-                .SetConnectionConnectTimeout(io_timeout)
-                .SetConnectionRecvTimeout(io_timeout)
-                .SetConnectionSendTimeout(io_timeout);
+                .SetConnectionConnectTimeout(connect_timeout)
+                .SetConnectionRecvTimeout(recv_timeout)
+                .SetConnectionSendTimeout(connect_timeout);
             return opts;
         }
 
@@ -117,23 +117,28 @@ namespace ch {
         private:
             std::shared_ptr<Connector::socket_slot_t> slot_;
         };
-
     } // namespace
 
     std::unique_ptr<clickhouse::Client> Connector::open_client() const {
-        return std::make_unique<clickhouse::Client>(client_options(params_),
+        auto recv_timeout = connect_timeout_;
+        if (statement_timeout_.count() > 0 && statement_timeout_ < recv_timeout) {
+            recv_timeout = statement_timeout_;
+        }
+        return std::make_unique<clickhouse::Client>(client_options(params_, connect_timeout_, recv_timeout),
                                                     std::make_unique<tracked_socket_factory_t>(socket_));
+    }
+
+    void Connector::shutdown_socket() noexcept {
+        std::lock_guard guard(socket_->mutex);
+        if (socket_->descriptor >= 0) {
+            ::shutdown(socket_->descriptor, SHUT_RDWR);
+        }
     }
 
     void Connector::cancel() noexcept {
         OTX_ZONE_N("ch::Connector::cancel");
         cancelled_.store(true, std::memory_order_release);
-        std::lock_guard guard(socket_->mutex);
-        // shutdown(2), not close(2): the descriptor stays the driver's (its Socket closes it), so it
-        // cannot be reused under the thread blocked in recv(), which wakes up to the EOF.
-        if (socket_->descriptor >= 0) {
-            ::shutdown(socket_->descriptor, SHUT_RDWR);
-        }
+        shutdown_socket();
     }
 
     Connector::Connector(std::pmr::memory_resource* resource, connect_params params, std::string alias)
@@ -177,19 +182,61 @@ namespace ch {
 
     std::optional<core::error_t> Connector::execute_statement(std::string_view query, select_result_t& out) {
         OTX_ZONE_N("ch::Connector::execute_statement");
+        last_timed_out_ = false;
+        const bool bounded = statement_timeout_.count() > 0;
+        const auto deadline = std::chrono::steady_clock::now() + statement_timeout_;
+        bool deadline_hit = false;
+
+        clickhouse::Query statement{std::string(query)};
+        statement
+            .OnDataCancelable([this, &out, bounded, deadline, &deadline_hit](const clickhouse::Block& block) -> bool {
+                if (bounded && std::chrono::steady_clock::now() >= deadline) {
+                    deadline_hit = true;
+                    shutdown_socket();
+                    return false;
+                }
+                out.blocks.push_back(block);
+                return true;
+            })
+            .OnProgress([this, &out, bounded, deadline, &deadline_hit](const clickhouse::Progress& progress) {
+                out.written_rows += progress.written_rows;
+                if (bounded && std::chrono::steady_clock::now() >= deadline) {
+                    deadline_hit = true;
+                    shutdown_socket();
+                }
+            });
+
         std::optional<core::error_t> failure;
         try {
-            client_->Execute(make_statement(query, out));
+            client_->Execute(statement);
         } catch (const clickhouse::ServerException& e) {
             std::string what = "[Run query] Alias: " + alias_ + " query [" + std::string(query) + "] failed: (" +
                                std::to_string(e.GetCode()) + ") " + e.what();
             log_->error(what);
             failure.emplace(classify_server_code(e.GetCode()), std::pmr::string{what.c_str(), resource_});
+        } catch (const std::system_error& e) {
+            const int code = e.code().value();
+            if (code == EAGAIN || code == EWOULDBLOCK || code == ETIMEDOUT) {
+                last_timed_out_ = true;
+            }
+            std::string what =
+                "[Run query] Alias: " + alias_ + " query [" + std::string(query) + "] failed: " + e.what();
+            log_->error(what);
+            failure.emplace(core::error_code_t::io_error, std::pmr::string{what.c_str(), resource_});
         } catch (const std::exception& e) {
             std::string what =
                 "[Run query] Alias: " + alias_ + " query [" + std::string(query) + "] failed: " + e.what();
             log_->error(what);
             failure.emplace(core::error_code_t::io_error, std::pmr::string{what.c_str(), resource_});
+        }
+        if (deadline_hit) {
+            last_timed_out_ = true;
+            client_.reset();
+            status_ = Status::Disconnected;
+            std::string what = "[Run query] Alias: " + alias_ + " statement timed out after " +
+                               std::to_string(statement_timeout_.count()) + " ms";
+            log_->error(what);
+            return core::error_t(core::error_code_t::io_error, std::pmr::string{what.c_str(), resource_});
         }
         return failure;
     }
@@ -197,7 +244,10 @@ namespace ch {
     core::error_t Connector::connect() {
         OTX_ZONE_N("ch::Connector::connect");
         log_->debug("Alias: {} connecting with: host={} port={} database={}",
-                    alias_, params_.host, params_.port, params_.database);
+                    alias_,
+                    params_.host,
+                    params_.port,
+                    params_.database);
 
         // The constructor connects and completes the handshake; the Ping is the
         // first round trip over the session. Both are bounded by io_timeout.
@@ -244,7 +294,9 @@ namespace ch {
         status_ = Status::Disconnected;
         size_t attempts = 0;
         log_->debug("Alias: {} Try to reconnect (max_attempts={}, delay={}ms)",
-                    alias_, params_.max_reconnect_attempts, params_.reconnect_delay_ms);
+                    alias_,
+                    params_.max_reconnect_attempts,
+                    params_.reconnect_delay_ms);
 
         std::string last_failure;
         do {
@@ -256,8 +308,7 @@ namespace ch {
                 status_ = Status::Connected;
             } catch (const std::exception& e) {
                 last_failure = e.what();
-                log_->debug("Alias: {} Reconnect attempt: {} failed: {}",
-                            alias_, attempts, e.what());
+                log_->debug("Alias: {} Reconnect attempt: {} failed: {}", alias_, attempts, e.what());
             }
             if (status_ == Status::Connected) {
                 return core::error_t::no_error();
@@ -274,7 +325,8 @@ namespace ch {
     bool Connector::isClosed() const noexcept { return status_ == Status::Closed; }
     std::string Connector::alias() const noexcept { return alias_; }
 
-    std::unique_ptr<IConnector> make_ch_connector(std::pmr::memory_resource* resource, connect_params params, std::string alias) {
+    std::unique_ptr<IConnector>
+    make_ch_connector(std::pmr::memory_resource* resource, connect_params params, std::string alias) {
         return std::make_unique<Connector>(resource, std::move(params), std::move(alias));
     }
 } // namespace ch

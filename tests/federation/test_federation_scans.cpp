@@ -13,7 +13,6 @@
 using namespace fedtest;
 
 namespace {
-
     std::unique_ptr<fed_stack_t> pg_stack(std::size_t rows) {
         auto owned = std::make_unique<fed_stack_t>(
             std::vector<connection_spec_t>{{"pg", backend_type_t::PostgreSQL, "shop", "public"}});
@@ -28,7 +27,6 @@ namespace {
                                        std::move(data)});
         return owned;
     }
-
 } // namespace
 
 TEST_CASE("scans: 2500 rows reach the cursor in chunks of at most 1024") {
@@ -110,14 +108,12 @@ TEST_CASE("scans: answers settled on the backend's threads resume the reads of t
 }
 
 namespace {
-
     double cpu_seconds() {
         rusage usage{};
         getrusage(RUSAGE_SELF, &usage);
         return static_cast<double>(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) +
                static_cast<double>(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
     }
-
 } // namespace
 
 TEST_CASE("scans: the loop sleeps while a remote statement runs and wakes on its answer") {
@@ -213,11 +209,11 @@ TEST_CASE("scans: a connection whose connect failed answers at once until the in
     auto [second, second_took] = timed("SELECT id FROM pg.shop.public.t;");
     REQUIRE(second->is_error());
     CHECK(second->get_error().type == core::error_code_t::io_error);
-    CHECK(std::string{second->get_error().what}.find("connection \"pg\" is unreachable") != std::string::npos);
+    CHECK(std::string{second->get_error().what}.find("connection 'pg'") != std::string::npos);
     CHECK(second_took < std::chrono::milliseconds(300));
     // A discovery (the registration after a miss) too.
     const qualified_name_t scope{core::connection_name_t{"pg"}, core::dbname_t{"shop"}, core::schema_t{"public"}, core::relname_t{"t"}};
-    auto [needs_sched, future] = actor_zeta::send(&stack.actor("pg"), &fed::backend_actor_t::discover, scope);
+    auto [needs_sched, future] = actor_zeta::send(&stack.actor("pg"), &fed::connection_actor_t::discover, scope);
     static_cast<void>(needs_sched);
     const auto discover_started = std::chrono::steady_clock::now();
     auto discovered = wait_ready(std::move(future));

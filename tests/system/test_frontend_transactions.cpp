@@ -1105,7 +1105,7 @@ TEST_CASE("wire disconnect: a client that drops its socket mid-statement leaves 
 
 // A statement waiting for its connection's backend agent holds no thread of
 // the wire server: the client whose block holds the agent is still read, its
-// quit closes the session (backend_actor_t::end_session frees the agent) and
+// quit closes the session (connection_actor_t::end_session frees the agent) and
 // the waiting statement is answered at once. One io thread and one agent: a
 // waiting statement that blocked the thread would leave the quit unread until
 // the checkout timeout (60 s) failed it — 16 clients of mysql-connector-python

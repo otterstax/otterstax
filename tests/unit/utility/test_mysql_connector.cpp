@@ -52,7 +52,6 @@
 using namespace std::chrono_literals;
 
 namespace {
-
     namespace asio = boost::asio;
     using tcp = asio::ip::tcp;
 
@@ -352,7 +351,6 @@ namespace {
     // now with other connects beside it.
     constexpr int STRESS_DRIVERS = 10;
     constexpr int STRESS_ITERATIONS = 1000; // per driver
-
 } // namespace
 
 TEST_CASE("mysql Connector: connects to the fake server and pings it") {
@@ -492,7 +490,7 @@ TEST_CASE("mysql Connector: cancel() aborts a statement the server never answers
     REQUIRE(server.wait_until([&server] { return server.swallowed() == 1; }));
     REQUIRE(running.wait_for(100ms) == std::future_status::timeout);
 
-    // From another thread, as the shutdown's backend_actor_t::cancel_agents does it.
+    // From another thread, as the shutdown's backend_pool_t::cancel_all does it.
     const auto started = std::chrono::steady_clock::now();
     connector->cancel();
     REQUIRE(running.wait_for(5s) == std::future_status::ready);

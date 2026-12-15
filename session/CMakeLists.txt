@@ -20,7 +20,7 @@ add_library(session
 # The session sends to the engine dispatcher (otterbrix_local's
 # engine_requests), the s3 manager, the file connector and the KafkaManager,
 # registers a missed table of a connection through catalog (registration,
-# ownership) and the backend actor of otterstax_federation, and reads plans
+# ownership) and the connection actor of otterstax_federation, and reads plans
 # through otterbrix_local (parser). The session factory stops the
 # runtime's sessions pool in its shutdown (runtime_t::stop_sessions).
 target_link_libraries(session PUBLIC

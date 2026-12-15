@@ -1205,3 +1205,51 @@ TEST_CASE("parse_connections: the refusal of the alias federation says what the 
     CHECK(mentions(err, "federation.public.remote_names"));
     CHECK(mentions(err, "federation.kafka"));
 }
+
+TEST_CASE("parse_connections: pool and driver timeout knobs parse and validate") {
+    const auto parsed = config::parse_connections(connections_node("connections:\n"
+                                                                   "  postgresql:\n"
+                                                                   "    - alias: pg\n"
+                                                                   "      host: h\n"
+                                                                   "      username: u\n"
+                                                                   "      database: d\n"
+                                                                   "      pool_size: 8\n"
+                                                                   "      min_pool_size: 2\n"
+                                                                   "      idle_timeout_ms: 45000\n"
+                                                                   "      check_after_idle_ms: 15000\n"
+                                                                   "      checkout_timeout_ms: 20000\n"
+                                                                   "      connect_timeout_ms: 5000\n"
+                                                                   "      statement_timeout_ms: 30000\n"
+                                                                   "      connect_backoff_ms: 3000\n"),
+                                                  resource());
+    REQUIRE_FALSE(parsed.has_error());
+    REQUIRE(parsed.value().postgresql.size() == 1);
+    const auto& pg = parsed.value().postgresql.front();
+    CHECK(pg.pool_size == 8);
+    CHECK(pg.min_pool_size == 2);
+    CHECK(pg.effective_min_pool_size() == 2);
+    CHECK(pg.idle_timeout_ms == 45000);
+    CHECK(pg.check_after_idle_ms == 15000);
+    CHECK(pg.checkout_timeout_ms == 20000);
+    CHECK(pg.connect_timeout_ms == 5000);
+    CHECK(pg.statement_timeout_ms == 30000);
+    CHECK(pg.connect_backoff_ms == 3000);
+
+    // min_pool_size > pool_size is rejected
+    auto err_min = parse_error(connections_node("connections:\n  mysql:\n    - { alias: my, host: h, username: u, "
+                                                "database: d, pool_size: 2, min_pool_size: 3 }\n"));
+    CHECK(err_min.type == core::error_code_t::invalid_parameter);
+    CHECK(mentions(err_min, "min_pool_size"));
+
+    // checkout_timeout_ms < 1 is rejected
+    auto err_chk = parse_error(connections_node("connections:\n  clickhouse:\n    - { alias: ch, host: h, username: u, "
+                                                "database: d, checkout_timeout_ms: 0 }\n"));
+    CHECK(err_chk.type == core::error_code_t::invalid_parameter);
+    CHECK(mentions(err_chk, "checkout_timeout_ms"));
+
+    // negative statement_timeout_ms is rejected
+    auto err_stmt = parse_error(connections_node("connections:\n  postgresql:\n    - { alias: pg, host: h, username: "
+                                                 "u, database: d, statement_timeout_ms: -1 }\n"));
+    CHECK(err_stmt.type == core::error_code_t::invalid_parameter);
+    CHECK(mentions(err_stmt, "statement_timeout_ms"));
+}

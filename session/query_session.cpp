@@ -117,7 +117,7 @@ namespace otterstax::session {
                 return core::error_t(
                     core::error_code_t::invalid_parameter,
                     std::pmr::string{
-                        ("session services: connection '" + connection.name + "' has no backend actor").c_str(),
+                        ("session services: connection '" + connection.name + "' has no connection actor").c_str(),
                         resource});
             }
         }
@@ -198,16 +198,16 @@ namespace otterstax::session {
 
     void query_session_t::close() noexcept {
         OTX_ZONE_N("query_session::close");
-        // Every backend actor ends what the connection holds of it at once: its statements waiting
+        // Every connection actor ends what the connection holds of it at once: its statements waiting
         // for a backend connection leave the queue, its transaction rolls back on the agent it holds
-        // and frees it (backend_actor_t::end_session). Not left to the engine's ROLLBACK below: that
+        // and frees it (connection_actor_t::end_session). Not left to the engine's ROLLBACK below: that
         // is a statement for one of the engine's executors, each running one statement at a time, and
         // all of them may be running statements of other blocks that wait for the very agent this
         // connection's block holds. Not awaited.
         for (const auto& connection : services_.connections) {
             try {
                 [[maybe_unused]] auto [needs_sched, future] =
-                    actor_zeta::send(connection.actor, &federation::backend_actor_t::end_session, engine_session_);
+                    actor_zeta::send(connection.actor, &federation::connection_actor_t::end_session, engine_session_);
             } catch (const std::exception& e) {
                 log_->error("query_session: cannot end the session on connection {} ({}); its transaction there "
                             "ends with the engine's ROLLBACK",
@@ -1014,10 +1014,10 @@ namespace otterstax::session {
         // Each target on its own: one a backend does not have leaves the others registered.
         registration_outcome_t outcome;
         for (auto& [connection, scope] : targets) {
-            // The connection's backend actor discovers the table on one of its agents; this
+            // The connection actor discovers the table on one of its agents; this
             // session's thread does not wait for the backend (the session awaits the answer).
             auto [needs_sched, discovered] =
-                actor_zeta::send(connection.actor, &federation::backend_actor_t::discover, scope);
+                actor_zeta::send(connection.actor, &federation::connection_actor_t::discover, scope);
             static_cast<void>(needs_sched); // the actor's own loop runs it
             auto reply = co_await std::move(discovered);
             std::vector<logical_plan::execution_plan_t> plans;

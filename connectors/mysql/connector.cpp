@@ -74,15 +74,13 @@ namespace mysql {
             // The signal belongs to the strand: the emission is posted there, after the store above,
             // so a statement either sees `requested` before its next operation or is in one whose
             // slot the emission reaches.
-            asio::post(strand_,
-                       [state = cancel_] { state->signal.emit(asio::cancellation_type::terminal); });
+            asio::post(strand_, [state = cancel_] { state->signal.emit(asio::cancellation_type::terminal); });
         } catch (...) {
             // Posting allocates; without the emission the statement still stops at its next check.
         }
     }
 
     asio::awaitable<core::error_t> Connector::asyncConnect_(bm::diagnostics& diag) {
-        constexpr std::chrono::seconds connect_timeout{10};
         boost::system::error_code ec;
         if (cancel_->requested.load(std::memory_order_acquire)) {
             co_return cancelled_error();
@@ -93,9 +91,29 @@ namespace mysql {
         co_await conn_.async_connect(
             params_,
             diag,
-            asio::cancel_after(connect_timeout,
-                               asio::bind_cancellation_slot(cancel_->signal.slot(),
-                                                            asio::redirect_error(asio::use_awaitable, ec))));
+            asio::cancel_after(
+                connect_timeout_,
+                asio::bind_cancellation_slot(cancel_->signal.slot(), asio::redirect_error(asio::use_awaitable, ec))));
+        if (cancel_->requested.load(std::memory_order_acquire)) {
+            co_return cancelled_error();
+        }
+        if (ec) {
+            co_return connection_error(ec.message());
+        }
+        connection_id_.reset();
+        co_return core::error_t::no_error();
+    }
+
+    asio::awaitable<core::error_t> Connector::asyncPing_(bm::diagnostics& diag) {
+        boost::system::error_code ec;
+        if (cancel_->requested.load(std::memory_order_acquire)) {
+            co_return cancelled_error();
+        }
+        co_await conn_.async_ping(
+            diag,
+            asio::cancel_after(
+                connect_timeout_,
+                asio::bind_cancellation_slot(cancel_->signal.slot(), asio::redirect_error(asio::use_awaitable, ec))));
         if (cancel_->requested.load(std::memory_order_acquire)) {
             co_return cancelled_error();
         }
@@ -103,6 +121,56 @@ namespace mysql {
             co_return connection_error(ec.message());
         }
         co_return core::error_t::no_error();
+    }
+
+    void Connector::reset_connection_on_strand() noexcept {
+        status_ = Status::Disconnected;
+        connection_id_.reset();
+        try {
+            conn_ = bm::any_connection{strand_};
+            conn_.set_meta_mode(bm::metadata_mode::full);
+        } catch (...) {
+        }
+    }
+
+    void Connector::cancel_on_server_best_effort() noexcept {
+        if (!connection_id_.has_value()) {
+            return;
+        }
+        const std::uint64_t id = *connection_id_;
+        try {
+            asio::io_context kill_io;
+            bm::any_connection kill_conn{kill_io};
+            auto kill_coro = [&]() -> asio::awaitable<void> {
+                boost::system::error_code ec;
+                bm::diagnostics diag;
+                co_await kill_conn.async_connect(
+                    params_,
+                    diag,
+                    asio::cancel_after(connect_timeout_, asio::redirect_error(asio::use_awaitable, ec)));
+                if (ec) {
+                    log_->warn("Alias: {} KILL QUERY {} connect failed: {}", alias_, id, ec.message());
+                    co_return;
+                }
+                bm::results res;
+                co_await kill_conn.async_execute(
+                    "KILL QUERY " + std::to_string(id),
+                    res,
+                    diag,
+                    asio::cancel_after(connect_timeout_, asio::redirect_error(asio::use_awaitable, ec)));
+                if (ec) {
+                    log_->warn("Alias: {} KILL QUERY {} failed: {}", alias_, id, ec.message());
+                }
+                co_await kill_conn.async_close(
+                    diag,
+                    asio::cancel_after(connect_timeout_, asio::redirect_error(asio::use_awaitable, ec)));
+            };
+            asio::co_spawn(kill_io, kill_coro(), asio::detached);
+            kill_io.run();
+        } catch (const std::exception& e) {
+            log_->warn("Alias: {} KILL QUERY {} exception: {}", alias_, id, e.what());
+        } catch (...) {
+        }
     }
 
     core::error_t Connector::connectWithTimeout(bm::diagnostics& diag) {
@@ -158,12 +226,19 @@ namespace mysql {
         OTX_ZONE_N("mysql::Connector::isConnected");
         if (status_ != Status::Connected)
             return false;
-        boost::system::error_code ec;
         boost::mysql::diagnostics diag;
-        conn_.ping(ec, diag);
-        if (ec) {
-            status_ = Status::Disconnected;
-            log_->debug("Alias: {} Ping failed: {}", alias_, ec.message());
+        auto& io = strand_.get_inner_executor().context();
+        auto outcome = otterstax::spawn_marshaled<otterstax::asio_error_t>(strand_, asyncPing_(diag), resource_);
+        while (outcome.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            if (io.stopped()) {
+                io.restart();
+            }
+            io.run_one_for(std::chrono::milliseconds(10));
+        }
+        auto err = outcome.get();
+        if (err.contains_error()) {
+            reset_connection_on_strand();
+            log_->debug("Alias: {} Ping failed: {}", alias_, err.what.c_str());
             return false;
         }
         return true;
@@ -213,8 +288,10 @@ namespace mysql {
 
     bool Connector::isClosed() const noexcept { return status_ == Status::Closed; }
     std::string Connector::alias() const noexcept { return alias_; }
-    std::unique_ptr<IConnector>
-    make_mysql_connector(std::pmr::memory_resource* resource, asio::io_context& io_ctx, bm::connect_params params, std::string alias) {
+    std::unique_ptr<IConnector> make_mysql_connector(std::pmr::memory_resource* resource,
+                                                     asio::io_context& io_ctx,
+                                                     bm::connect_params params,
+                                                     std::string alias) {
         return std::make_unique<Connector>(resource, io_ctx, std::move(params), std::move(alias));
     }
 } // namespace mysql

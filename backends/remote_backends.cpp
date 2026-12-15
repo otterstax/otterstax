@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <map>
 #include <optional>
 #include <string>
 #include <thread>
@@ -33,24 +34,24 @@ namespace otterstax::backends {
         }
 
         core::error_t invalid(std::pmr::memory_resource* resource,
-                              const char* kind,
+                              backend_type_t kind,
                               const std::string& alias,
                               const std::string& what) {
-            return core::error_t(
-                core::error_code_t::invalid_parameter,
-                std::pmr::string{("Invalid " + std::string{kind} + " connection '" + alias + "': " + what).c_str(),
-                                 resource});
+            return core::error_t(core::error_code_t::invalid_parameter,
+                                 std::pmr::string{("Invalid " + std::string{backend_type_name(kind)} + " connection '" +
+                                                   alias + "': " + what)
+                                                      .c_str(),
+                                                  resource});
         }
 
-        // The port of a descriptor: 0 for none (the driver's default), else a decimal integer in
-        // 1..65535 (the rule of the config reader, checked again because a descriptor may come from
-        // code), else invalid_parameter naming the connection.
+        // The normalized port of a descriptor: dialect default when omitted, else a decimal
+        // integer in 1..65535 (checked again because a descriptor may come from code).
         core::result_wrapper_t<std::uint16_t> port_of(std::pmr::memory_resource* resource,
-                                                      const char* kind,
+                                                      backend_type_t kind,
                                                       const std::string& alias,
                                                       const std::string& port) {
             if (port.empty()) {
-                return std::uint16_t{0};
+                return default_port(kind);
             }
             auto parsed = otterstax::parse_port(port, resource);
             if (parsed.has_error()) {
@@ -59,9 +60,9 @@ namespace otterstax::backends {
             return parsed.value();
         }
 
-        // A descriptor the connector can never accept: a malformed port or a pool_size below 1.
+        // A descriptor the connector can never accept: a malformed port or an out-of-range knob.
         template<typename Descriptor>
-        core::error_t descriptor_error(std::pmr::memory_resource* resource, const char* kind, const Descriptor& c) {
+        core::error_t descriptor_error(std::pmr::memory_resource* resource, backend_type_t kind, const Descriptor& c) {
             if (auto port = port_of(resource, kind, c.alias, c.port); port.has_error()) {
                 return port.error();
             }
@@ -70,6 +71,31 @@ namespace otterstax::backends {
                                kind,
                                c.alias,
                                "pool_size must be at least 1 (got " + std::to_string(c.pool_size) + ")");
+            }
+            if (c.min_pool_size != -1 && (c.min_pool_size < 0 || c.min_pool_size > c.pool_size)) {
+                return invalid(resource,
+                               kind,
+                               c.alias,
+                               "min_pool_size must be between 0 and pool_size (" + std::to_string(c.pool_size) +
+                                   "), got " + std::to_string(c.min_pool_size));
+            }
+            if (c.idle_timeout_ms < 0) {
+                return invalid(resource, kind, c.alias, "idle_timeout_ms must be >= 0");
+            }
+            if (c.check_after_idle_ms < 0) {
+                return invalid(resource, kind, c.alias, "check_after_idle_ms must be >= 0");
+            }
+            if (c.checkout_timeout_ms < 1) {
+                return invalid(resource, kind, c.alias, "checkout_timeout_ms must be >= 1");
+            }
+            if (c.connect_timeout_ms < 1) {
+                return invalid(resource, kind, c.alias, "connect_timeout_ms must be >= 1");
+            }
+            if (c.statement_timeout_ms < 0) {
+                return invalid(resource, kind, c.alias, "statement_timeout_ms must be >= 0");
+            }
+            if (c.connect_backoff_ms < 0) {
+                return invalid(resource, kind, c.alias, "connect_backoff_ms must be >= 0");
             }
             return core::error_t::no_error();
         }
@@ -80,16 +106,16 @@ namespace otterstax::backends {
                     federation::backend_agent_t& agent,
                     const config::MysqlConnectionDesc& c) {
             boost::mysql::connect_params params;
-            const auto port = port_of(resource, "MySQL", c.alias, c.port).value(); // checked before
-            if (port != 0) {
-                params.server_address.emplace_host_and_port(c.host, port);
-            } else {
-                params.server_address.emplace_host_and_port(c.host);
-            }
+            const auto port = port_of(resource, backend_type_t::MySQL, c.alias, c.port).value(); // checked before
+            params.server_address.emplace_host_and_port(c.host, port);
             params.username = c.username;
             params.password = c.password;
             params.database = c.database;
-            agent.attach(factories.mysql(resource, agent.io(), std::move(params), c.alias));
+            auto connector = factories.mysql(resource, agent.io(), std::move(params), c.alias);
+            connector->set_connect_timeout(std::chrono::milliseconds{c.connect_timeout_ms});
+            connector->set_statement_timeout(std::chrono::milliseconds{c.statement_timeout_ms});
+            agent.attach(std::move(connector));
+            agent.set_check_after_idle(std::chrono::milliseconds{c.check_after_idle_ms});
         }
 
         void attach(std::pmr::memory_resource* resource,
@@ -98,15 +124,20 @@ namespace otterstax::backends {
                     const config::PgConnectionDesc& c) {
             pg::connect_params params;
             params.host = c.host;
-            if (const auto port = port_of(resource, "PostgreSQL", c.alias, c.port).value(); port != 0) {
-                params.port = port;
-            }
+            params.port = port_of(resource, backend_type_t::PostgreSQL, c.alias, c.port).value();
             params.username = c.username;
             params.password = c.password;
             params.database = c.database;
             params.schema = c.schema.empty() ? "public" : c.schema;
             params.table = c.table;
-            agent.attach(factories.postgres(resource, std::move(params), c.alias));
+            const auto connect_secs =
+                std::chrono::ceil<std::chrono::seconds>(std::chrono::milliseconds{c.connect_timeout_ms}).count();
+            params.connect_timeout_s = static_cast<std::uint32_t>(std::max<std::int64_t>(1, connect_secs));
+            auto connector = factories.postgres(resource, std::move(params), c.alias);
+            connector->set_connect_timeout(std::chrono::milliseconds{c.connect_timeout_ms});
+            connector->set_statement_timeout(std::chrono::milliseconds{c.statement_timeout_ms});
+            agent.attach(std::move(connector));
+            agent.set_check_after_idle(std::chrono::milliseconds{c.check_after_idle_ms});
         }
 
         void attach(std::pmr::memory_resource* resource,
@@ -115,19 +146,32 @@ namespace otterstax::backends {
                     const config::ChConnectionDesc& c) {
             ch::connect_params params;
             params.host = c.host;
-            if (const auto port = port_of(resource, "ClickHouse", c.alias, c.port).value(); port != 0) {
-                params.port = port;
-            }
+            params.port = port_of(resource, backend_type_t::ClickHouse, c.alias, c.port).value();
             params.username = c.username;
             params.password = c.password;
             params.database = c.database;
             params.table = c.table;
-            agent.attach(factories.clickhouse(resource, std::move(params), c.alias));
+            auto connector = factories.clickhouse(resource, std::move(params), c.alias);
+            connector->set_connect_timeout(std::chrono::milliseconds{c.connect_timeout_ms});
+            connector->set_statement_timeout(std::chrono::milliseconds{c.statement_timeout_ms});
+            agent.attach(std::move(connector));
+            agent.set_check_after_idle(std::chrono::milliseconds{c.check_after_idle_ms});
         }
 
         std::string schema_of(const config::MysqlConnectionDesc&) { return {}; }
         std::string schema_of(const config::PgConnectionDesc& c) { return c.schema; }
         std::string schema_of(const config::ChConnectionDesc&) { return {}; }
+
+        template<typename Fn>
+        core::error_t for_each_backend(const config::ConnectionsConfig& connections, Fn&& fn) {
+            if (auto err = fn(backend_type_t::MySQL, connections.mysql); err.contains_error()) {
+                return err;
+            }
+            if (auto err = fn(backend_type_t::PostgreSQL, connections.postgresql); err.contains_error()) {
+                return err;
+            }
+            return fn(backend_type_t::ClickHouse, connections.clickhouse);
+        }
     } // namespace
 
     std::size_t backends_threads(std::size_t configured, const config::ConnectionsConfig& connections) {
@@ -160,13 +204,13 @@ namespace otterstax::backends {
         OTX_ZONE_N("remote_backends_t::~remote_backends_t");
         // The engine is gone: no statement reaches an actor any more. The running statements are
         // aborted, the pool joins its threads (no agent job runs or waits after that: an actor-zeta
-        // actor is destroyed only off a pool that runs it), then the actors and their
-        // agents go.
-        for (auto& actor : actors_) {
-            actor->cancel_agents();
+        // actor is destroyed only off a pool that runs it), then each group destroys its actors and,
+        // last, its pool (backend_group_t's declaration order).
+        for (auto& group : groups_) {
+            group->pool_.cancel_all();
         }
         options_.runtime->stop_backends();
-        actors_.clear();
+        groups_.clear();
     }
 
     core::error_t remote_backends_t::open(const config::ConnectionsConfig& connections,
@@ -176,22 +220,71 @@ namespace otterstax::backends {
 
         // The configuration is checked before any connection is opened: a descriptor the
         // connector can never accept is the one error that aborts startup.
-        auto check = [this, &log](const char* kind, const auto& entries) -> core::error_t {
-            for (const auto& c : entries) {
-                if (auto error = descriptor_error(resource_, kind, c); error.contains_error()) {
-                    log->error("{}", error.what.c_str());
-                    return error;
-                }
-            }
-            return core::error_t::no_error();
+        if (auto error = for_each_backend(connections,
+                                          [this, &log](backend_type_t kind, const auto& entries) -> core::error_t {
+                                              for (const auto& c : entries) {
+                                                  if (auto err = descriptor_error(resource_, kind, c);
+                                                      err.contains_error()) {
+                                                      log->error("{}", err.what.c_str());
+                                                      return err;
+                                                  }
+                                              }
+                                              return core::error_t::no_error();
+                                          });
+            error.contains_error()) {
+            return error;
+        }
+
+        // Two aliases targeting the same physical backend (same backend_key_t after port
+        // normalization) must share credentials and pool-level knobs; check before opening any
+        // connection so a typo fails startup immediately without burning connection retries.
+        struct shared_settings_t {
+            std::string alias;
+            std::string password;
+            std::int32_t idle_timeout_ms;
+            std::int32_t check_after_idle_ms;
+            std::int32_t connect_backoff_ms;
         };
-        if (auto error = check("MySQL", connections.mysql); error.contains_error()) {
-            return error;
-        }
-        if (auto error = check("PostgreSQL", connections.postgresql); error.contains_error()) {
-            return error;
-        }
-        if (auto error = check("ClickHouse", connections.clickhouse); error.contains_error()) {
+        std::map<federation::backend_key_t, shared_settings_t> seen_by_key;
+        if (auto error = for_each_backend(
+                connections,
+                [this, &log, &seen_by_key](backend_type_t kind, const auto& entries) -> core::error_t {
+                    for (const auto& c : entries) {
+                        const auto port = port_of(resource_, kind, c.alias, c.port).value(); // checked above
+                        const federation::backend_key_t key{kind, c.host, std::to_string(port), c.username, c.database};
+                        auto [it, inserted] = seen_by_key.try_emplace(key,
+                                                                      shared_settings_t{c.alias,
+                                                                                        c.password,
+                                                                                        c.idle_timeout_ms,
+                                                                                        c.check_after_idle_ms,
+                                                                                        c.connect_backoff_ms});
+                        if (inserted) {
+                            continue;
+                        }
+                        const auto& seen = it->second;
+                        if (seen.password != c.password) {
+                            const std::string what = "Invalid connection '" + c.alias +
+                                                     "': it targets the same backend as connection '" + seen.alias +
+                                                     "' but with a different password";
+                            log->error("{}", what);
+                            return core::error_t(core::error_code_t::invalid_parameter,
+                                                 std::pmr::string{what.c_str(), resource_});
+                        }
+                        if (seen.idle_timeout_ms != c.idle_timeout_ms ||
+                            seen.check_after_idle_ms != c.check_after_idle_ms ||
+                            seen.connect_backoff_ms != c.connect_backoff_ms) {
+                            const std::string what = "Invalid connection '" + c.alias +
+                                                     "': it targets the same backend as connection '" + seen.alias +
+                                                     "' but with different pool settings (idle_timeout_ms / "
+                                                     "check_after_idle_ms / connect_backoff_ms)";
+                            log->error("{}", what);
+                            return core::error_t(core::error_code_t::invalid_parameter,
+                                                 std::pmr::string{what.c_str(), resource_});
+                        }
+                    }
+                    return core::error_t::no_error();
+                });
+            error.contains_error()) {
             return error;
         }
 
@@ -199,13 +292,51 @@ namespace otterstax::backends {
         // opening one retries per service.connection_retry.
         const auto retry_delay = std::chrono::milliseconds(std::max(0, retry.delay_ms));
         auto sleep_for = [](std::chrono::milliseconds delay) { std::this_thread::sleep_for(delay); };
-        auto* pool = options_.runtime->backends_scheduler();
+        auto* scheduler = options_.runtime->backends_scheduler();
 
-        auto open_connection = [&](const char* kind_text, backend_type_t kind, const auto& c) -> core::error_t {
+        // One configured connection while the module opens: its agents and discovery wait here
+        // until every pool is frozen; only then are the actors spawned.
+        struct opened_t {
+            explicit opened_t(std::pmr::memory_resource* resource)
+                : tables(resource) {}
+            std::string alias;
+            federation::backend_key_t key;
+            std::string schema;
+            std::string table;
+            std::vector<federation::backend_agent_ptr> agents;
+            federation::discovered_tables_t tables;
+            bool reached{false};
+            bool unusable{false};
+            std::int32_t checkout_timeout_ms{config::default_checkout_timeout_ms};
+            std::int32_t connect_backoff_ms{config::default_connect_backoff_ms};
+            std::int32_t idle_timeout_ms{config::default_idle_timeout_ms};
+            std::size_t min_pool_size{0};
+            backend_group_t* group{nullptr};
+        };
+
+        std::vector<opened_t> opened_connections;
+        opened_connections.reserve(connections.mysql.size() + connections.postgresql.size() +
+                                   connections.clickhouse.size());
+
+        auto open_connection = [&](backend_type_t kind, const auto& c) -> core::error_t {
+            opened_t entry{resource_};
+            entry.alias = c.alias;
+            const auto port = port_of(resource_, kind, c.alias, c.port).value(); // checked before
+            entry.key = federation::backend_key_t{kind, c.host, std::to_string(port), c.username, c.database};
+            entry.schema = schema_of(c);
+            entry.table = c.table;
+            entry.checkout_timeout_ms = c.checkout_timeout_ms;
+            entry.connect_backoff_ms = c.connect_backoff_ms;
+            entry.idle_timeout_ms = c.idle_timeout_ms;
+            entry.min_pool_size = static_cast<std::size_t>(c.effective_min_pool_size());
+            // The agents' label is the backend, not the alias: an agent of a shared pool serves
+            // several connections and must not name any of them.
+            const std::string backend_label = entry.key.label();
+
             auto make_agents = [&] {
                 std::vector<federation::backend_agent_ptr> agents;
                 for (int i = 0; i < c.pool_size; ++i) {
-                    agents.push_back(actor_zeta::spawn<federation::backend_agent_t>(resource_, c.alias));
+                    agents.push_back(actor_zeta::spawn<federation::backend_agent_t>(resource_, backend_label));
                     attach(resource_, options_.connectors, *agents.back(), c);
                 }
                 return agents;
@@ -217,32 +348,37 @@ namespace otterstax::backends {
                                          core::dbname_t{whole_server ? std::string{} : c.database},
                                          core::schema_t{schema_of(c)},
                                          core::relname_t{c.table}};
-            std::vector<federation::backend_agent_ptr> agents;
-            federation::discovered_tables_t tables{resource_};
             // The server answered that it cannot be written to (an agent's session_refused(): its
             // session's sql_mode holds NO_BACKSLASH_ESCAPES): the same answer comes on every attempt.
             bool unusable = false;
             // One attempt: open every connection of the pool, then discover the tables on the
             // first one, on this thread (the agents serve nobody yet).
-            const bool opened = open_with_retry(
+            const bool reached = open_with_retry(
                 log,
-                kind_text,
+                backend_type_name(kind),
                 c.alias,
                 retry.max_attempts,
                 retry_delay,
                 [&]() -> std::optional<open_failure_t> {
-                    agents = make_agents();
-                    for (auto& agent : agents) {
-                        if (auto failed = agent->connect(); failed.contains_error()) {
-                            unusable = agent->session_refused();
+                    entry.agents = make_agents();
+                    // Open at least 1 agent for startup discovery, plus up to effective_min_pool_size().
+                    // Remaining slots stay lazy until demand grows.
+                    const std::size_t eager =
+                        std::min<std::size_t>(entry.agents.size(), std::max<std::size_t>(1, entry.min_pool_size));
+                    for (std::size_t i = 0; i < eager; ++i) {
+                        if (auto failed = entry.agents[i]->connect(); failed.contains_error()) {
+                            unusable = entry.agents[i]->session_refused();
                             return open_failure_t{
                                 unusable ? open_failure_kind_t::unusable : open_failure_kind_t::unreachable,
                                 core::error_t(failed.type, std::pmr::string{failed.what.c_str(), resource_})};
                         }
                     }
-                    auto reply = agents.front()->discover_now(scope);
+                    for (std::size_t i = eager; i < entry.agents.size(); ++i) {
+                        entry.agents[i]->mark_lazy();
+                    }
+                    auto reply = entry.agents.front()->discover_now(scope);
                     if (reply.has_error()) {
-                        unusable = agents.front()->session_refused();
+                        unusable = entry.agents.front()->session_refused();
                         return open_failure_t{
                             unusable ? open_failure_kind_t::unusable : open_failure_kind_t::unreachable,
                             core::error_t(reply.error().type,
@@ -250,61 +386,112 @@ namespace otterstax::backends {
                                               ("schema discovery: " + std::string{reply.error().what.c_str()}).c_str(),
                                               resource_})};
                     }
-                    tables = std::move(reply.value());
+                    entry.tables = std::move(reply.value());
                     return std::nullopt;
                 },
                 sleep_for);
-            if (unusable) {
+            entry.unusable = unusable;
+            entry.reached = reached;
+            if (!unusable && !reached) {
+                // Kept in the map with agents that connect on their first statement: a statement of
+                // the connection fails there while the backend stays away.
+                entry.agents = make_agents();
+                for (auto& agent : entry.agents) {
+                    agent->mark_lazy();
+                }
+            }
+            opened_connections.push_back(std::move(entry));
+            return core::error_t::no_error();
+        };
+
+        if (auto failed = for_each_backend(connections,
+                                           [&](backend_type_t kind, const auto& entries) -> core::error_t {
+                                               for (const auto& c : entries) {
+                                                   if (auto err = open_connection(kind, c); err.contains_error()) {
+                                                       return err;
+                                                   }
+                                               }
+                                               return core::error_t::no_error();
+                                           });
+            failed.contains_error()) {
+            return failed;
+        }
+
+        // Phase 1: freeze one pool per physical backend before any actor serves. Passwords and
+        // shared pool settings for matching keys were already verified above.
+        std::map<federation::backend_key_t, backend_group_t*> group_by_key;
+        for (auto& entry : opened_connections) {
+            if (entry.unusable) {
+                continue;
+            }
+            auto& group = group_by_key[entry.key];
+            if (group == nullptr) {
+                auto owned = std::make_unique<backend_group_t>(resource_, entry.key, scheduler);
+                owned->pool_.set_unreachable_interval(std::chrono::milliseconds{entry.connect_backoff_ms});
+                owned->pool_.set_idle_timeout(std::chrono::milliseconds{entry.idle_timeout_ms});
+                group = owned.get();
+                groups_.push_back(std::move(owned));
+            }
+            group->pool_.add_agents(std::move(entry.agents), entry.min_pool_size);
+            group->aliases_.push_back(entry.alias);
+            entry.group = group;
+        }
+        for (const auto& group : groups_) {
+            if (group->aliases_.size() < 2) {
+                continue;
+            }
+            std::string names;
+            for (const auto& alias : group->aliases_) {
+                names += names.empty() ? "" : ", ";
+                names += "\"" + alias + "\"";
+            }
+            log->info("connections {} share {}; pool size {}", names, group->pool_.key().label(), group->pool_.size());
+        }
+
+        // Phase 2: the actors, over pools no longer changing.
+        for (auto& entry : opened_connections) {
+            if (entry.unusable) {
                 // Left out: no actor and no address in the engine's map (a statement naming the
                 // connection is refused there, `undefined_object`), not among the sessions'
                 // connections; kept in discovered() undiscovered, so the registration keeps its
                 // catalog rows as they are.
-                discovered_.push_back(catalog::connection_discovery_t{
-                    catalog::configured_connection_t{c.alias, kind, c.database, schema_of(c), c.table, nullptr},
-                    false,
-                    federation::discovered_tables_t{resource_}});
-                return core::error_t::no_error();
+                discovered_.push_back(
+                    catalog::connection_discovery_t{catalog::configured_connection_t{entry.alias,
+                                                                                     entry.key.dialect,
+                                                                                     entry.key.database,
+                                                                                     entry.schema,
+                                                                                     entry.table,
+                                                                                     nullptr},
+                                                    false,
+                                                    federation::discovered_tables_t{resource_}});
+                continue;
             }
-            if (!opened) {
-                // Kept in the map with agents that connect on their first statement: a statement of
-                // the connection fails there while the backend stays away.
-                agents = make_agents();
-            }
-            auto actor = actor_zeta::spawn<federation::backend_actor_t>(resource_,
-                                                                        federation::connection_t{c.alias, kind},
-                                                                        registration_session_,
-                                                                        std::move(agents),
-                                                                        pool);
+            auto actor = actor_zeta::spawn<federation::connection_actor_t>(
+                resource_,
+                federation::connection_t{entry.alias, entry.key.dialect},
+                registration_session_,
+                entry.group->pool_);
+            actor->set_checkout_timeout(std::chrono::milliseconds{entry.checkout_timeout_ms});
             if (actor->construction_error().contains_error()) {
                 return core::error_t(actor->construction_error().type,
                                      std::pmr::string{actor->construction_error().what, resource_});
             }
-            discovered_.push_back(catalog::connection_discovery_t{
-                catalog::configured_connection_t{c.alias, kind, c.database, schema_of(c), c.table, actor.get()},
-                opened,
-                std::move(tables)});
-            actors_.push_back(std::move(actor));
-            return core::error_t::no_error();
-        };
-
-        for (const auto& c : connections.mysql) {
-            if (auto failed = open_connection("MySQL", backend_type_t::MySQL, c); failed.contains_error()) {
-                return failed;
-            }
-        }
-        for (const auto& c : connections.postgresql) {
-            if (auto failed = open_connection("PostgreSQL", backend_type_t::PostgreSQL, c); failed.contains_error()) {
-                return failed;
-            }
-        }
-        for (const auto& c : connections.clickhouse) {
-            if (auto failed = open_connection("ClickHouse", backend_type_t::ClickHouse, c); failed.contains_error()) {
-                return failed;
-            }
+            auto* raw = actor.get();
+            entry.group->actors_.push_back(std::move(actor));
+            discovered_.push_back(catalog::connection_discovery_t{catalog::configured_connection_t{entry.alias,
+                                                                                                   entry.key.dialect,
+                                                                                                   entry.key.database,
+                                                                                                   entry.schema,
+                                                                                                   entry.table,
+                                                                                                   raw},
+                                                                  entry.reached,
+                                                                  std::move(entry.tables)});
         }
         addresses_.clear();
-        for (const auto& actor : actors_) {
-            addresses_.push_back(actor->backend_address());
+        for (const auto& discovery : discovered_) {
+            if (discovery.connection.actor != nullptr) {
+                addresses_.push_back(discovery.connection.actor->backend_address());
+            }
         }
         return core::error_t::no_error();
     }
@@ -320,7 +507,7 @@ namespace otterstax::backends {
         return out;
     }
 
-    federation::backend_actor_t* remote_backends_t::actor(std::string_view alias) const noexcept {
+    federation::connection_actor_t* remote_backends_t::actor(std::string_view alias) const noexcept {
         for (const auto& discovery : discovered_) {
             if (discovery.connection.name == alias) {
                 return discovery.connection.actor;

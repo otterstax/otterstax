@@ -44,7 +44,6 @@
 #include <vector>
 
 namespace mysql {
-
     namespace bm = boost::mysql;
     namespace asio = boost::asio;
     using asio::awaitable;
@@ -84,6 +83,10 @@ namespace mysql {
         // connection is unusable. Never blocks. The default does nothing: a connector that cannot
         // abort (a test stub) lets its statement finish.
         virtual void cancel() noexcept {}
+        virtual void set_connect_timeout(std::chrono::milliseconds) noexcept {}
+        virtual void set_statement_timeout(std::chrono::milliseconds) noexcept {}
+        virtual void set_connection_id(std::uint64_t) noexcept {}
+        virtual bool last_error_timed_out() const noexcept { return false; }
 
         virtual asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>>
         runQuery(std::string_view query,
@@ -111,11 +114,16 @@ namespace mysql {
         bool isClosed() const noexcept override;
         std::string alias() const noexcept override;
         void cancel() noexcept override;
+        void set_connect_timeout(std::chrono::milliseconds timeout) noexcept override { connect_timeout_ = timeout; }
+        void set_statement_timeout(std::chrono::milliseconds timeout) noexcept override {
+            statement_timeout_ = timeout;
+        }
+        void set_connection_id(std::uint64_t id) noexcept override { connection_id_ = id; }
+        bool last_error_timed_out() const noexcept override { return last_timed_out_; }
 
-        asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>>
-        runQuery(std::string_view query,
-                 otterstax::function_ref_t<std::unique_ptr<data_chunk_t>(const boost::mysql::results&)> handler)
-            override {
+        asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>> runQuery(
+            std::string_view query,
+            otterstax::function_ref_t<std::unique_ptr<data_chunk_t>(const boost::mysql::results&)> handler) override {
             return runQuery_(query, handler);
         }
         asio::awaitable<core::result_wrapper_t<int64_t>>
@@ -168,6 +176,9 @@ namespace mysql {
         // Tracy zone: the coroutine suspends at its co_await and resumes inside
         // connectWithTimeout's run_one_for (or on a test's pool thread).
         asio::awaitable<core::error_t> asyncConnect_(boost::mysql::diagnostics& diag);
+        asio::awaitable<core::error_t> asyncPing_(boost::mysql::diagnostics& diag);
+        void cancel_on_server_best_effort() noexcept;
+        void reset_connection_on_strand() noexcept;
 
         // The backend's verdict on a statement, classified (errors.hpp) and carrying
         // the server message so the frontend can show what the server said.
@@ -192,9 +203,9 @@ namespace mysql {
         // caller's coroutine, spawned on the io_context, awaits it. strand_, never
         // conn_.get_executor(): a reconnect replaces the stream that executor is read from.
         template<typename Callable>
-        requires std::invocable<Callable, const boost::mysql::results&>
-            asio::awaitable<otterstax::query_result_t<std::invoke_result_t<Callable, const boost::mysql::results&>>>
-            runQuery_(std::string_view query, Callable handler) {
+            requires std::invocable<Callable, const boost::mysql::results&>
+        asio::awaitable<otterstax::query_result_t<std::invoke_result_t<Callable, const boost::mysql::results&>>>
+        runQuery_(std::string_view query, Callable handler) {
             // optional: co_spawn's completion value must be default-constructible, and the outcome
             // (core::error_t inside) is not. It always holds a value once the statement returned.
             auto outcome = co_await asio::co_spawn(strand_,
@@ -204,11 +215,12 @@ namespace mysql {
         }
 
         template<typename Callable>
-        requires std::invocable<Callable, const boost::mysql::results&>
-            asio::awaitable<
-                std::optional<otterstax::query_result_t<std::invoke_result_t<Callable, const boost::mysql::results&>>>>
-            runOnStrand_(std::string query, Callable handler) {
+            requires std::invocable<Callable, const boost::mysql::results&>
+        asio::awaitable<
+            std::optional<otterstax::query_result_t<std::invoke_result_t<Callable, const boost::mysql::results&>>>>
+        runOnStrand_(std::string query, Callable handler) {
             using result_t = std::invoke_result_t<Callable, const boost::mysql::results&>;
+            last_timed_out_ = false;
             // No Tracy zone: this coroutine crosses io_context threads at every
             // co_await, so a zone opened here would be closed on another thread.
             if (status_ != Status::Connected) {
@@ -216,6 +228,22 @@ namespace mysql {
                 log_->error(err);
                 co_return connection_error(err);
             }
+            const bool bounded = statement_timeout_.count() > 0;
+            const auto deadline = std::chrono::steady_clock::now() + statement_timeout_;
+            auto remaining = [&]() -> std::chrono::milliseconds {
+                const auto left =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+                return left.count() > 0 ? left : std::chrono::milliseconds{0};
+            };
+            auto handle_timeout = [&]() -> core::error_t {
+                last_timed_out_ = true;
+                cancel_on_server_best_effort();
+                reset_connection_on_strand();
+                std::string err = "[Run query] Alias: " + alias_ + " statement timed out after " +
+                                  std::to_string(statement_timeout_.count()) + " ms";
+                log_->error(err);
+                return connection_error(err);
+            };
             // Every operation binds the cancel signal's slot; a terminal cancellation leaves the
             // connection unusable, which is why a cancelled connector refuses what follows.
             auto cancellable = [this](boost::system::error_code& ec) {
@@ -227,44 +255,53 @@ namespace mysql {
             if (cancel_->requested.load(std::memory_order_acquire)) {
                 co_return cancelled_error();
             }
-            co_await conn_.async_ping(diag, cancellable(ec));
-
-            if (cancel_->requested.load(std::memory_order_acquire)) {
-                co_return cancelled_error();
-            }
-            if (ec) {
-                std::string err = "[Run query] Connector with alias: " + alias_ + " ping failed: " + ec.message();
-                log_->error(err);
-                co_return connection_error(err);
-            }
 
             log_->debug("Alias: {} query: {}", alias_, query);
-            // Binary protocol, never COM_QUERY: the text protocol renders a FLOAT
-            // column with FLT_DIG significant digits (the stored 64647.5390625
-            // arrives as "64647.5"), so the rows would not be the values the
-            // backend holds. The statement is prepared, then executed and closed
-            // in one pipeline round trip; the close stage runs even when the
-            // execute stage fails, so no server-side handle outlives the query.
-            bm::statement statement = co_await conn_.async_prepare_statement(query, diag, cancellable(ec));
+            bm::statement statement;
+            if (bounded) {
+                const auto left = remaining();
+                if (left.count() == 0) {
+                    co_return handle_timeout();
+                }
+                statement =
+                    co_await conn_.async_prepare_statement(query, diag, asio::cancel_after(left, cancellable(ec)));
+            } else {
+                statement = co_await conn_.async_prepare_statement(query, diag, cancellable(ec));
+            }
             if (cancel_->requested.load(std::memory_order_acquire)) {
                 co_return cancelled_error();
             }
             if (ec) {
+                if (bounded && (ec == asio::error::operation_aborted || remaining().count() == 0)) {
+                    co_return handle_timeout();
+                }
                 co_return query_error(ec, diag, query);
             }
 
             bm::pipeline_request pipeline;
             pipeline.add_execute(statement).add_close_statement(statement);
             std::vector<bm::stage_response> stages;
-            co_await conn_.async_run_pipeline(pipeline, stages, diag, cancellable(ec));
+            if (bounded) {
+                const auto left = remaining();
+                if (left.count() == 0) {
+                    co_return handle_timeout();
+                }
+                co_await conn_.async_run_pipeline(pipeline, stages, diag, asio::cancel_after(left, cancellable(ec)));
+            } else {
+                co_await conn_.async_run_pipeline(pipeline, stages, diag, cancellable(ec));
+            }
             if (cancel_->requested.load(std::memory_order_acquire)) {
                 co_return cancelled_error();
             }
-            const bm::stage_response& executed = stages.front();
             if (ec) {
-                co_return query_error(ec, executed.error() ? executed.diag() : diag, query);
+                if (bounded && (ec == asio::error::operation_aborted || remaining().count() == 0)) {
+                    co_return handle_timeout();
+                }
+                const bm::stage_response* executed = stages.empty() ? nullptr : &stages.front();
+                co_return query_error(ec, (executed && executed->error()) ? executed->diag() : diag, query);
             }
 
+            const bm::stage_response& executed = stages.front();
             co_return otterstax::as_query_result<result_t>(handler(executed.as_results()));
         }
 
@@ -276,6 +313,10 @@ namespace mysql {
         bm::any_connection conn_;
         std::shared_ptr<cancel_state_t> cancel_{std::make_shared<cancel_state_t>()};
         bm::connect_params params_;
+        std::chrono::milliseconds connect_timeout_{10'000};
+        std::chrono::milliseconds statement_timeout_{90'000};
+        std::optional<std::uint64_t> connection_id_;
+        bool last_timed_out_{false};
         Status status_;
         std::mutex mutex_;
         std::string alias_;
@@ -291,7 +332,8 @@ namespace mysql {
                                                               std::string);
 
     // The real connector, as production builds it (remote_backends_t's default factory).
-    std::unique_ptr<IConnector>
-    make_mysql_connector(std::pmr::memory_resource* resource, asio::io_context& io_ctx, bm::connect_params params, std::string alias);
-
+    std::unique_ptr<IConnector> make_mysql_connector(std::pmr::memory_resource* resource,
+                                                     asio::io_context& io_ctx,
+                                                     bm::connect_params params,
+                                                     std::string alias);
 } // namespace mysql

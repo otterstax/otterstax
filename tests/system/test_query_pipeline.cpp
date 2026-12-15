@@ -2,7 +2,7 @@
 // Copyright 2025-2026  OtterStax
 //
 // The query pipeline end to end over the real modules: a query session on the
-// sessions pool, the backend actors and agents over mock connectors (their
+// sessions pool, the connection actors and agents over mock connectors (their
 // tables discovered at startup and registered in the engine's catalog), and a real engine
 // that reads the remote tables through the federation — each failure site's
 // error text, an empty and a multi-chunk result, a JOIN over two servers — plus
@@ -75,9 +75,10 @@ TEST_CASE("pipeline: a connector failure keeps the connector's message") {
                               mock_options(&mysql_mock_connector_factory_throw, &make_mock_parser));
     auto r = execute(owner.stack(), "SELECT 1 AS test");
     REQUIRE(r.has_error());
-    // The backend's error reaches the client through the engine, under the
-    // engine's execution prefix, its text whole.
-    REQUIRE(std::string{r.error().what.c_str()} == "Otterbrix execution failed: MockConnector: exception in runQuery");
+    // The backend's error reaches the client through the engine, under the engine's
+    // execution prefix and the agent's issuing-connection alias, its text whole.
+    REQUIRE(std::string{r.error().what.c_str()} ==
+            "Otterbrix execution failed: MySQL connection '1': MockConnector: exception in runQuery");
 }
 
 TEST_CASE("pipeline: an engine failure keeps the engine's code under the execution prefix") {

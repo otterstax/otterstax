@@ -19,7 +19,7 @@
 // What OtterStax keeps of a remote table beside otterbrix's catalog. otterbrix keeps the table itself
 // (pg_database.datconnection, pg_namespace, pg_class, pg_attribute: every name in lower case); the
 // host keeps the backend's own spelling of it in an ordinary table of its own, keyed by otterbrix's
-// oids, which the backend actor answers as host rows of every DDL step (backend_actor.hpp).
+// oids, which the connection actor answers as host rows of every DDL step (connection_actor.hpp).
 namespace otterstax::federation {
     // The local database of OtterStax's own tables (the Kafka objects' tables live there too).
     inline constexpr std::string_view metadata_database = "federation";

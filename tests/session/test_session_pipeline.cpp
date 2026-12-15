@@ -84,9 +84,10 @@ TEST_CASE("session: a connector failure keeps the connector's message") {
     mock_stack stack("/tmp/test_session_mock_connector_error", &mysql_mock_connector_factory_throw, &make_mock_parser);
     auto r = execute_on(stack, stack.open_session(), 1, kSql);
     REQUIRE(r.has_error());
-    // The backend's error reaches the client through the engine, under the
-    // engine's execution prefix, its text whole.
-    REQUIRE(std::string{r.error().what.c_str()} == "Otterbrix execution failed: MockConnector: exception in runQuery");
+    // The backend's error reaches the client through the engine, under the engine's
+    // execution prefix and the agent's issuing-connection alias, its text whole.
+    REQUIRE(std::string{r.error().what.c_str()} ==
+            "Otterbrix execution failed: MySQL connection '1': MockConnector: exception in runQuery");
 }
 
 TEST_CASE("session: an engine failure keeps the engine's code under the execution prefix") {

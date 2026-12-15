@@ -12,7 +12,7 @@ sources:
 | `integration/s3/` | `db::S3Manager` | S3 object loads / exports over the s3 connector and the file manager (below) |
 | `integration/kafka/` | `otterstax::kafka::KafkaManager` | librdkafka consumers / producers + Kafka SOURCE / STREAM objects (own library `kafka_runtime`; see `integration/kafka/CLAUDE.md`) |
 
-Remote SQL backends are not here: a remote table's statements are the federation's backend actor and
+Remote SQL backends are not here: a remote table's statements are the federation's connection actor and
 its agents (`otterbrix/federation/CLAUDE.md`) over the connectors (`connectors/CLAUDE.md`).
 `main.cpp` owns the S3 / file actors and Kafka (spawned after the engine, destroyed before it). The
 engine has no actor of OtterStax's own: every engine request is a free function of

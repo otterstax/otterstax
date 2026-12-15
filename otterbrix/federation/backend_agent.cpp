@@ -4,6 +4,7 @@
 #include "backend_agent.hpp"
 
 #include "catalog/discovery.hpp"
+#include "otterbrix/federation/connection_actor.hpp"
 #include "otterbrix/translators/error.hpp"
 #include "otterbrix/translators/input/ch_to_chunk.hpp"
 #include "otterbrix/translators/input/mysql_to_chunk.hpp"
@@ -26,18 +27,6 @@ namespace otterstax::federation {
     namespace {
         bool ends_transaction(transaction_step_t step) noexcept {
             return step == transaction_step_t::commit || step == transaction_step_t::rollback;
-        }
-
-        std::string kind_name(backend_type_t kind) {
-            switch (kind) {
-                case backend_type_t::MySQL:
-                    return "MySQL";
-                case backend_type_t::PostgreSQL:
-                    return "PostgreSQL";
-                case backend_type_t::ClickHouse:
-                    return "ClickHouse";
-            }
-            return "unknown";
         }
     } // namespace
 
@@ -150,10 +139,10 @@ namespace otterstax::federation {
         return ids;
     }
 
-    backend_agent_t::backend_agent_t(std::pmr::memory_resource* resource, std::string connection)
+    backend_agent_t::backend_agent_t(std::pmr::memory_resource* resource, std::string log_label)
         : actor_zeta::basic_actor<backend_agent_t>(resource)
         , resource_(resource)
-        , connection_(std::move(connection))
+        , log_label_(std::move(log_label))
         , log_(get_logger(logger_tag::BACKENDS)) {}
 
     backend_agent_t::~backend_agent_t() = default;
@@ -173,13 +162,9 @@ namespace otterstax::federation {
         connector_ = std::move(connector);
     }
 
-    void backend_agent_t::set_owner(void (*wake)(void*) noexcept, void* owner) noexcept {
-        wake_ = wake;
-        owner_ = owner;
-    }
-
     core::error_t backend_agent_t::connect() {
         OTX_ZONE_N("backend_agent::connect");
+        connecting_.store(true, std::memory_order_release);
         auto failed = std::visit(
             [this](auto& connector) -> core::error_t {
                 if constexpr (std::is_same_v<std::decay_t<decltype(connector)>, std::monostate>) {
@@ -190,14 +175,42 @@ namespace otterstax::federation {
             },
             connector_);
         if (failed.contains_error()) {
+            connecting_.store(false, std::memory_order_release);
+            open_.store(false, std::memory_order_release);
             return failed;
         }
-        return check_session();
+        auto checked = check_session();
+        connecting_.store(false, std::memory_order_release);
+        if (!checked.contains_error()) {
+            last_used_at_ = std::chrono::steady_clock::now();
+            open_.store(true, std::memory_order_release);
+        } else {
+            open_.store(false, std::memory_order_release);
+        }
+        return checked;
+    }
+
+    void backend_agent_t::close_idle() noexcept {
+        OTX_ZONE_N("backend_agent::close_idle");
+        open_.store(false, std::memory_order_release);
+        last_used_at_.reset();
+        reopen_ = true;
+        std::visit(
+            [](auto& connector) {
+                if constexpr (!std::is_same_v<std::decay_t<decltype(connector)>, std::monostate>) {
+                    try {
+                        connector->close();
+                    } catch (...) {
+                    }
+                }
+            },
+            connector_);
     }
 
     void backend_agent_t::cancel() noexcept {
         OTX_ZONE_N("backend_agent::cancel");
         cancelled_.store(true, std::memory_order_release);
+        open_.store(false, std::memory_order_release);
         std::visit(
             [](auto& connector) {
                 if constexpr (!std::is_same_v<std::decay_t<decltype(connector)>, std::monostate>) {
@@ -208,7 +221,9 @@ namespace otterstax::federation {
     }
 
     core::error_t backend_agent_t::error(core::error_code_t code, const std::string& what) const {
-        return tsl::make_error(resource_, code, kind_name(kind_) + " connection '" + connection_ + "': " + what);
+        // Backend-level, no alias: the connection actor names its own alias on top. The agent does
+        // not know which connection issued the call.
+        return tsl::make_error(resource_, code, what);
     }
 
     core::error_t backend_agent_t::ready() {
@@ -223,8 +238,18 @@ namespace otterstax::federation {
                     if (connector->isClosed() && !reopen_) {
                         return error(core::error_code_t::io_error, "the connection is closed");
                     }
-                    if (reopen_ || !connector->isConnected()) {
+                    if (reopen_) {
                         return reconnect(*connector);
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    const bool needs_check = !last_used_at_.has_value() || check_after_idle_.count() == 0 ||
+                                             (now - *last_used_at_) >= check_after_idle_;
+                    if (needs_check) {
+                        if (!connector->isConnected()) {
+                            last_used_at_.reset();
+                            return reconnect(*connector);
+                        }
+                        last_used_at_ = now;
                     }
                     return core::error_t::no_error();
                 }
@@ -235,31 +260,66 @@ namespace otterstax::federation {
     template<typename Connector>
     core::error_t backend_agent_t::reconnect(Connector& connector) {
         OTX_ZONE_N("backend_agent::reconnect");
-        const auto now = [] {
-            return std::chrono::duration_cast<std::chrono::milliseconds>(
-                       std::chrono::steady_clock::now().time_since_epoch())
-                .count();
-        };
-        if (reachability_ != nullptr) {
-            if (now() < reachability_->unreachable_until_ms.load(std::memory_order_acquire)) {
-                return error(core::error_code_t::io_error,
-                             "connection \"" + connection_ + "\" is unreachable: a connect failed less than " +
-                                 std::to_string(reachability_->interval_ms.load(std::memory_order_relaxed) / 1000) +
-                                 " s ago, the next one is tried after that");
-            }
-        }
-        auto failed = connector.tryReconnect();
-        if (reachability_ != nullptr) {
-            const auto until =
-                failed.contains_error() ? now() + reachability_->interval_ms.load(std::memory_order_relaxed) : 0;
-            reachability_->unreachable_until_ms.store(until, std::memory_order_release);
-        }
-        if (failed.contains_error()) {
+        if (reachability_ != nullptr && reachability_->is_unreachable()) {
+            const auto secs = std::chrono::duration_cast<std::chrono::seconds>(reachability_->interval()).count();
             return error(core::error_code_t::io_error,
-                         "connection \"" + connection_ +
-                             "\" is unreachable: " + std::string{failed.what.data(), failed.what.size()});
+                         "the backend is unreachable: a connect failed less than " + std::to_string(secs) +
+                             " s ago, the next one is tried after that");
         }
-        return check_session();
+        connecting_.store(true, std::memory_order_release);
+        auto failed = connector.tryReconnect();
+        if (failed.contains_error()) {
+            if (reachability_ != nullptr) {
+                reachability_->mark_unreachable();
+            }
+            connecting_.store(false, std::memory_order_release);
+            open_.store(false, std::memory_order_release);
+            return error(core::error_code_t::io_error,
+                         "the backend is unreachable: " + std::string{failed.what.data(), failed.what.size()});
+        }
+        if (reachability_ != nullptr) {
+            reachability_->mark_reachable();
+        }
+        auto checked = check_session();
+        connecting_.store(false, std::memory_order_release);
+        if (!checked.contains_error()) {
+            last_used_at_ = std::chrono::steady_clock::now();
+            open_.store(true, std::memory_order_release);
+        } else {
+            open_.store(false, std::memory_order_release);
+        }
+        return checked;
+    }
+
+    core::error_t backend_agent_t::reconnect_current() {
+        return std::visit(
+            [this](auto& connector) -> core::error_t {
+                if constexpr (std::is_same_v<std::decay_t<decltype(connector)>, std::monostate>) {
+                    return error(core::error_code_t::internal_error, "no connector attached");
+                } else {
+                    return reconnect(*connector);
+                }
+            },
+            connector_);
+    }
+
+    bool backend_agent_t::can_retry_stale(const core::error_t& failed) const noexcept {
+        if (in_transaction_ || cancelled_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (failed.type != core::error_code_t::io_error && failed.type != core::error_code_t::connection_closed) {
+            return false;
+        }
+        const bool timed_out = std::visit(
+            [](const auto& connector) -> bool {
+                if constexpr (std::is_same_v<std::decay_t<decltype(connector)>, std::monostate>) {
+                    return false;
+                } else {
+                    return connector->last_error_timed_out();
+                }
+            },
+            connector_);
+        return !timed_out;
     }
 
     template<typename R, typename Arg, typename Connector, typename Handler>
@@ -282,7 +342,7 @@ namespace otterstax::federation {
 
     core::error_t backend_agent_t::execute(std::string_view sql) {
         if (log_.is_valid()) {
-            log_->debug("{}: \"{}\"", connection_, sql);
+            log_->debug("{}: \"{}\"", log_label_, sql);
         }
         return std::visit(
             [this, sql](auto& connector) -> core::error_t {
@@ -310,9 +370,9 @@ namespace otterstax::federation {
         // UTC). A session that cannot be set is not kept.
         if (auto* pg = std::get_if<std::unique_ptr<pg::IConnector>>(&connector_)) {
             auto set = run<otterstax::asio_error_t, PGresult*>(
-                **pg, "SET DateStyle = ISO; SET IntervalStyle = postgres; SET TimeZone = 'UTC'", [](PGresult*) {
-                    return otterstax::asio_error_t{};
-                });
+                **pg,
+                "SET DateStyle = ISO; SET IntervalStyle = postgres; SET TimeZone = 'UTC'",
+                [](PGresult*) { return otterstax::asio_error_t{}; });
             if (set.contains_error()) {
                 (*pg)->close();
                 reopen_ = true;
@@ -336,19 +396,20 @@ namespace otterstax::federation {
         // it in UTC, so mysql_to_chunk reads its fields as UTC's (an offset needs no time-zone tables). Before the
         // sql_mode, which a failure of this leaves unread: the session is not kept either way.
         auto zoned = run<otterstax::asio_error_t, const boost::mysql::results&>(
-            **my, "SET SESSION time_zone = '+00:00'", [](const boost::mysql::results&) {
-                return otterstax::asio_error_t{};
-            });
+            **my,
+            "SET SESSION time_zone = '+00:00'",
+            [](const boost::mysql::results&) { return otterstax::asio_error_t{}; });
         if (zoned.contains_error()) {
             (*my)->close();
             reopen_ = true;
             return error(zoned.type,
-                         "the session's time_zone could not be set: " + std::string{zoned.what.data(), zoned.what.size()});
+                         "the session's time_zone could not be set: " +
+                             std::string{zoned.what.data(), zoned.what.size()});
         }
         bool no_backslash_escapes = false;
         strict_session_ = false;
-        auto mode_handler = [this,
-                             &no_backslash_escapes](const boost::mysql::results& result) -> otterstax::asio_error_t {
+        auto mode_handler =
+            [this, my, &no_backslash_escapes](const boost::mysql::results& result) -> otterstax::asio_error_t {
             for (auto row : result.rows()) {
                 if (row.size() != 0 && row.at(0).is_string()) {
                     const auto mode = row.at(0).as_string();
@@ -356,11 +417,20 @@ namespace otterstax::federation {
                     strict_session_ = mode.find("STRICT_TRANS_TABLES") != std::string_view::npos ||
                                       mode.find("STRICT_ALL_TABLES") != std::string_view::npos;
                 }
+                if (row.size() >= 2) {
+                    if (row.at(1).is_uint64()) {
+                        (*my)->set_connection_id(row.at(1).as_uint64());
+                    } else if (row.at(1).is_int64() && row.at(1).as_int64() >= 0) {
+                        (*my)->set_connection_id(static_cast<std::uint64_t>(row.at(1).as_int64()));
+                    }
+                }
             }
             return otterstax::asio_error_t{};
         };
         auto failed =
-            run<otterstax::asio_error_t, const boost::mysql::results&>(**my, "SELECT @@SESSION.sql_mode", mode_handler);
+            run<otterstax::asio_error_t, const boost::mysql::results&>(**my,
+                                                                       "SELECT @@SESSION.sql_mode, CONNECTION_ID()",
+                                                                       mode_handler);
         if (!failed.contains_error() && !no_backslash_escapes) {
             return core::error_t::no_error();
         }
@@ -384,7 +454,7 @@ namespace otterstax::federation {
 
     core::error_t backend_agent_t::commit() {
         if (log_.is_valid()) {
-            log_->debug("{}: \"COMMIT\"", connection_);
+            log_->debug("{}: \"COMMIT\"", log_label_);
         }
         if (auto* pg = std::get_if<std::unique_ptr<pg::IConnector>>(&connector_)) {
             auto handler = [this](PGresult* result) -> otterstax::asio_error_t {
@@ -444,7 +514,7 @@ namespace otterstax::federation {
     void backend_agent_t::reset_session() {
         OTX_ZONE_N("backend_agent::reset_session");
         if (log_.is_valid()) {
-            log_->warn("{}: a transaction ended in an unknown state: the session is replaced", connection_);
+            log_->warn("{}: a transaction ended in an unknown state: the session is replaced", log_label_);
         }
         std::visit(
             [this](auto& connector) {
@@ -456,7 +526,7 @@ namespace otterstax::federation {
                     // A failed reconnect leaves the connection disconnected: the next statement's
                     // check reconnects it.
                     if (auto failed = reconnect(*connector); failed.contains_error() && log_.is_valid()) {
-                        log_->error("{}: reconnect failed: {}", connection_, failed.what.c_str());
+                        log_->error("{}: reconnect failed: {}", log_label_, failed.what.c_str());
                     }
                 }
             },
@@ -484,14 +554,18 @@ namespace otterstax::federation {
         }
         // The answer is settled: the actor's loop, which awaits it, wakes (actor-zeta's futures wake
         // nobody).
-        if (wake_ != nullptr) {
-            wake_(owner_);
+        if (auto* waker = std::exchange(waker_, nullptr)) {
+            waker->wake();
         }
     }
 
     backend_agent_t::unique_future<backend_agent_t::rows_t>
-    backend_agent_t::read(std::string sql, std::vector<std::optional<std::string>> declared, std::uint64_t metadata) {
+    backend_agent_t::read(std::string sql,
+                          std::vector<std::optional<std::string>> declared,
+                          std::uint64_t metadata,
+                          connection_actor_t* waker) {
         OTX_ZONE_N("backend_agent::read");
+        waker_ = waker;
         if (!in_transaction_) {
             if (auto refused = ready(); refused.contains_error()) {
                 co_return refused;
@@ -501,25 +575,50 @@ namespace otterstax::federation {
             co_return broken_error("a read");
         }
         if (log_.is_valid()) {
-            log_->debug("{} read: \"{}\"", connection_, sql);
+            log_->debug("{} read: \"{}\"", log_label_, sql);
         }
-        rows_t rows = error(core::error_code_t::internal_error, "no connector attached");
-        if (auto* my = std::get_if<std::unique_ptr<mysql::IConnector>>(&connector_)) {
-            rows = read_mysql(**my, sql);
-        } else if (auto* pg = std::get_if<std::unique_ptr<pg::IConnector>>(&connector_)) {
-            rows = read_pg(**pg, sql, metadata);
-        } else if (auto* ch = std::get_if<std::unique_ptr<ch::IConnector>>(&connector_)) {
-            rows = read_ch(**ch, sql, declared);
+        auto run_read = [&]() -> rows_t {
+            if (auto* my = std::get_if<std::unique_ptr<mysql::IConnector>>(&connector_)) {
+                return read_mysql(**my, sql);
+            }
+            if (auto* pg = std::get_if<std::unique_ptr<pg::IConnector>>(&connector_)) {
+                return read_pg(**pg, sql, metadata);
+            }
+            if (auto* ch = std::get_if<std::unique_ptr<ch::IConnector>>(&connector_)) {
+                return read_ch(**ch, sql, declared);
+            }
+            return error(core::error_code_t::internal_error, "no connector attached");
+        };
+        rows_t rows = run_read();
+        if (rows.has_error() && can_retry_stale(rows.error())) {
+            if (log_.is_valid()) {
+                log_->debug("{} read failed on stale connection, retrying once: {}",
+                            log_label_,
+                            rows.error().what.c_str());
+            }
+            last_used_at_.reset();
+            if (auto reconnected = reconnect_current(); !reconnected.contains_error()) {
+                rows = run_read();
+            } else {
+                rows = reconnected;
+            }
         }
         if (rows.has_error()) {
             note_failure(rows.error());
+            co_return rows.error();
         }
+        last_used_at_ = std::chrono::steady_clock::now();
         co_return rows;
     }
 
     backend_agent_t::unique_future<core::result_wrapper_t<write_answer_t>>
-    backend_agent_t::write(std::string sql, write_kind_t kind, bool strict_store, qualified_name_t table) {
+    backend_agent_t::write(std::string sql,
+                           write_kind_t kind,
+                           bool strict_store,
+                           qualified_name_t table,
+                           connection_actor_t* waker) {
         OTX_ZONE_N("backend_agent::write");
+        waker_ = waker;
         if (!in_transaction_) {
             if (auto refused = ready(); refused.contains_error()) {
                 co_return refused;
@@ -537,11 +636,12 @@ namespace otterstax::federation {
                             "not strict");
         }
         if (log_.is_valid()) {
-            log_->debug("{} write: \"{}\"", connection_, sql);
+            log_->debug("{} write: \"{}\"", log_label_, sql);
         }
         core::result_wrapper_t<write_answer_t> written =
             error(core::error_code_t::internal_error, "no connector attached");
-        const auto count_only = [](core::result_wrapper_t<std::uint64_t> count) -> core::result_wrapper_t<write_answer_t> {
+        const auto count_only =
+            [](core::result_wrapper_t<std::uint64_t> count) -> core::result_wrapper_t<write_answer_t> {
             if (count.has_error()) {
                 return count.error();
             }
@@ -556,13 +656,16 @@ namespace otterstax::federation {
         }
         if (written.has_error()) {
             note_failure(written.error());
+            co_return written.error();
         }
+        last_used_at_ = std::chrono::steady_clock::now();
         co_return written;
     }
 
-    backend_agent_t::unique_future<core::error_t> backend_agent_t::step(transaction_step_t step,
-                                                                        std::string savepoint) {
+    backend_agent_t::unique_future<core::error_t>
+    backend_agent_t::step(transaction_step_t step, std::string savepoint, connection_actor_t* waker) {
         OTX_ZONE_N("backend_agent::step");
+        waker_ = waker;
         if (kind_ == backend_type_t::ClickHouse) {
             if (step == transaction_step_t::unpin) {
                 co_return core::error_t::no_error();
@@ -646,8 +749,9 @@ namespace otterstax::federation {
     }
 
     backend_agent_t::unique_future<core::result_wrapper_t<discovered_tables_t>>
-    backend_agent_t::discover(qualified_name_t scope) {
+    backend_agent_t::discover(qualified_name_t scope, connection_actor_t* waker) {
         OTX_ZONE_N("backend_agent::discover");
+        waker_ = waker;
         co_return discover_now(scope);
     }
 
@@ -658,16 +762,36 @@ namespace otterstax::federation {
                 return refused;
             }
         }
-        if (auto* my = std::get_if<std::unique_ptr<mysql::IConnector>>(&connector_)) {
-            return discover_mysql(**my, scope);
+        auto run_discover = [&]() -> core::result_wrapper_t<discovered_tables_t> {
+            if (auto* my = std::get_if<std::unique_ptr<mysql::IConnector>>(&connector_)) {
+                return discover_mysql(**my, scope);
+            }
+            if (auto* pg = std::get_if<std::unique_ptr<pg::IConnector>>(&connector_)) {
+                return discover_pg(**pg, scope);
+            }
+            if (auto* ch = std::get_if<std::unique_ptr<ch::IConnector>>(&connector_)) {
+                return discover_ch(**ch, scope);
+            }
+            return error(core::error_code_t::internal_error, "no connector attached");
+        };
+        auto reply = run_discover();
+        if (reply.has_error() && can_retry_stale(reply.error())) {
+            if (log_.is_valid()) {
+                log_->debug("{} discover failed on stale connection, retrying once: {}",
+                            log_label_,
+                            reply.error().what.c_str());
+            }
+            last_used_at_.reset();
+            if (auto reconnected = reconnect_current(); !reconnected.contains_error()) {
+                reply = run_discover();
+            } else {
+                reply = reconnected;
+            }
         }
-        if (auto* pg = std::get_if<std::unique_ptr<pg::IConnector>>(&connector_)) {
-            return discover_pg(**pg, scope);
+        if (!reply.has_error()) {
+            last_used_at_ = std::chrono::steady_clock::now();
         }
-        if (auto* ch = std::get_if<std::unique_ptr<ch::IConnector>>(&connector_)) {
-            return discover_ch(**ch, scope);
-        }
-        return error(core::error_code_t::internal_error, "no connector attached");
+        return reply;
     }
 
     // ---- MySQL ----
@@ -1063,7 +1187,7 @@ namespace otterstax::federation {
         kill += otterstax::catalog::escape_sql_literal(resource_, ids.front(), backend_type_t::ClickHouse);
         if (log_.is_valid()) {
             log_->warn("{}: the mutation {} of {}.{} failed, killing it: \"{}\"",
-                       connection_,
+                       log_label_,
                        ids.front(),
                        table.database.t,
                        table.collection.t,

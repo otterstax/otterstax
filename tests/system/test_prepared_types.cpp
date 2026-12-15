@@ -59,7 +59,6 @@ using components::types::logical_type;
 using code = core::error_code_t;
 
 namespace {
-
     std::string label_of(const components::types::complex_logical_type& type) {
         return std::string{frontend::logical_type_name(type.type())};
     }
@@ -649,12 +648,11 @@ namespace {
         options.connectors.postgres = &typed_pg_factory;
         options.connectors.clickhouse = &typed_ch_factory;
         options.connections.postgresql.push_back(
-            config::PgConnectionDesc{.alias = "pgdec", .host = "fake", .database = "shop", .schema = "public"});
-        options.connections.mysql.push_back(config::MysqlConnectionDesc{.alias = "mydec", .host = "fake", .database = "shop"});
-        options.connections.clickhouse.push_back(config::ChConnectionDesc{.alias = "chdec", .host = "fake", .database = "shop"});
+            config::PgConnectionDesc{.alias = "pgdec", .host = "pgdec", .database = "shop", .schema = "public"});
+        options.connections.mysql.push_back(config::MysqlConnectionDesc{.alias = "mydec", .host = "mydec", .database = "shop"});
+        options.connections.clickhouse.push_back(config::ChConnectionDesc{.alias = "chdec", .host = "chdec", .database = "shop"});
         return options;
     }
-
 } // namespace
 
 TEST_CASE("a prepared decimal column over a backend announces what its execute delivers", "[types-29]") {

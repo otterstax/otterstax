@@ -573,7 +573,7 @@ OtterStax crashes between reps.
 
 ### What the pushdown sends
 
-otterbrix offers each connection's backend actor the blocks of a statement over
+otterbrix offers each connection actor the blocks of a statement over
 its tables (`storage_offer`; `otterbrix/federation/CLAUDE.md`, "Offer"): a
 relation the dialect says whole — a query block over one table with its filters,
 grouping, aggregates, order and window, a JOIN of tables of that connection with

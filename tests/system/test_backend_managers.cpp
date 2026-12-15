@@ -219,7 +219,7 @@ TEST_CASE("federation read: a result wider than one engine chunk reaches the cur
 }
 
 // A DML whose target is a connection's table (c.d.s.t) runs on the engine: the engine offers the
-// statement to the table's storage, the backend actor, which runs it on the backend; the count is
+// statement to the table's storage, the connection actor, which runs it on the backend; the count is
 // the backend's (the mock answers every write with 42). Simple and prepared with a bound value.
 TEST_CASE("federation write: a remote DML answers the backend's count through the session") {
     otterstax::test::stack_options_t options;
@@ -543,7 +543,7 @@ TEST_CASE("engine alone: a literal INSERT with a NULL past the first chunk of a 
 // rec Tuple(a Int32, b Nullable(String))) — the system.columns types and the header block of the
 // `WHERE 1 = 0` probe — and whose data query answers ClickHouse blocks for the generated statement's
 // SELECT list. The blocks go through the ClickHouse agent's own converter (ch_to_chunk under the
-// discovered named types), then the connection's backend actor hands them to the engine in pages.
+// discovered named types), then the connection actor hands them to the engine in pages.
 
 namespace {
     constexpr const char* kChUid = "chx";
@@ -985,7 +985,7 @@ TEST_CASE("ClickHouse prepare_schema: named-type columns are prepared and execut
 
 // The demo's steps 3d / 5: `props Tuple(channel String, geo Tuple(ip String))` read by a statement
 // pushed whole — a SELECT block with a WHERE, a derived table — whose answer names no table column
-// for the ClickHouse reader: the wire carries no Tuple field names, so the backend actor declares the
+// for the ClickHouse reader: the wire carries no Tuple field names, so the connection actor declares the
 // column's system.columns type for an answer column that is the table's column, and the page is the
 // registered type (no STRUCT cast, which the engine has none of).
 TEST_CASE("ClickHouse agent slice: a two-level named Tuple read by a statement pushed whole keeps its fields") {

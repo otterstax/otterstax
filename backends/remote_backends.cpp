@@ -153,6 +153,12 @@ namespace otterstax::backends {
         // aborted, the pool joins its threads (no agent job runs or waits after that: an actor-zeta
         // actor is destroyed only off a pool that runs it), then each group destroys its actors and,
         // last, its pool (backend_group_t's declaration order).
+        // No actor sends to another from here on: a read the cancel fails would, while they go.
+        for (auto& group : groups_) {
+            for (auto& actor : group->actors_) {
+                actor->set_peers({});
+            }
+        }
         for (auto& group : groups_) {
             group->pool_.cancel_all();
         }
@@ -365,10 +371,15 @@ namespace otterstax::backends {
         }
 
         addresses_.clear();
+        std::vector<federation::alias_actor_t*> peers;
         for (const auto& discovery : discovered_) {
             if (discovery.connection.actor != nullptr) {
                 addresses_.push_back(discovery.connection.actor->backend_address());
+                peers.push_back(discovery.connection.actor);
             }
+        }
+        for (auto* peer : peers) {
+            peer->set_peers(peers);
         }
         return core::error_t::no_error();
     }

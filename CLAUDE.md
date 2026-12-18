@@ -361,6 +361,13 @@ Frontend (MySQL / PostgreSQL / Flight SQL / Spark Connect)          frontend/CLA
   connection sets its own — MySQL `SET [SESSION] wait_timeout = N` (`@@wait_timeout`), PostgreSQL
   `SET idle_session_timeout = '5min'` (or its StartupMessage; `0` never) — and the handshake and a
   message's body keep `CONNECTION_TIMEOUT_SEC` (30 s).
+- **EXPLAIN** of a SELECT / INSERT / UPDATE / DELETE runs nothing: otterbrix plans the statement, each
+  backend is asked to `EXPLAIN` exactly the statements the plan would send it, and the text marks every
+  operation with who computes it (`[OtterStax]`, `[pushed down to pg (PostgreSQL)]`). What a backend is sent and
+  what is expected of it are always there (an EXPLAIN that cannot say them fails), its own plan where it has one;
+  Kafka's reads and writes too (`KafkaManager::explain_write`). The renderer is
+  OtterStax's, in otterbrix's slot 1 (`runtime/explain_renderer.hpp`). `EXPLAIN ANALYZE` and every option
+  but VERBOSE are refused by the parser; Spark's `df.explain()` is not wired.
 - **Prepared statements** are reusable: the session keeps the text and the engine's describe, and
   each execute binds and runs it again until `close_statement`.
 - **Spark Connect**: `spark.sql()` text through `query_session_t::execute` (a query handed back
@@ -511,7 +518,7 @@ COPY (SELECT * FROM eg.regions) TO 's3://bucket/out/regions.csv' WITH (s3_alias 
 - Details: `otterbrix/CLAUDE.md` (translators), `otterbrix/parser/grammar_extention/CLAUDE.md`
   (grammar), `connectors/CLAUDE.md` (s3 / file).
 
-**Mixed integer JOIN keys.** Equal `INT` and `BIGINT` keys match on rc-8. Verified paths include
+**Mixed integer JOIN keys.** Equal `INT` and `BIGINT` keys match on rc-9. Verified paths include
 local tables, MariaDB `INT` joined to local `BIGINT`, and Parquet-loaded `BIGINT` joined to either
 a local `INT` or a MariaDB `INT`.
 
@@ -671,6 +678,10 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   cancels the agents. A client's cancel (PostgreSQL CancelRequest, MySQL `KILL QUERY` / `KILL CONNECTION`)
   stops the waiting connection's await and answers it cancelled (`frontend/common/cancel_registry.hpp`), but
   the statement runs on: the engine has no cancel.
+- A read that fails on one connection fails its whole statement at once: the statement's reads not sent
+  yet are sent to no backend, and the client gets the first error without waiting for the others
+  (`alias_actor_t::fail_statement`). A read a backend already runs is not cancelled there: it runs to its
+  end, holding its agent, and its rows are dropped.
 - One `remote_backends_t` per `runtime_t`: its destructor stops the runtime's backends pool.
 - `storage_total_rows` answers a constant estimate (1000), no query (otterbrix asks for no table size).
 
@@ -694,19 +705,25 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
 - `count(*)` is UBIGINT (otterbrix): MySQL wire unsigned BIGINT (Connector/J `getObject` →
   `BigInteger`), PostgreSQL int8.
 - The backend DDL generator writes one-dimensional array types
-  (`otterbrix/query_generation/sql_query_generator.cpp`). On rc-8, local `INT[][]` and ClickHouse nested
+  (`otterbrix/query_generation/sql_query_generator.cpp`). On rc-9, local `INT[][]` and ClickHouse nested
   arrays can be read as text through the PostgreSQL wire.
 - `ARRAY(SELECT …)` is accepted only as a comparison operand. Compare it with a compatible array;
   use `x IN (SELECT …)` to test scalar membership. The engine evaluates the subquery and can push
   a comparison against the resulting literal array to the backend, as observed with ClickHouse.
-  `x = ANY (ARRAY(SELECT …))`
+  `x = ANY (ARRAY(SELECT …))`, `x IN (ARRAY(SELECT …))`
   and an ARRAY sub-query in the SELECT list are `unimplemented_yet` (`ARRAY(SELECT ...) is supported only
   as a comparison operand`), a bare `ARRAY(SELECT …)` predicate is `sql_parse_error`
   (`unsupported subquery expression in this context`), `x IN ARRAY(SELECT …)` without parentheses is a
-  grammar error and `x IN (ARRAY(SELECT …))` a `sql_parse_error` too (`unable to parse value`) (tag rc-8:
-  `components/sql/transformer/impl/transfrom_common.cpp:631-648`, 1038-1043, 1232-1239,
-  `components/sql/transformer/utils.cpp:1388-1390`, `components/sql/parser/gram.y:14255`, 15375-15382).
+  grammar error (tag rc-9:
+  `components/sql/transformer/impl/transfrom_common.cpp:677-683`, 1248-1256, `components/sql/parser/gram.y:14264`, 15309-15317).
   No test pins the refusals.
+
+**Upgrading a data directory**
+
+- rc-9 neither reads nor detects the B-tree index entries an rc-8 server wrote: an UPDATE / DELETE of
+  a local table indexed before the upgrade fails with `btree index: a stored record could not be
+  decoded` until the index is dropped and created again. Hash indexes, PRIMARY KEY and UNIQUE are not
+  affected. Accepted: before the full release the layout of stored files may change between versions.
 
 **Sessions and drivers**
 
@@ -748,8 +765,8 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
 
 ## Critical Dependency Versions (`conanfile.py`)
 
-- otterbrix `1.0.0b2-rc-8#2a2877abb627fa83453496152e2da804` from `conan.otterbrix.com` (source: the
-  GitHub tag `1.0.0b2-rc-8`). The remote
+- otterbrix `1.0.0b2-rc-9#ae7ef4361fbcfc73b8f91a5927c38078` from `conan.otterbrix.com` (source: the
+  GitHub tag `1.0.0b2-rc-9`). The remote
   holds only a Linux x86_64 gcc 13 Release static binary; OtterStax links it shared (`otterbrix/*:shared=True`,
   `conanfile.py`), so `conan install … --build missing` builds it from the remote recipe against the abseil / re2 /
   boost overrides of `conanfile.py` (its own pins, abseil 20260107.1 / re2 20240702, cannot be taken: that

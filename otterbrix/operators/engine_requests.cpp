@@ -120,8 +120,10 @@ namespace otterstax::engine {
         cursor::cursor_t_ptr cursor;
         logical_plan::execution_plan_t plan{resource};
         logical_plan::node_ptr root;
+        bool explains = false;
         {
             OTX_ZONE_N("engine::execute_statement");
+            explains = statement->explain != logical_plan::explain_type::none;
             root = plan_root(*statement);
             plan = std::move(*statement);
         }
@@ -130,7 +132,8 @@ namespace otterstax::engine {
             cursor = co_await std::move(future);
         }
         assert(cursor);
-        if (cursor->is_error()) {
+        // An EXPLAIN answers its text whatever statement it explains.
+        if (cursor->is_error() || explains) {
             co_return cursor;
         }
         OTX_ZONE_N("engine::execute_statement::shape");

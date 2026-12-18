@@ -126,7 +126,10 @@ run_test "Remote DML (pushed whole or refused, backend transactions)" "test_remo
 # JOINs of one server pushed as one statement: a ClickHouse JOIN reading the
 # second table's Bool (INNER and LEFT), ORDER BY a name both tables have +
 # LIMIT (ClickHouse, MariaDB), PostgreSQL DISTINCT ON over a JOIN.
+# Pushed JOINs
 run_test "Pushed JOINs (ClickHouse Bool, shared names, DISTINCT ON)" "test_pushed_joins.py"
+# SQL functions (#898) differential pushdown & fallback across PG, MariaDB, ClickHouse
+run_test "SQL function pushdown & fallback (PG, MariaDB, ClickHouse)" "test_function_pushdown.py"
 
 # Cross-backend JOIN tests
 run_test "Cross-backend Queries (MySQL wire)" "test_cross_backend_queries_mysql.py"

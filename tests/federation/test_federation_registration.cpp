@@ -349,14 +349,21 @@ TEST_CASE("registration: pg_catalog.version() reaches the host's version()", "[.
 }
 
 // Straight against the engine (OtterStax's parser and its give_fromless_filters_a_row left out): a query block without
-// FROM that filters aborts the whole process (operator_t::open_impl, abort()) — run alone, it takes the test binary
-// down until otterbrix opens the source-less filter.
-TEST_CASE("registration: a block without FROM that filters runs on the engine", "[.engine-defect-fromless-where]") {
+// FROM that filters answers as PostgreSQL does, at any depth. An older otterbrix aborted the process on it.
+TEST_CASE("registration: a block without FROM that filters runs on the engine", "[engine-defect-fromless-where]") {
     fed_stack_t stack(three_backends());
     seed(stack);
     stack.open();
     stack.ok("SET search_path = 'local.public';");
-    CHECK(rows_of(stack.ok("SELECT 1 WHERE true;")) == std::vector<std::string>{"1"});
+    using rows_t = std::vector<std::string>;
+    CHECK(rows_of(stack.ok("SELECT 1 WHERE true;")) == rows_t{"1"});
+    CHECK(rows_of(stack.ok("SELECT 1 WHERE false;")).empty());
+    CHECK(rows_of(stack.ok("SELECT count(*) WHERE false;")) == rows_t{"0"});
+    CHECK(rows_of(stack.ok("SELECT (SELECT 7 WHERE true);")) == rows_t{"7"});
+    CHECK(rows_of(stack.ok("SELECT 1 WHERE EXISTS (SELECT 1 WHERE true);")) == rows_t{"1"});
+    CHECK(rows_of(stack.ok("SELECT 1 UNION ALL SELECT 2 WHERE false;")) == rows_t{"1"});
+    CHECK(rows_of(stack.ok("WITH a AS (SELECT 3 AS x WHERE 1 = 1) SELECT x FROM a;")) == rows_t{"3"});
+    CHECK(rows_of(stack.ok("SELECT x FROM (SELECT 1 AS x WHERE true) s;")) == rows_t{"1"});
 }
 
 // config.yaml's service.timezone is the server's: every new session's TimeZone, applied over what the engine kept;

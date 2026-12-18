@@ -136,7 +136,7 @@ namespace otterstax::federation {
                 return missing(take.table);
             }
             const sql_gen::statement_target_t target{*name, {}, &spelled.maps.back(), nullptr, spelled.columns.back(), {}};
-            return sql_gen::generate_table_read(kind, target, take.columns, take.where, parameters, -1, resource_, options);
+            return sql_gen::generate_table_read(kind, target, take.columns, take.where, parameters, take.limit, resource_, options);
         }
         const auto& node = *take.node;
         if (node.type() == node_type::update_t || node.type() == node_type::delete_t) {
@@ -191,7 +191,8 @@ namespace otterstax::federation {
     core::result_wrapper_t<std::pmr::vector<disk::block_take_t>>
     alias_actor_t::offer_block(const execution_context_t& ctx,
                                  std::unique_ptr<detached_block_t> block,
-                                 const components::vector::storage_parameters& parameters) {
+                                 const components::vector::storage_parameters& parameters,
+                                 std::vector<whole_read_t>* whole_reads) {
         OTX_ZONE_N("alias_actor::offer_block");
         std::pmr::vector<disk::block_take_t> takes{resource_};
         if (!block->root || block->tables.empty()) {
@@ -251,6 +252,54 @@ namespace otterstax::federation {
             return takes;
         }
 
+        // A table no take covers: otterbrix reads it whole (storage_fetch_next_batch), the columns its
+        // block reads.
+        core::error_t unsaid = core::error_t::no_error();
+        auto left_whole = [&](const node_t& node) {
+            if (whole_reads == nullptr || node.type() != node_type::aggregate_t) {
+                return;
+            }
+            const auto* table = blocks_.at(block_id)->table(node.table_oid());
+            const auto registered = table_locked(node.table_oid());
+            if (table == nullptr || !registered) {
+                return;
+            }
+            take_t read;
+            read.block = block_id;
+            read.table_read = true;
+            read.table = node.table_oid();
+            const auto& columns = static_cast<const node_aggregate_t&>(node).projected_cols();
+            read.columns.assign(columns.begin(), columns.end());
+            if (read.columns.empty()) {
+                for (std::size_t c = 0; c < table->columns.size(); ++c) {
+                    read.columns.push_back(c);
+                }
+            }
+            // The cap otterbrix's plan gives the scan: the block's own, none under its WHERE.
+            const bool filtered = std::any_of(node.children().begin(), node.children().end(), [](const node_ptr& child) {
+                return child && child->type() == node_type::match_t;
+            });
+            if (!filtered) {
+                read.limit = static_cast<const node_aggregate_t&>(node).read_cap().to_disk();
+            }
+            whole_read_t out{registered->name.to_string(), {}, {}};
+            for (const auto position : read.columns) {
+                if (position < table->columns.size()) {
+                    auto type = table->columns[position].type;
+                    type.set_alias(std::string{table->columns[position].name});
+                    out.types.push_back(std::move(type));
+                }
+            }
+            auto sql = take_sql(read, &parameters, false, false);
+            if (sql.has_error()) {
+                // The read itself would fail with it.
+                unsaid = sql.error();
+                return;
+            }
+            out.sql = std::move(sql.value());
+            whole_reads->push_back(std::move(out));
+        };
+
         std::vector<const node_t*> order;
         std::vector<std::size_t> sizes;
         preorder(root, order, sizes);
@@ -258,6 +307,7 @@ namespace otterstax::federation {
             const auto* node = order[i];
             const bool relation = node->type() == node_type::aggregate_t || node->type() == node_type::join_t;
             if (!relation || !node->has_output_types()) {
+                left_whole(*node);
                 ++i;
                 continue;
             }
@@ -325,7 +375,12 @@ namespace otterstax::federation {
                     }
                 }
             }
+            left_whole(*node);
             ++i;
+        }
+        if (unsaid.contains_error()) {
+            forget_block(block_id);
+            return unsaid;
         }
         if (takes.empty()) {
             blocks_.erase(block_id);

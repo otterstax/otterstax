@@ -289,12 +289,14 @@ namespace tsl {
                 chunk.data[column_index].set_null(row_index, true);
                 return parse_outcome::parsed;
             }
+            // A label the agent's pg_enum map lacks (ALTER TYPE … ADD VALUE since the map was read) is
+            // refused, never read as NULL: a pushed-down `IS NULL` would count it otherwise.
             const char* val = PQgetvalue(result, row_index, column_index);
-            if (const auto ordinal = enum_ordinal_of(type, std::string_view(val))) {
-                chunk.set_value(column_index, row_index, *ordinal);
-            } else {
-                chunk.data[column_index].set_null(row_index, true);
+            const auto ordinal = enum_ordinal_of(type, std::string_view(val));
+            if (!ordinal) {
+                return parse_outcome::malformed;
             }
+            chunk.set_value(column_index, row_index, *ordinal);
             return parse_outcome::parsed;
         }
 
@@ -468,6 +470,11 @@ namespace tsl {
                     what.append(PQfname(result, j));
                     what.append(outcome == parse_outcome::out_of_range ? "' is out of the column's range"
                                                                        : "' has no reading as the column's type");
+                    if (translator.conversion_func == &set_enum) {
+                        what.append(": a label of the PostgreSQL enum ");
+                        what.append(translator.type.type_name());
+                        what.append(" added since its registration; the next startup registers it");
+                    }
                     return core::error_t(outcome == parse_outcome::out_of_range
                                              ? core::error_code_t::numeric_value_out_of_range
                                              : core::error_code_t::invalid_text_representation,

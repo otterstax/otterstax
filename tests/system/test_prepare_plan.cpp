@@ -533,7 +533,8 @@ TEST_CASE("spark plan shapes: classify_sql calls only a SELECT of the core gramm
     auto broken = frontend::spark::classify_sql("SELEC 1", &pool);
     REQUIRE(broken.has_error());
     CHECK_FALSE(std::string_view{broken.error().what.c_str()}.empty());
-    auto explain = frontend::spark::classify_sql("EXPLAIN SELECT 1", &pool);
+    CHECK(kind_of("EXPLAIN SELECT 1") == sql_statement_t::command);
+    auto explain = frontend::spark::classify_sql("EXPLAIN ANALYZE SELECT 1", &pool);
     REQUIRE(explain.has_error());
     CHECK(std::string_view{explain.error().what.c_str()}.find("EXPLAIN") != std::string_view::npos);
 }

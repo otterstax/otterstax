@@ -12,6 +12,7 @@
 #include "otterbrix/operators/engine_requests.hpp"
 #include "otterbrix/parser/grammar_extension/kafka/kafka_node.hpp"
 #include "otterbrix/parser/grammar_extention/external_node.hpp"
+#include "session/explain_scans.hpp"
 #include "session/plan_inspection.hpp"
 #include "session/session_factory.hpp"
 #include "utility/logger.hpp"
@@ -21,8 +22,10 @@
 #include <components/logical_plan/node_cursor.hpp>
 #include <services/dispatcher/dispatcher.hpp>
 
+#include <algorithm>
 #include <cassert>
 #include <exception>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -761,6 +764,7 @@ namespace otterstax::session {
         if (write && !co_await names_kafka_object(write->target)) {
             write.reset();
         }
+        const bool explains = data->plan->explain != logical_plan::explain_type::none;
         if (write) {
             if (auto refused = refuse_in_failed_block(); refused.contains_error()) {
                 co_return std::move(refused);
@@ -797,6 +801,20 @@ namespace otterstax::session {
         // Plain-SQL `INSERT INTO kafka.<obj>` is a write to a kafka object:
         // publish the rows to the topic via the KafkaManager producer instead of
         // writing an engine table.
+        if (write && explains) {
+            // The checks and the plan of the write itself, which publishes and registers nothing.
+            auto [ns_kx, kx_future] = actor_zeta::send(services_.kafka,
+                                                       &otterstax::kafka::KafkaManager::explain_write,
+                                                       to_hash(id),
+                                                       write->relname(),
+                                                       write->source_is_select ? nullptr : std::move(write->source),
+                                                       std::move(sql));
+            auto cursor = co_await std::move(kx_future);
+            if (cursor->is_error()) {
+                co_return kafka_answer(cursor, "Kafka write failed: ");
+            }
+            co_return rows_payload(resource(), cursor, std::move(schema), data->tag);
+        }
         if (write) {
             // INSERT ... SELECT into a kafka object is a continuous "INSERT INTO
             // query" (persistent fan-in into an existing stream): the raw SQL
@@ -825,6 +843,9 @@ namespace otterstax::session {
             OTX_ZONE_N("query_session::dispatch::settings");
             settings = plan::setting_changes(resource(), *data);
             savepoint = plan::savepoint_name(*data);
+        }
+        if (explains) {
+            co_return co_await explain(std::move(schema), std::move(data), std::move(rebuild), window);
         }
         auto result = co_await run_on_engine(std::move(schema), std::move(data), std::move(rebuild), window);
         if (!result.has_error()) {
@@ -882,6 +903,112 @@ namespace otterstax::session {
     }
 
     actor_zeta::unique_future<query_session_t::session_result>
+    query_session_t::explain(types::complex_logical_type schema,
+                             ParsedQueryDataPtr data,
+                             rebuild_fn rebuild,
+                             uint64_t window) {
+        std::optional<otterstax::explain::insert_t> insert;
+        // The Kafka SOURCEs the statement reads, by the last part of their names: the one otterbrix's plan has. A name
+        // another table of the statement shares tells nothing there.
+        std::vector<std::string> sources;
+        std::vector<qualified_name_t> candidates;
+        std::pmr::vector<qualified_name_t> names(resource());
+        {
+            OTX_ZONE_N("query_session::explain::names");
+            names = plan::statement_names(resource(), *data->plan);
+            for (const auto& name : names) {
+                const auto same = std::count_if(names.begin(), names.end(), [&](const auto& other) {
+                    return other.collection.t == name.collection.t;
+                });
+                if (same == 1 && services_.kafka_objects->contains(name.collection.t)) {
+                    candidates.push_back(name);
+                }
+            }
+        }
+        for (const auto& name : candidates) {
+            if (co_await names_kafka_object(name)) {
+                sources.push_back(name.collection.t);
+            }
+        }
+        {
+            OTX_ZONE_N("query_session::explain");
+            insert = plan::insert_columns(*data);
+            // Ahead of the engine's offers, which follow from its plan of the statement.
+            for (const auto& connection : services_.connections) {
+                static_cast<void>(actor_zeta::send(connection.actor,
+                                                   &federation::alias_actor_t::begin_explain,
+                                                   engine_session_));
+            }
+        }
+        auto result = co_await run_on_engine(std::move(schema), std::move(data), rebuild, window);
+        std::vector<otterstax::explain::scan_t> accesses;
+        for (const auto& connection : services_.connections) {
+            auto [ns_e, ended] =
+                actor_zeta::send(connection.actor, &federation::alias_actor_t::end_explain, engine_session_);
+            auto told = co_await std::move(ended);
+            std::move(told.begin(), told.end(), std::back_inserter(accesses));
+        }
+        if (result.has_error()) {
+            co_return std::move(result);
+        }
+        auto lines = otterstax::explain::lines_of(result.value().chunks);
+        if (const auto table = inserted_table(lines); table && insert) {
+            const auto written = std::find_if(services_.connections.begin(),
+                                              services_.connections.end(),
+                                              [&](const auto& connection) {
+                                                  return table->starts_with(
+                                                      federation::fold_identifier(connection.name) + ".");
+                                              });
+            if (written != services_.connections.end()) {
+                auto [ns_i, asked] = actor_zeta::send(written->actor,
+                                                      &federation::alias_actor_t::explain_insert,
+                                                      std::string{*table},
+                                                      std::move(*insert));
+                auto told = co_await std::move(asked);
+                if (told.has_error()) {
+                    co_return told.error();
+                }
+                accesses.push_back(std::move(told.value()));
+            }
+        }
+        // The columns of the statement itself, as the engine types them: nothing is run or sent for it.
+        ParsedQueryDataPtr statement;
+        if (auto again = rebuild(); !again.has_error()) {
+            statement = std::move(again.value());
+            statement->plan->explain = logical_plan::explain_type::none;
+        } else {
+            co_return again.error();
+        }
+        auto described = co_await on_engine(std::move(statement), {}, engine_call_t::describe, 0);
+        OTX_ZONE_N("query_session::explain::text");
+        if (described->is_error()) {
+            co_return forward_error(resource(), described->get_error(), "");
+        }
+        auto text = place_tables(resource(), std::move(lines), std::move(accesses), [&](std::string_view name) {
+            return std::find(sources.begin(), sources.end(), name) != sources.end();
+        });
+        if (text.has_error()) {
+            co_return text.error();
+        }
+        const auto& columns = described->type_data();
+        std::string answer = "the number of rows changed";
+        if (!columns.empty()) {
+            answer = otterstax::explain::columns_text(columns);
+        } else if (std::any_of(text.value().begin(), text.value().end(), [](const std::string& line) {
+                       const auto at = line.find_first_not_of(' ');
+                       return at != std::string::npos &&
+                              std::string_view{line}.substr(at) ==
+                                  "Expected: " + std::string{otterstax::explain::uncounted_mutation};
+                   })) {
+            // A statement writes one place: a ClickHouse mutation's count is 0, whatever it changes.
+            answer = std::string{otterstax::explain::uncounted_mutation_result};
+        }
+        text.value().insert(text.value().begin(), "Result: " + answer);
+        result.value().chunks = otterstax::explain::chunks_of(resource(), text.value());
+        co_return std::move(result);
+    }
+
+    actor_zeta::unique_future<query_session_t::session_result>
     query_session_t::run_on_engine(types::complex_logical_type schema,
                                    ParsedQueryDataPtr data,
                                    rebuild_fn rebuild,
@@ -903,6 +1030,7 @@ namespace otterstax::session {
         OTX_ZONE_N("query_session::send_to_engine");
         if (call == engine_call_t::execute) {
             data.plan->fetch_window = window;
+            data.plan->explain_render_id = otterstax::explain::render_id;
             return otterstax::engine::execute_statement(resource(),
                                                         services_.engine_dispatcher,
                                                         engine_session_,

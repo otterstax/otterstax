@@ -13,9 +13,12 @@ of `config.yaml` (`config/CLAUDE.md`) size them.
 ```
 runtime/
 ├── runtime.{hpp,cpp}  — runtime_t: the memory resource + every thread pool, by role
-└── engine.{hpp,cpp}   — engine_t: services::engine::open_engine over the runtime's pools;
+├── engine.{hpp,cpp}   — engine_t: services::engine::open_engine over the runtime's pools;
                          make_engine_configuration (service.engine → configuration::config);
-                         the engine's log_t over otterstax's spdlog sinks (engine.cpp, file-local)
+                         the engine's log_t over otterstax's spdlog sinks (engine.cpp, file-local);
+                         registers the EXPLAIN renderer
+└── explain_renderer.{hpp,cpp} — render_explain: otterbrix's plan as text, each operation marked with
+                         who computes it (types/explain_text.hpp)
 ```
 
 ## `runtime_t`

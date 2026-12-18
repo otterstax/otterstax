@@ -95,8 +95,9 @@ Example, from the quick start stack: `sales.ops.orders` (MariaDB, database `ops`
 (ClickHouse). Find quick start names in `examples/quick_start/README.md`. For
 another deployment, get the connection aliases and namespaces from its config.
 `federation.public.remote_names` records original remote spellings, including
-table entries with `attoid = 0`. On rc-8, querying `information_schema.tables`
-on this stack returns a missing-relation error.
+table entries with `attoid = 0`. `information_schema.tables` lists the
+tables of the session's own database: the clients' tables from a place in `local`, a
+connection's from a place in that connection.
 
 An unresolved two- or three-part relation can return `42601` on the PostgreSQL
 wire with a message such as `relation "nope.x" does not exist`. An invalid
@@ -179,7 +180,7 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | Struct field in `WHERE` / JOIN key | `WHERE (<struct>).<field> = ...` | ✅ |
 | `IS NULL` on a struct field | `(<struct>).<field> IS NULL` | ✅ |
 | Struct access on a **remote** column | `(<struct>).<field>` over a remote scan | ⚠️ engine path + known shape only |
-| Multi-dimensional ARRAY | `INT[][]`, ClickHouse `Array(Array(Int32))` | ⚠️ local create/insert and ClickHouse reads work on rc-8; PG wire returns the nested array as text |
+| Multi-dimensional ARRAY | `INT[][]`, ClickHouse `Array(Array(Int32))` | ⚠️ local create/insert and ClickHouse reads work on rc-9; PG wire returns the nested array as text |
 
 ### DDL
 
@@ -247,8 +248,6 @@ Apply these to turn a `⚠️`/`❌` into a `✅`:
    pushed down whole when the backend dialect can express it with the required
    semantics. An expression the dialect cannot express, such as a struct field
    access, can run over a scan when the engine supports that expression.
-   If `ROUND` fails with `unrecognized function 'round'`, round in the client
-   as described in *Troubleshooting* in `examples/quick_start/README.md`.
    Writes do not fall back (DML rows above).
 4. **Prefer `WHERE`-side struct access on remote columns**; for projecting remote
    struct fields, mirror a known-good shape rather than improvising.

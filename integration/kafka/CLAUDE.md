@@ -170,8 +170,10 @@ none), is `local.kafka.<obj>` (`kafka_target_named`): `kafka.s` from a place in
 `local` (`local.public`), `s` from `local.kafka`, `local.kafka.s` from anywhere. Any other INSERT is the
 engine's. The write splits on `source_is_select` — a `VALUES` write
 (`node_raw_data` source) → `KafkaManager::produce` (one-shot), a `SELECT` source →
-`KafkaManager::add_stream_insert` (continuous). All are sent as actor messages and
-`co_await`ed.
+`KafkaManager::add_stream_insert` (continuous). An EXPLAIN of either →
+`KafkaManager::explain_write`: the same body (`write_rows` / `insert_query`) with its checks, ending in the
+text (`explained`) before its first effect — nothing published, registered or persisted. All are sent as actor
+messages and `co_await`ed.
 
 ## Constraints / conventions
 

@@ -7,9 +7,11 @@
 #include "kafka_producer.hpp"
 #include "kafka_reader.hpp"
 #include "kafka_stream.hpp"
+#include "types/explain_text.hpp"
 #include "utility/logger.hpp"
 #include "utility/tracy_profiler.hpp"
 
+#include <components/logical_plan/node_data.hpp>
 #include <components/logical_plan/param_storage.hpp>
 
 #include <algorithm>
@@ -39,10 +41,80 @@ namespace otterstax::kafka {
             }
             return true;
         }
+
+        std::string columns_text(const std::vector<kafka_column_t>& columns) {
+            std::vector<types::complex_logical_type> types;
+            for (const auto& column : columns) {
+                types.push_back(column.type);
+                types.back().set_alias(column.name);
+            }
+            return otterstax::explain::columns_text(types);
+        }
     } // namespace
 
     actor_zeta::unique_future<cursor::cursor_t_ptr>
     KafkaManager::produce(session_hash_t id, std::string relname, logical_plan::node_ptr source) {
+        co_return co_await write_rows(id, std::move(relname), std::move(source), false);
+    }
+
+    actor_zeta::unique_future<cursor::cursor_t_ptr>
+    KafkaManager::add_stream_insert(session_hash_t id, std::string stream, std::string insert_sql) {
+        co_return co_await insert_query(id, std::move(stream), std::move(insert_sql), false);
+    }
+
+    actor_zeta::unique_future<cursor::cursor_t_ptr>
+    KafkaManager::explain_write(session_hash_t id,
+                                std::string relname,
+                                logical_plan::node_ptr source,
+                                std::string insert_sql) {
+        if (source) {
+            co_return co_await write_rows(id, std::move(relname), std::move(source), true);
+        }
+        co_return co_await insert_query(id, std::move(relname), std::move(insert_sql), true);
+    }
+
+    actor_zeta::unique_future<cursor::cursor_t_ptr>
+    KafkaManager::explained(logical_plan::execution_plan_t plan,
+                            std::string object,
+                            std::vector<std::string> write,
+                            std::string source,
+                            std::vector<std::string> read) {
+        plan.explain = logical_plan::explain_type::plan;
+        plan.explain_render_id = otterstax::explain::render_id;
+        auto cursor = co_await send_plan(std::move(plan));
+        OTX_ZONE_N("KafkaManager::explained");
+        if (!cursor || cursor->is_error()) {
+            co_return cursor ? cursor
+                             : cursor::make_cursor(resource_,
+                                                   core::error_t(core::error_code_t::internal_error,
+                                                                 std::pmr::string{"kafka: null cursor", resource_}));
+        }
+        std::vector<std::string> out;
+        out.push_back("Result: success or an error");
+        out.push_back("Kafka Insert on kafka." + object + std::string{otterstax::explain::published_to_kafka});
+        for (auto& line : write) {
+            out.push_back("  " + line);
+        }
+        std::string lead = "  ->  ";
+        for (const auto& line : otterstax::explain::lines_of(cursor->chunks())) {
+            // The batch plan reads its messages as rows given to it.
+            const auto leaf = source.empty() ? std::string::npos : line.find("Values Scan");
+            if (leaf == std::string::npos) {
+                out.push_back(lead + line);
+            } else {
+                out.push_back(lead + line.substr(0, leaf) + "Kafka Scan on kafka." + source +
+                              std::string{otterstax::explain::read_from_kafka});
+                for (const auto& detail : read) {
+                    out.push_back(std::string(lead.size() + leaf + 2, ' ') + detail);
+                }
+            }
+            lead = "      ";
+        }
+        co_return cursor::make_cursor(resource_, otterstax::explain::chunks_of(resource_, out));
+    }
+
+    actor_zeta::unique_future<cursor::cursor_t_ptr>
+    KafkaManager::write_rows(session_hash_t id, std::string relname, logical_plan::node_ptr source, bool explains) {
         // What the write needs after its first co_await, copied out of the
         // registry: another coroutine of this loop may change it meanwhile.
         std::vector<kafka_column_t> columns;
@@ -75,6 +147,35 @@ namespace otterstax::kafka {
             bootstrap = bootstrap_it->second;
         }
 
+        auto mismatched = [&] {
+            return cursor::make_cursor(
+                resource_,
+                core::error_t(core::error_code_t::datatype_mismatch,
+                              std::pmr::string{"kafka: INSERT into '" + relname +
+                                                   "' does not match its declared schema (column or type "
+                                                   "mismatch); nothing produced",
+                                               resource_}));
+        };
+        if (explains) {
+            const auto& rows = static_cast<const logical_plan::node_data_t&>(*source);
+            if (!chunk_matches_columns(resource_, rows.chunks(), columns)) {
+                co_return mismatched();
+            }
+            // Named, not written in the co_await: gcc 11 fails on an initializer list in its operand.
+            std::vector<std::string> write;
+            write.push_back("Sent: one JSON message per row to topic \"" + topic + "\": " + columns_text(columns));
+            write.push_back("Expected: the broker's confirmation of all messages or of none, no rows");
+            write.emplace_back(otterstax::explain::no_kafka_plan);
+            logical_plan::execution_plan_t plan{resource_, source, logical_plan::make_parameter_node(resource_)};
+            std::string no_source;
+            std::vector<std::string> no_read;
+            co_return co_await explained(std::move(plan),
+                                         relname,
+                                         std::move(write),
+                                         std::move(no_source),
+                                         std::move(no_read));
+        }
+
         // Materialise the rows by executing the insert's source subplan — no
         // table write; the topic is the store and the poller re-ingests them
         auto cursor = co_await send_plan(
@@ -96,13 +197,7 @@ namespace otterstax::kafka {
         // validate and serialize ALL of them or rows are silently dropped.
         const auto& chunks = cursor->chunks();
         if (!chunk_matches_columns(resource_, chunks, columns)) {
-            co_return cursor::make_cursor(
-                resource_,
-                core::error_t(core::error_code_t::datatype_mismatch,
-                              std::pmr::string{"kafka: INSERT into '" + relname +
-                                                   "' does not match its declared schema (column or type "
-                                                   "mismatch); nothing produced",
-                                               resource_}));
+            co_return mismatched();
         }
 
         auto serialized = chunk_to_json(resource_, chunks);
@@ -161,7 +256,7 @@ namespace otterstax::kafka {
     }
 
     actor_zeta::unique_future<cursor::cursor_t_ptr>
-    KafkaManager::add_stream_insert(session_hash_t id, std::string stream, std::string insert_sql) {
+    KafkaManager::insert_query(session_hash_t id, std::string stream, std::string insert_sql, bool explains) {
         // What the statement needs after its first co_await, copied out of the
         // registry: another coroutine of this loop may change it meanwhile.
         std::string out_topic;
@@ -172,6 +267,10 @@ namespace otterstax::kafka {
         std::string query_name;
         std::string group_id;
         std::vector<kafka_column_t> sink_columns;
+        // An EXPLAIN's: the source and the plan of a batch of its messages.
+        std::string source_topic;
+        std::vector<kafka_column_t> source_columns;
+        std::optional<logical_plan::execution_plan_t> batch;
         std::optional<actor_zeta::unique_future<cursor::cursor_t_ptr>> described;
         auto invalid = [this](const std::string& why) {
             return cursor::make_cursor(
@@ -241,6 +340,17 @@ namespace otterstax::kafka {
                 co_return invalid("unknown source '" + source_relname + "'");
             }
             sink_columns = sink_it->second.columns;
+            if (explains) {
+                source_columns = src_it->second.columns;
+                if (const auto topic = src_it->second.options.find("kafka_topic");
+                    topic != src_it->second.options.end()) {
+                    source_topic = topic->second;
+                }
+                batch.emplace(stream_batch_plan(resource_,
+                                                json_to_chunk(resource_, source_columns, {}),
+                                                stream_src->operators,
+                                                plan.value().parameters));
+            }
             described.emplace(describe_stream(dispatcher_address_,
                                               resource_,
                                               src_it->second.columns,
@@ -273,13 +383,32 @@ namespace otterstax::kafka {
                                                        "' SELECT output does not match the stream's schema",
                                                    resource_}));
             }
-            // An anonymous persistent query gets a unique internal name (own
-            // registry_/streams_/__sources entry, consumer group + producer txn id)
-            // The do-while skips any name a recovered query already holds
-            do {
-                query_name = stream + "__insert__" + std::to_string(insert_query_seq_++);
-            } while (registry_.count(query_name) != 0 || streams_.count(query_name) != 0);
-            group_id = "otterstax_insert_" + query_name;
+            if (!explains) {
+                // An anonymous persistent query gets a unique internal name (own
+                // registry_/streams_/__sources entry, consumer group + producer txn id)
+                // The do-while skips any name a recovered query already holds
+                do {
+                    query_name = stream + "__insert__" + std::to_string(insert_query_seq_++);
+                } while (registry_.count(query_name) != 0 || streams_.count(query_name) != 0);
+                group_id = "otterstax_insert_" + query_name;
+            }
+        }
+        if (explains) {
+            std::vector<std::string> write;
+            write.push_back("Sent: one JSON message per row to topic \"" + out_topic + "\": " +
+                            columns_text(out_columns));
+            write.push_back("Expected: the broker's confirmation of each batch, no rows");
+            write.emplace_back(otterstax::explain::no_kafka_plan);
+            write.push_back("Continuous: the plan below runs for each batch of new messages until the stream is dropped");
+            std::vector<std::string> read;
+            read.push_back("Sent: a subscription to topic \"" + source_topic + "\"");
+            read.push_back("Expected: JSON messages of " + columns_text(source_columns));
+            read.emplace_back(otterstax::explain::no_kafka_plan);
+            co_return co_await explained(std::move(*batch),
+                                         stream,
+                                         std::move(write),
+                                         source_relname,
+                                         std::move(read));
         }
 
         // Persist first so a restart relaunches it (kind='insert'; topic/bootstrap =

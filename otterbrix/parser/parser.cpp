@@ -145,12 +145,23 @@ core::result_wrapper_t<ParsedQueryDataPtr> GreenplumParser::parse(const std::str
         }
     }
     // The transformer lowers EXPLAIN to the INNER statement's plan with the
-    // explain mode stamped on it; the session reads such a plan as the inner
-    // statement (its kind, its result shape), so EXPLAIN is refused up front.
+    // explain mode stamped on it (execution_plan_t::explain), which is what
+    // tells it from the statement itself. Of the options it reads `analyze`
+    // alone, so another one is refused here rather than dropped (VERBOSE asks
+    // for what is shown anyway).
     if (tag == T_ExplainStmt) {
-        log_->error("parse: EXPLAIN is not supported by OtterStax");
-        return core::error_t{core::error_code_t::unimplemented_yet,
-                             std::pmr::string{"EXPLAIN is not supported by OtterStax", resource_}};
+        if (const auto* options = reinterpret_cast<::ExplainStmt*>(res)->options) {
+            for (const auto& cell : options->lst) {
+                const auto* option = reinterpret_cast<const ::DefElem*>(cell.data);
+                const std::string_view name{option->defname};
+                if (name != "analyze" && name != "verbose") {
+                    const std::string what = "EXPLAIN option \"" + std::string{name} + "\" is not supported";
+                    log_->error("parse: {}", what);
+                    return core::error_t{core::error_code_t::unimplemented_yet,
+                                         std::pmr::string{what.c_str(), resource_}};
+                }
+            }
+        }
     }
     // A setting of the whole server — ALTER SYSTEM SET / RESET (ALL), ALTER
     // DATABASE ... SET / RESET, ALTER ROLE ... SET / RESET: every other
@@ -192,6 +203,11 @@ core::result_wrapper_t<ParsedQueryDataPtr> GreenplumParser::parse(const std::str
     if (finalized.has_error()) {
         log_->error("parse: finalize failed: {}", finalized.error().what.c_str());
         return finalized.convert_error<ParsedQueryDataPtr>();
+    }
+    if (finalized.value().explain == logical_plan::explain_type::analyze) {
+        log_->error("parse: EXPLAIN ANALYZE is not supported");
+        return core::error_t{core::error_code_t::unimplemented_yet,
+                             std::pmr::string{"EXPLAIN ANALYZE is not supported", resource_}};
     }
     give_fromless_filters_a_row(finalized.value());
     // The last sub-query is the statement; the ones before it are the

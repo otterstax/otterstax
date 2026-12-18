@@ -2,6 +2,7 @@
 // Copyright 2025-2026  OtterStax
 
 #include "sql_query_generator.hpp"
+#include "sql_function_generator.hpp"
 
 #include "utility/tracy_profiler.hpp"
 
@@ -28,13 +29,12 @@
 #include <components/logical_plan/node_sort.hpp>
 #include <components/logical_plan/node_update.hpp>
 #include <components/logical_plan/param_storage.hpp>
-#include <components/compute/function.hpp>
 #include <components/types/operations_helper.hpp>
-#include <components/vector/operations/apply_quantified.hpp>
 #include <components/vector/vector.hpp>
 #include <core/date/date_to_string.hpp>
 #include <core/pmr.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cctype>
@@ -42,14 +42,13 @@
 #include <cstdio>
 #include <limits>
 #include <optional>
-#include <algorithm>
 #include <span>
 #include <sstream>
 #include <string>
-#include <unordered_set>
-#include <vector>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 using namespace components::types;
 using namespace components::logical_plan;
@@ -75,122 +74,19 @@ namespace {
     constexpr std::string_view hidden_having_prefix = "__having_";
     constexpr std::string_view hidden_group_key_prefix = "__group_key_";
 
-    // A column a query over relations (a JOIN tree, a derived table) reads: the SQL that names it
-    // (`t0`.`price`, `d1`.`total`) and its engine type, where the tree states one.
-    struct source_column_t {
-        std::string sql;
-        std::optional<complex_logical_type> type;
-        // A column of the side a ClickHouse outer JOIN pads whose type no Nullable holds (Array,
-        // Tuple, Map): join_use_nulls leaves it its type's default ([], an empty tuple) where the
-        // engine has NULL, so no clause above the JOIN may read it.
-        bool padded_without_null{false};
-    };
-    using source_columns_t = std::vector<source_column_t>;
-
-    // Invariant inputs every writer needs, plus the first error seen. The
-    // expression walkers below are deeply recursive, so they stay void and bail at
-    // entry when the context is already failed — checking a return value at every
-    // recursive call would be both unreadable and easy to get wrong. First error
-    // wins, mirroring the engine transformer's own error_ member.
-    struct gen_ctx_t {
-        backend_type_t backend;
-        const storage_parameters* parameters;
-        std::pmr::memory_resource* resource;
-        // The alias tables' memory: an arena local to generate_query's frame
-        // (every path to collect_aliases runs under it). Errors stay on
-        // `resource`, which outlives the call.
-        std::pmr::memory_resource* scratch{nullptr};
-        core::error_t error{core::error_t::no_error()};
-
-        // The clause being written, as an error message names it.
-        std::string_view clause{"query"};
-        // Output aliases of the current SELECT visible to the clause being
-        // written, and whether a reference to a computed one is written as the
-        // expression itself instead of the alias.
-        const std::pmr::unordered_map<std::string_view, const expression_i*>* aliases{nullptr};
-        bool expand_computed_aliases{false};
-        // The two tables of an UPDATE ... FROM / DELETE ... USING: a column is
-        // written qualified by the table its key's position names. Null outside such
-        // a statement, where one table makes every bare name unambiguous.
-        const qualified_name_t* left_table{nullptr};
-        const qualified_name_t* right_table{nullptr};
-        // The number of columns of `left_table`: the validator numbers a key of such a
-        // statement over the target's columns followed by the source's, so a position
-        // below it is the target's and one at or past it the source's.
-        std::size_t left_width{0};
-        // The ids the transformer gave the two tables of such a statement (the DML node's and its
-        // source child's): a key naming one by its id is that table's.
-        components::expressions::source_element_id_t left_element{components::expressions::NO_SOURCE_ELEMENT};
-        components::expressions::source_element_id_t right_element{components::expressions::NO_SOURCE_ELEMENT};
-        // How the columns are spelled on the backend: of the one table of a
-        // single-table statement (`columns`), of the two tables of a two-table
-        // one (`left_columns` / `right_columns`, by the key's side). Null: as the
-        // plan names them.
-        const sql_gen::column_map_t* columns{nullptr};
-        const sql_gen::column_map_t* left_columns{nullptr};
-        const sql_gen::column_map_t* right_columns{nullptr};
-        sql_gen::generation_options_t options{};
-        // A query over relations (a JOIN tree, a derived table; validated tree only): the columns
-        // its FROM outputs, numbered as the engine numbers them (a column key's path), and, while
-        // a JOIN's ON condition is written, the columns of its two sides (the validator numbers an
-        // ON key over the left side's columns followed by the right side's: a position below the
-        // left side's width is the left's, one past it the right's, less that width). Null outside
-        // such a query: a column is named by the plan's name.
-        const source_columns_t* source{nullptr};
-        const source_columns_t* left_source{nullptr};
-        const source_columns_t* right_source{nullptr};
-        // The tables a query over relations reads, found by their node, and the number the next
-        // relation alias (`t0`, `d1`, ...) takes.
-        std::span<const sql_gen::relation_t> relations{};
-        int next_alias{0};
-        // The names every output of the SELECT being written takes (`AS <name>`), by position: a
-        // derived table's outputs, which the query around it names. Null: a computed output is
-        // named by its alias, a column by itself.
-        const std::vector<std::string>* output_names{nullptr};
-        // A ClickHouse outer join was written: the statement ends with SETTINGS join_use_nulls = 1.
-        bool clickhouse_outer_join{false};
-        // HAVING / ORDER BY of a grouped query over relations: a column key there is numbered by
-        // the group's outputs, not by what the FROM outputs, so it is read by its output name.
-        bool keys_name_outputs{false};
-        // An UPDATE assignment was left to MySQL's store into the column (statement_needs_t).
-        bool strict_store{false};
-        // The rows of an INSERT's VALUES are being written, and (ClickHouse) a TIMESTAMP / TIMESTAMPTZ
-        // of them was written as UTC text: the VALUES needs SETTINGS date_time_input_format = 'best_effort'
-        // (write_temporal_literal).
-        bool values_rows{false};
-        bool values_text_datetime{false};
-
-        bool failed() const noexcept { return error.contains_error(); }
-        void fail(core::error_code_t code, std::string_view msg) {
-            if (!failed()) {
-                error = core::error_t(code, std::pmr::string{msg.data(), msg.size(), resource});
-            }
-        }
-        void fail(core::error_code_t code, std::string_view msg, const std::string& detail) {
-            if (!failed()) {
-                std::pmr::string what{msg.data(), msg.size(), resource};
-                what.append(detail.data(), detail.size());
-                error = core::error_t(code, std::move(what));
-            }
-        }
-        // "<clause> …", so one walker phrases the same malformed-plan error for
-        // every clause it serves.
-        void fail_clause(core::error_code_t code, std::string_view suffix) {
-            if (!failed()) {
-                std::pmr::string what{clause.data(), clause.size(), resource};
-                what.append(suffix.data(), suffix.size());
-                error = core::error_t(code, std::move(what));
-            }
-        }
-        void fail_unsupported() {
-            if (!failed()) {
-                std::pmr::string what{"unsupported ", resource};
-                what.append(clause.data(), clause.size());
-                what.append(" expression");
-                error = core::error_t(core::error_code_t::unimplemented_yet, std::move(what));
-            }
-        }
-    };
+    using sql_gen::detail::check_arity;
+    using sql_gen::detail::check_pg_text_operand;
+    using sql_gen::detail::gen_ctx_t;
+    using sql_gen::detail::operand_type;
+    using sql_gen::detail::source_column_t;
+    using sql_gen::detail::source_columns_t;
+    using sql_gen::detail::substring_bound;
+    using sql_gen::detail::write_call;
+    using sql_gen::detail::write_function;
+    using sql_gen::detail::write_infix;
+    using sql_gen::detail::write_named_call;
+    using sql_gen::detail::write_operand;
+    using sql_gen::detail::write_whitelisted_call;
 
     // Outputs of the current SELECT's group node, keyed by their output alias. A
     // key that names one of them is rendered as the expression itself where the
@@ -202,9 +98,7 @@ namespace {
     // identifier the generator emits). PostgreSQL identifiers
     // are double-quoted; MySQL and ClickHouse use backticks. The quote
     // character itself is doubled when embedded.
-    char ident_quote_char(backend_type_t backend) {
-        return backend == backend_type_t::PostgreSQL ? '"' : '`';
-    }
+    char ident_quote_char(backend_type_t backend) { return backend == backend_type_t::PostgreSQL ? '"' : '`'; }
 
     // ClickHouse reads a backslash inside a quoted identifier as an escape, so
     // there it is doubled as well; MySQL and PostgreSQL take it literally.
@@ -457,16 +351,13 @@ namespace {
     // constant E'...' always reads it as an escape: a PostgreSQL value holding a
     // backslash is written E'...' with the backslash doubled, which reads the
     // same under either setting; one without keeps the plain form, which does too.
-    bool backslash_escapes(backend_type_t backend) noexcept {
-        return backend != backend_type_t::PostgreSQL;
-    }
+    bool backslash_escapes(backend_type_t backend) noexcept { return backend != backend_type_t::PostgreSQL; }
 
     // Single-quoted literal: the embedded quote doubled on every backend (the
     // only form MySQL also honours under NO_BACKSLASH_ESCAPES), the backslash
     // doubled where the dialect treats it as an escape — on PostgreSQL inside E'...'.
     void write_string_literal(std::stringstream& stream, std::string_view str, backend_type_t backend) {
-        const bool escape_backslash =
-            backslash_escapes(backend) || str.find('\\') != std::string_view::npos;
+        const bool escape_backslash = backslash_escapes(backend) || str.find('\\') != std::string_view::npos;
         if (escape_backslash && backend == backend_type_t::PostgreSQL) {
             stream << 'E';
         }
@@ -844,8 +735,7 @@ namespace {
     // fallback once it runs.
     const components::vector::vector_t* bound_value(core::parameter_id_t id, const gen_ctx_t& ctx) {
         if (ctx.parameters == nullptr || !ctx.parameters->is_valid(id) ||
-            (ctx.options.placeholders &&
-             ctx.parameters->kind(id) == components::vector::parameter_kind::execution)) {
+            (ctx.options.placeholders && ctx.parameters->kind(id) == components::vector::parameter_kind::execution)) {
             return nullptr;
         }
         return &ctx.parameters->at(id);
@@ -888,7 +778,6 @@ namespace {
 
     void write_expr(std::stringstream& stream, const expression_i& expr, gen_ctx_t& ctx);
     void write_predicate(std::stringstream& stream, const expression_i& expr, gen_ctx_t& ctx);
-    void write_operand(std::stringstream& stream, const param_storage& param, gen_ctx_t& ctx);
 
     // A grouping-key marker names the key, not an output column. The transformer
     // appends a copy of a computed key next to its marker, and it is that copy —
@@ -1157,7 +1046,9 @@ namespace {
         }
         write_column(stream, key, ctx);
     }
+} // namespace
 
+namespace sql_gen::detail {
     // Fewer or more operands than the operator takes is a malformed plan, not a
     // dialect gap.
     bool check_arity(size_t operands, size_t expected, gen_ctx_t& ctx) {
@@ -1226,86 +1117,6 @@ namespace {
         stream << ")";
     }
 
-    // Every function the engine's transformer can name in a plan, and how each
-    // dialect spells it. A name that is not here has no agreed spelling: emitting
-    // it anyway would call whatever the backend happens to have under that name —
-    // a different function, or none at all — so an unlisted name is
-    // unimplemented_yet and the statement is not pushed down. An empty spelling
-    // means that dialect has no equivalent. The spelling is per dialect because
-    // ClickHouse matches its own function names case-sensitively; the
-    // SQL-standard aggregates it does register case-insensitively, so those keep
-    // the single uppercase spelling all three accept.
-    struct function_spelling_t {
-        std::string_view engine_name;
-        std::string_view mysql;
-        std::string_view postgres;
-        std::string_view clickhouse;
-    };
-
-    // pow / sqrt / cbrt / factorial / abs are spelled by write_function itself:
-    // PostgreSQL writes pow as its `^` operator, and the MySQL / ClickHouse gaps
-    // name the missing operation in their own message. like_match is the LIKE
-    // carrier and never reaches a call.
-    constexpr std::array<function_spelling_t, 11> function_spellings{{
-        {"count", "COUNT", "COUNT", "COUNT"},
-        {"sum", "SUM", "SUM", "SUM"},
-        {"min", "MIN", "MIN", "MIN"},
-        {"max", "MAX", "MAX", "MAX"},
-        {"avg", "AVG", "AVG", "AVG"},
-        {"lower", "LOWER", "LOWER", "lower"},
-        {"upper", "UPPER", "UPPER", "upper"},
-        // Otterbrix rc-8 counts Unicode code points.
-        {"length", "CHAR_LENGTH", "CHAR_LENGTH", "lengthUTF8"},
-        {"coalesce", "COALESCE", "COALESCE", "coalesce"},
-        {"greatest", "GREATEST", "GREATEST", "greatest"},
-        {"least", "LEAST", "LEAST", "least"}}};
-
-    std::string_view dialect_spelling(const function_spelling_t& entry, backend_type_t backend) {
-        switch (backend) {
-            case backend_type_t::PostgreSQL:
-                return entry.postgres;
-            case backend_type_t::ClickHouse:
-                return entry.clickhouse;
-            default:
-                return entry.mysql;
-        }
-    }
-
-    // A call of a function the whitelist names, written in the dialect's own
-    // spelling. Both refusals are unimplemented_yet: the statement is expressible,
-    // just not as SQL this backend would run the same way.
-    void write_whitelisted_call(std::stringstream& stream,
-                                std::string_view function,
-                                const std::pmr::vector<param_storage>& args,
-                                bool distinct,
-                                bool star,
-                                gen_ctx_t& ctx) {
-        if (ctx.failed()) {
-            return;
-        }
-        const function_spelling_t* entry = nullptr;
-        for (const auto& candidate : function_spellings) {
-            if (candidate.engine_name == function) {
-                entry = &candidate;
-                break;
-            }
-        }
-        if (entry == nullptr) {
-            ctx.fail(core::error_code_t::unimplemented_yet,
-                     "function is not pushed down to the backend: ",
-                     std::string{function});
-            return;
-        }
-        const std::string_view spelling = dialect_spelling(*entry, ctx.backend);
-        if (spelling.empty()) {
-            ctx.fail(core::error_code_t::unimplemented_yet,
-                     "function is not supported by this backend: ",
-                     std::string{function});
-            return;
-        }
-        write_call(stream, spelling, args, distinct, star, ctx);
-    }
-
     // fn(args) with the name spelled exactly as given: a ClickHouse function
     // name is case-sensitive, so the dialect's own spelling is passed in.
     void write_named_call(std::stringstream& stream,
@@ -1341,7 +1152,9 @@ namespace {
         write_operand(stream, args[1], ctx);
         stream << ")";
     }
+} // namespace sql_gen::detail
 
+namespace {
     void write_prefix(std::stringstream& stream,
                       const std::pmr::vector<param_storage>& args,
                       std::string_view open,
@@ -1366,156 +1179,6 @@ namespace {
         const auto text = operand.str();
         stream << (!text.empty() && text.front() == '-' ? "(- " : "(-") << text << ")";
     }
-
-    // SQL LIKE / ILIKE, which the engine lowers to a like_match call of (subject, pattern, mode):
-    // the mode is a UTINYINT bit set (vector::operations::match_flags_of) — glob (a LIKE pattern),
-    // case_insensitive, negate. The pattern travels as the LIKE pattern itself, so LIKE is the only
-    // spelling that keeps its meaning. A mode without glob is a regular expression, which no single
-    // spelling covers on all three dialects.
-    void write_like(std::stringstream& stream, const function_expression_t& call, gen_ctx_t& ctx) {
-        static constexpr std::string_view no_regex = "a regular-expression match is not generated for this backend";
-        const auto& args = call.args();
-        if (args.size() != 3 || !is_parameter(args[2])) {
-            ctx.fail(core::error_code_t::unimplemented_yet, no_regex);
-            return;
-        }
-        // The mode is a literal the transformer wrote: it is known in the offer's probe too.
-        if (ctx.parameters == nullptr || !ctx.parameters->is_valid(as_parameter(args[2]))) {
-            if (ctx.options.placeholders) {
-                write_operand(stream, args[0], ctx);
-                stream << " LIKE ";
-                write_operand(stream, args[1], ctx);
-                return;
-            }
-            ctx.fail(core::error_code_t::invalid_parameter, "plan references a parameter but no parameters were bound");
-            return;
-        }
-        const auto& mode_value = ctx.parameters->at(as_parameter(args[2]));
-        if (mode_value.is_null(0) || mode_value.type().type() != logical_type::UTINYINT) {
-            ctx.fail(core::error_code_t::unimplemented_yet, no_regex);
-            return;
-        }
-        const auto flags = components::vector::operations::match_flags_of(mode_value.get_value<uint8_t>(0));
-        if (!flags.glob) {
-            ctx.fail(core::error_code_t::unimplemented_yet, no_regex);
-            return;
-        }
-        // MySQL has no ILIKE; LOWER() on both sides is case-insensitive whatever the column
-        // collation. A case-sensitive LIKE follows the collation there.
-        const bool lower_both = flags.case_insensitive && ctx.backend == backend_type_t::MySQL;
-        auto write_side = [&stream, &ctx, lower_both](const param_storage& operand) {
-            if (lower_both) {
-                stream << "LOWER(";
-                write_operand(stream, operand, ctx);
-                stream << ")";
-                return;
-            }
-            write_operand(stream, operand, ctx);
-        };
-        write_side(args[0]);
-        stream << (flags.negate ? " NOT " : " ") << ((flags.case_insensitive && !lower_both) ? "ILIKE " : "LIKE ");
-        write_side(args[1]);
-    }
-
-    std::optional<complex_logical_type> operand_type(const param_storage& operand, gen_ctx_t& ctx);
-    bool substring_bound(const param_storage& operand, int32_t minimum, const gen_ctx_t& ctx);
-    bool check_pg_text_operand(const param_storage& operand, std::string_view function, gen_ctx_t& ctx);
-
-    void write_substring(std::stringstream& stream, const function_expression_t& call, gen_ctx_t& ctx) {
-        const auto& args = call.args();
-        if (args.size() != 2 && args.size() != 3) {
-            ctx.fail(core::error_code_t::invalid_parameter, "substring expects two or three arguments");
-            return;
-        }
-        if (ctx.backend == backend_type_t::PostgreSQL) {
-            // PostgreSQL and Otterbrix agree on the bounds, but PostgreSQL takes int4.
-            if (ctx.options.validated) {
-                for (const auto& bound : std::span{args}.subspan(1)) {
-                    const auto type = operand_type(bound, ctx);
-                    const auto logical = type ? type->type() : logical_type::NA;
-                    const bool fits_int4 = logical == logical_type::TINYINT ||
-                                           logical == logical_type::SMALLINT ||
-                                           logical == logical_type::INTEGER;
-                    if (!fits_int4 && !substring_bound(bound, std::numeric_limits<int32_t>::min(), ctx)) {
-                        ctx.fail(core::error_code_t::unimplemented_yet,
-                                 "PostgreSQL substring requires bounds that fit int4");
-                        return;
-                    }
-                }
-            }
-            if (!check_pg_text_operand(args[0], "substring", ctx)) {
-                return;
-            }
-        } else if (!substring_bound(args[1], 1, ctx) ||
-                   (args.size() == 3 && !substring_bound(args[2], 0, ctx))) {
-            // MySQL and ClickHouse count negative starts from the end.
-            ctx.fail(core::error_code_t::unimplemented_yet,
-                     "substring bounds require a positive start and a nonnegative length known at generation");
-            return;
-        }
-        write_call(stream, ctx.backend == backend_type_t::ClickHouse ? "substringUTF8" : "SUBSTRING",
-                   args, false, false, ctx);
-    }
-
-    // A function call. The names below are how the engine lowers the PostgreSQL
-    // operators `^` (power), `|/` (square root), `||/` (cube root), `!` / `!!`
-    // (factorial) and `@` (absolute value): each dialect spells them
-    // differently, and MySQL / ClickHouse have no equivalent for some.
-    void write_function(std::stringstream& stream, const function_expression_t& call, gen_ctx_t& ctx) {
-        const bool pg = ctx.backend == backend_type_t::PostgreSQL;
-        const bool ch = ctx.backend == backend_type_t::ClickHouse;
-        const std::string& name = call.name();
-        const auto& args = call.args();
-        if (name == components::compute::like_match_name) {
-            write_like(stream, call, ctx);
-            return;
-        }
-        if (name == "substring") {
-            write_substring(stream, call, ctx);
-            return;
-        }
-        if (name == "length" && pg) {
-            if (check_arity(args.size(), 1, ctx) && check_pg_text_operand(args[0], name, ctx)) {
-                write_call(stream, "CHAR_LENGTH", args, false, false, ctx);
-            }
-            return;
-        }
-        if (name == "pow") {
-            if (pg) {
-                write_infix(stream, args, " ^ ", ctx);
-            } else {
-                write_named_call(stream, ch ? "pow" : "POWER", args, 2, ctx);
-            }
-            return;
-        }
-        if (name == "sqrt") {
-            write_named_call(stream, ch ? "sqrt" : "SQRT", args, 1, ctx);
-            return;
-        }
-        if (name == "cbrt") {
-            if (pg || ch) {
-                write_named_call(stream, "cbrt", args, 1, ctx);
-            } else {
-                ctx.fail(core::error_code_t::unimplemented_yet, "cube root is not supported by this backend");
-            }
-            return;
-        }
-        if (name == "factorial") {
-            if (pg) {
-                write_named_call(stream, "factorial", args, 1, ctx);
-            } else {
-                ctx.fail(core::error_code_t::unimplemented_yet, "factorial is not supported by this backend");
-            }
-            return;
-        }
-        if (name == "abs") {
-            write_named_call(stream, ch ? "abs" : "ABS", args, 1, ctx);
-            return;
-        }
-        write_whitelisted_call(stream, name, args, call.is_distinct(), call.has_star_argument(), ctx);
-    }
-
-    std::optional<complex_logical_type> operand_type(const param_storage& operand, gen_ctx_t& ctx);
 
     // AVG over a DECIMAL(p, s) column. The engine answers DECIMAL(p, s): the exact sum divided by the
     // count, rounded once, half away from zero (otterbrix decimal_average). A backend's division
@@ -1664,7 +1327,9 @@ namespace {
     bool stated(const complex_logical_type& type) noexcept {
         return type.type() != logical_type::INVALID && type.type() != logical_type::NA;
     }
+} // namespace
 
+namespace sql_gen::detail {
     // The engine type of an operand where the tree states it: a column the column map types (whole:
     // a DECIMAL with its width and scale; one without them states nothing), an output alias of the
     // SELECT, a bound parameter, a nested expression's stamped result type. nullopt: not known (a
@@ -1739,7 +1404,9 @@ namespace {
         }
         return std::nullopt;
     }
+} // namespace sql_gen::detail
 
+namespace {
     // What a numeric CAST does to a value as the engine runs it (otterbrix
     // components/casts/default_casts.cpp):
     //  - lossless: every value of the source is the same value of the target — an integer into an
@@ -1822,7 +1489,9 @@ namespace {
         }
         return std::nullopt;
     }
+} // namespace
 
+namespace sql_gen::detail {
     // TODO: Carry PostgreSQL column types into SQL generation before pushing down column operands.
     // The engine maps CHAR(n) and BYTEA to TEXT, but their values are translated differently on read.
     bool check_pg_text_operand(const param_storage& operand, std::string_view function, gen_ctx_t& ctx) {
@@ -1874,12 +1543,13 @@ namespace {
                 return false;
         }
     }
+} // namespace sql_gen::detail
 
+namespace {
     bool bound_integer_in_range(const param_storage& operand, const complex_logical_type& target, gen_ctx_t& ctx) {
         const logical_type to = target.type();
         const auto parameter = parameter_of(operand);
-        if (!parameter || ctx.parameters == nullptr || !is_integer(to) ||
-            integral_bytes(to) > 8) {
+        if (!parameter || ctx.parameters == nullptr || !is_integer(to) || integral_bytes(to) > 8) {
             return false;
         }
         const auto* bound = bound_value(*parameter, ctx);
@@ -1994,8 +1664,7 @@ namespace {
 
     bool bound_exact_value_preserved(const param_storage& operand, const complex_logical_type& target, gen_ctx_t& ctx) {
         const auto parameter = parameter_of(operand);
-        if (!parameter || ctx.parameters == nullptr ||
-            target.type() != logical_type::DECIMAL) {
+        if (!parameter || ctx.parameters == nullptr || target.type() != logical_type::DECIMAL) {
             return false;
         }
         const auto* bound = bound_value(*parameter, ctx);
@@ -2582,6 +2251,13 @@ namespace {
         }
         // SQL LIKE arrives as a function call, so a bare function can be the
         // whole predicate.
+        if (ctx.backend == backend_type_t::PostgreSQL &&
+            (expr.result_type().type() == logical_type::LIST || expr.result_type().type() == logical_type::ARRAY)) {
+            // pg_to_chunk currently reads PostgreSQL array OIDs as TEXT, which has no cast to LIST in conform.
+            // Nested array expressions under scalar functions (e.g. cardinality(ARRAY[...])) still push down.
+            ctx.fail(core::error_code_t::unimplemented_yet, "PostgreSQL array-valued projection is not supported yet");
+            return;
+        }
         write_expr(stream, expr, ctx);
     }
 
@@ -2602,6 +2278,13 @@ namespace {
                 write_column(stream, scalar.key(), ctx);
                 return;
             }
+        }
+        if (ctx.backend == backend_type_t::PostgreSQL &&
+            (expr.result_type().type() == logical_type::LIST || expr.result_type().type() == logical_type::ARRAY)) {
+            // pg_to_chunk currently reads PostgreSQL array OIDs as TEXT, which has no cast to LIST in conform.
+            // Nested array expressions under scalar functions (e.g. cardinality(ARRAY[...])) still push down.
+            ctx.fail(core::error_code_t::unimplemented_yet, "PostgreSQL array-valued projection is not supported yet");
+            return;
         }
         write_expr(stream, expr, ctx);
         if (!expr.key().is_null()) {
@@ -2852,10 +2535,8 @@ namespace {
 
     // A query block read as a relation: `(SELECT ... ) AS dN`, every output named as the engine
     // names it, which is how the query around it addresses the column.
-    void write_derived(std::stringstream& stream,
-                       const node_aggregate_t* block,
-                       source_columns_t& columns,
-                       gen_ctx_t& ctx) {
+    void
+    write_derived(std::stringstream& stream, const node_aggregate_t* block, source_columns_t& columns, gen_ctx_t& ctx) {
         auto names = derived_output_names(*block, ctx);
         if (!names) {
             return;
@@ -3084,7 +2765,8 @@ namespace {
             stream << ")";
         }
         // Checked once the left side's width is known: an ON key's position says its side.
-        if (ch && !always && !ctx.failed() && !clickhouse_join_condition(*join.expressions().front(), type, left.size())) {
+        if (ch && !always && !ctx.failed() &&
+            !clickhouse_join_condition(*join.expressions().front(), type, left.size())) {
             ctx.fail(core::error_code_t::unimplemented_yet,
                      "ClickHouse runs a JOIN ON equalities between the two sides, with conditions only on the "
                      "side an outer join does not preserve");
@@ -3112,10 +2794,9 @@ namespace {
             // be: such a column of the padded side keeps its default value where the engine has NULL.
             auto mark = [](source_columns_t& side) {
                 for (auto& column : side) {
-                    if (column.type && (column.type->type() == logical_type::LIST ||
-                                        column.type->type() == logical_type::ARRAY ||
-                                        column.type->type() == logical_type::STRUCT ||
-                                        column.type->type() == logical_type::MAP)) {
+                    if (column.type &&
+                        (column.type->type() == logical_type::LIST || column.type->type() == logical_type::ARRAY ||
+                         column.type->type() == logical_type::STRUCT || column.type->type() == logical_type::MAP)) {
                         column.padded_without_null = true;
                     }
                 }
@@ -3456,8 +3137,7 @@ namespace {
             stream << "*";
         }
         if (output_names != nullptr && output != output_names->size()) {
-            ctx.fail(core::error_code_t::invalid_parameter,
-                     "a derived table writes fewer columns than it outputs");
+            ctx.fail(core::error_code_t::invalid_parameter, "a derived table writes fewer columns than it outputs");
             return;
         }
         stream << " FROM " << from_text.str();
@@ -3635,9 +3315,7 @@ namespace {
     }
 
     // target.name is the indexed table; target.from_name carries the index.
-    void generate_drop_index(std::stringstream& stream,
-                             const sql_gen::statement_target_t& target,
-                             gen_ctx_t& ctx) {
+    void generate_drop_index(std::stringstream& stream, const sql_gen::statement_target_t& target, gen_ctx_t& ctx) {
         if (target.from_name.collection.t.empty()) {
             ctx.fail(core::error_code_t::invalid_parameter, "DROP INDEX without an index name");
             return;
@@ -3650,7 +3328,7 @@ namespace {
                 stream << "DROP INDEX ";
                 quote_ident(stream,
                             target.name.schema.t.empty() ? std::string_view{"public"}
-                                                       : std::string_view{target.name.schema.t},
+                                                         : std::string_view{target.name.schema.t},
                             backend);
                 stream << ".";
                 quote_ident(stream, target.from_name.collection.t, backend);
@@ -4029,8 +3707,8 @@ namespace {
             ctx.right_table = &target.from_name;
             ctx.left_width = target.all_columns.size();
             ctx.left_element = node->source_element();
-            ctx.right_element = parts.source != nullptr ? parts.source->source_element()
-                                                        : components::expressions::NO_SOURCE_ELEMENT;
+            ctx.right_element =
+                parts.source != nullptr ? parts.source->source_element() : components::expressions::NO_SOURCE_ELEMENT;
             ctx.left_columns = target.columns;
             ctx.right_columns = target.from_columns;
         }
@@ -4090,8 +3768,8 @@ namespace {
             ctx.right_table = &target.from_name;
             ctx.left_width = target.all_columns.size();
             ctx.left_element = node->source_element();
-            ctx.right_element = parts.source != nullptr ? parts.source->source_element()
-                                                        : components::expressions::NO_SOURCE_ELEMENT;
+            ctx.right_element =
+                parts.source != nullptr ? parts.source->source_element() : components::expressions::NO_SOURCE_ELEMENT;
             ctx.left_columns = target.columns;
             ctx.right_columns = target.from_columns;
         }
@@ -4228,8 +3906,7 @@ namespace {
                 // INSERT ... SELECT: the source is a table of the same backend,
                 // which the caller names as the statement's second table.
                 if (target.from_name.collection.t.empty()) {
-                    ctx.fail(core::error_code_t::invalid_parameter,
-                             "INSERT ... SELECT: the source table is not named");
+                    ctx.fail(core::error_code_t::invalid_parameter, "INSERT ... SELECT: the source table is not named");
                     return;
                 }
                 const auto* outer = ctx.columns;
@@ -4431,14 +4108,15 @@ namespace sql_gen {
         return stream.str();
     }
 
-    core::result_wrapper_t<std::string> generate_table_read(backend_type_t backend,
-                                                            const statement_target_t& target,
-                                                            std::span<const std::size_t> columns,
-                                                            std::span<const components::expressions::expression_ptr> where,
-                                                            const storage_parameters* parameters,
-                                                            std::int64_t limit,
-                                                            std::pmr::memory_resource* resource,
-                                                            generation_options_t options) {
+    core::result_wrapper_t<std::string>
+    generate_table_read(backend_type_t backend,
+                        const statement_target_t& target,
+                        std::span<const std::size_t> columns,
+                        std::span<const components::expressions::expression_ptr> where,
+                        const storage_parameters* parameters,
+                        std::int64_t limit,
+                        std::pmr::memory_resource* resource,
+                        generation_options_t options) {
         OTX_ZONE_N("sql_gen::generate_table_read");
         gen_ctx_t ctx{backend, parameters, resource};
         ctx.options = options;
@@ -4458,7 +4136,8 @@ namespace sql_gen {
         } else {
             for (std::size_t i = 0; i < columns.size(); ++i) {
                 if (columns[i] >= target.all_columns.size()) {
-                    ctx.fail(core::error_code_t::invalid_parameter, "a table read of a column past the table's columns");
+                    ctx.fail(core::error_code_t::invalid_parameter,
+                             "a table read of a column past the table's columns");
                     break;
                 }
                 stream << (i == 0 ? "" : ", ");
@@ -4573,5 +4252,4 @@ namespace sql_gen {
         stream << ";";
         return stream.str();
     }
-
 } // namespace sql_gen

@@ -287,6 +287,8 @@ namespace frontend::postgres {
                 return {"SET"};
             case T_VariableShowStmt:
                 return {"SHOW"};
+            case T_ExplainStmt:
+                return {"EXPLAIN"};
             default:
                 return {"COMMAND"};
         }

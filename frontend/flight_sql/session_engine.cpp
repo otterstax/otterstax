@@ -34,6 +34,9 @@ namespace flight::engine {
             throw core::EngineError(std::string{"Error while "} + stage + ": " + answer.error().what.c_str());
         }
 
+        // A statement whose answer is rows the client reads: its schema is known from the prepare.
+        bool answers_rows(NodeTag tag) { return tag == NodeTag::T_SelectStmt || tag == NodeTag::T_ExplainStmt; }
+
         // The schema handed out is the stream's contract: a row-producing
         // statement whose columns the batch stream cannot encode (a nested
         // STRUCT/LIST) is refused before a ticket exists, exactly where the
@@ -293,7 +296,7 @@ namespace flight::engine {
         // same path and answers an empty dataset: the python flightsql client
         // drives EVERYTHING through the query RPC.
         const auto [id, prepared_payload] = prepare_fresh(session, query);
-        if (prepared_payload.tag == NodeTag::T_SelectStmt) {
+        if (answers_rows(prepared_payload.tag)) {
             if (prepared_payload.parameter_count > 0) {
                 throw core::EngineError("the statement has " + std::to_string(prepared_payload.parameter_count) +
                                         " unbound parameter(s); bind them through a prepared statement");
@@ -348,7 +351,7 @@ namespace flight::engine {
         prepared.query = query;
         prepared.statement = id;
         prepared.parameter_count = payload.parameter_count;
-        if (payload.tag == NodeTag::T_SelectStmt) {
+        if (answers_rows(payload.tag)) {
             // The schema handed out at CreatePreparedStatement is the
             // statement's contract; a row-producing statement whose prepare
             // left it unresolved cannot be served — its DoGet would stream rows

@@ -143,7 +143,7 @@ TEST_CASE("spark transactions: a statement classify_sql refuses inside a block f
     CHECK(sessions.sessions_in_block() == 1);
 
     // Refused by the frontend before the session runs anything.
-    const auto refused = client.sql("EXPLAIN SELECT 1");
+    const auto refused = client.sql("EXPLAIN ANALYZE SELECT 1");
     CHECK(refused.error_code() == grpc::StatusCode::INVALID_ARGUMENT);
 
     // The block failed behind it, as any error inside a block fails it.
@@ -155,7 +155,7 @@ TEST_CASE("spark transactions: a statement classify_sql refuses inside a block f
     require_ok(client.sql("ROLLBACK"), "ROLLBACK");
     CHECK(sessions.sessions_in_block() == 0);
     // Outside a block a refusal fails nothing.
-    CHECK(client.sql("EXPLAIN SELECT 1").error_code() == grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK(client.sql("EXPLAIN ANALYZE SELECT 1").error_code() == grpc::StatusCode::INVALID_ARGUMENT);
     require_ok(client.sql("INSERT INTO local.spx.t (id) VALUES (3)"), "INSERT after the refusal");
     server.stop();
 }

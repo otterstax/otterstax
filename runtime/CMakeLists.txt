@@ -6,11 +6,13 @@ project(runtime)
 set(${PROJECT_NAME}_HEADERS
     runtime.hpp
     engine.hpp
+    explain_renderer.hpp
 )
 
 set(${PROJECT_NAME}_SOURCES
     runtime.cpp
     engine.cpp
+    explain_renderer.cpp
 )
 
 add_library(${PROJECT_NAME} STATIC

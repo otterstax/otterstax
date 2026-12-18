@@ -124,7 +124,7 @@ namespace fakebackend {
             std::lock_guard guard(mutex_);
             std::vector<std::string> out;
             for (const auto& line : log_) {
-                if (line.rfind("scan ", 0) != 0) {
+                if (line.rfind("scan ", 0) != 0 && line.rfind("explain ", 0) != 0) {
                     out.push_back(line);
                 }
             }
@@ -267,9 +267,13 @@ namespace fakebackend {
             }
             std::lock_guard guard(mutex_);
             const std::string sql{query};
-            note(connection, "scan " + sql + (open ? " @txn" : ""));
+            const bool explains = sql.rfind("EXPLAIN ", 0) == 0;
+            note(connection, (explains ? "explain " + sql.substr(8) : "scan " + sql) + (open ? " @txn" : ""));
             if (auto refused = refusal(sql)) {
                 return std::move(*refused);
+            }
+            if (explains) {
+                return std::make_unique<components::vector::data_chunk_t>(explanation());
             }
             if (hook_) {
                 if (auto answer = hook_(sql, &resource_)) {
@@ -366,7 +370,7 @@ namespace fakebackend {
                 line = "exec " + sql;
             }
             note(connection, line);
-            if (line.rfind("exec ", 0) == 0) {
+            if (line == "begin" || line.rfind("exec ", 0) == 0) {
                 if (auto refused = refusal(sql)) {
                     return std::move(*refused);
                 }
@@ -530,6 +534,20 @@ namespace fakebackend {
             core::error_code_t code;
             std::string text;
         };
+        // A backend's own plan, in its server's shape: the text of PostgreSQL and ClickHouse, MySQL's row.
+        components::vector::data_chunk_t explanation() {
+            if (kind_ == backend_type_t::MySQL) {
+                return chunk_of(&resource_,
+                                {column("id", logical_type::BIGINT),
+                                 column("table", logical_type::TEXT),
+                                 column("key", logical_type::TEXT),
+                                 column("rows", logical_type::BIGINT)},
+                                {{std::int64_t{1}, std::string{"fake"}, null_t{}, std::int64_t{3}}});
+            }
+            return chunk_of(&resource_,
+                            {column("QUERY PLAN", logical_type::TEXT)},
+                            {{std::string{"Fake Scan  (rows=1)"}}, {std::string{"  Filter: fake"}}});
+        }
         std::string quoted(const std::string& name) const {
             return kind_ == backend_type_t::PostgreSQL ? "\"" + name + "\"" : "`" + name + "`";
         }
@@ -692,7 +710,7 @@ namespace fakebackend {
             }
             auto failed_step = server_.step(number_, query, aborted_ && sql == "COMMIT");
             if (sql == "BEGIN" || sql == "START TRANSACTION") {
-                open_ = true;
+                open_ = !failed_step.contains_error();
                 savepoints_.clear();
             } else if (ends) {
                 open_ = false;

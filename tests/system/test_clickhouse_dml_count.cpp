@@ -13,6 +13,7 @@
 #include "agent_driver.hpp"
 #include "backends/remote_backends.hpp"
 #include "session_stack.hpp"
+#include "types/explain_text.hpp"
 
 #include <actor-zeta.hpp>
 #include <catch2/catch_all.hpp>
@@ -21,6 +22,7 @@
 #include <components/vector/data_chunk.hpp>
 #include <core/result_wrapper.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <memory_resource>
@@ -222,4 +224,34 @@ TEST_CASE("ClickHouse DML through a session: INSERT answers written_rows and DEL
     REQUIRE(g_statements ==
             std::vector<std::string>{"INSERT INTO `ev`.`orders` (`id`, `name`) VALUES (1, 'a'), (2, 'b');",
                                      "DELETE FROM `ev`.`orders` WHERE `id` = 1;"});
+}
+
+TEST_CASE("ClickHouse DML through a session: EXPLAIN of a mutation says its count is 0 and sends nothing") {
+    {
+        std::lock_guard guard(g_mutex);
+        g_statements.clear();
+    }
+    otterstax::test::stack_options_t options;
+    options.connectors.clickhouse = &counting_factory<4>;
+    options.connections = ch_connection();
+    otterstax::test::session_stack_owner owner(otterstax::test::unique_test_dir("test_ch_dml_explain"), options);
+    const auto s = owner.stack();
+
+    auto explained = otterstax::test::run_session_sql_payload(
+        s, 1, std::string{"EXPLAIN DELETE FROM "} + kUid + ".ev.orders WHERE id = 1;");
+    INFO((explained.has_error() ? explained.error().what.c_str() : "ok"));
+    REQUIRE_FALSE(explained.has_error());
+    const auto lines = otterstax::explain::lines_of(explained.value().chunks);
+    REQUIRE_FALSE(lines.empty());
+    // The client of the DELETE itself gets 0 (the case above): the EXPLAIN says so, and agrees with its Expected.
+    CHECK(lines.front() == "Result: " + std::string{otterstax::explain::uncounted_mutation_result});
+    CHECK(std::count_if(lines.begin(), lines.end(), [](const std::string& line) {
+              return line.find("Expected: " + std::string{otterstax::explain::uncounted_mutation}) != std::string::npos;
+          }) == 1);
+    CHECK(std::count_if(lines.begin(), lines.end(), [](const std::string& line) {
+              return line.find("Remote SQL: DELETE FROM `ev`.`orders` WHERE `id` = 1;") != std::string::npos;
+          }) == 1);
+
+    std::lock_guard guard(g_mutex);
+    CHECK(g_statements.empty());
 }

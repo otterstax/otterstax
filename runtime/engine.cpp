@@ -2,6 +2,9 @@
 // Copyright 2025-2026  OtterStax
 
 #include "engine.hpp"
+
+#include "explain_renderer.hpp"
+#include "types/explain_text.hpp"
 #include "utility/logger.hpp"
 #include "utility/tracy_profiler.hpp"
 
@@ -128,6 +131,15 @@ namespace otterstax::runtime {
                 return core::error_on(std::pmr::new_delete_resource(), opened.error());
             }
             engine->engine_.emplace(std::move(opened.value()));
+            auto [_, rendering] =
+                actor_zeta::otterbrix::send(engine->engine_->dispatcher_address(),
+                                            &services::dispatcher::manager_dispatcher_t::set_explain_renderer,
+                                            explain::render_id,
+                                            &render_explain);
+            if (auto refused = actor_zeta::otterbrix::wait_ready(rendering); refused.contains_error()) {
+                // ~engine_t shuts the engine down and spends the pools.
+                return core::error_on(std::pmr::new_delete_resource(), refused);
+            }
             return engine;
         } catch (const std::exception& e) {
             thrown = e.what();

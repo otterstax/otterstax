@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Role
 
 `otterbrix/federation/` (library `otterstax_federation`) is the core of the federation on otterbrix
-`1.0.0b2-rc-8` (`docs/embedding-host-api.md` in the otterbrix repo). A remote table is an ordinary row of
+`1.0.0b2-rc-9` (`docs/embedding-host-api.md` in the otterbrix repo). A remote table is an ordinary row of
 otterbrix's catalog in the connection's one engine database (`pg_database.datconnection`; the full form
 `c.d.ns.t` — `d` the connection's configured database on PostgreSQL, `def` on MySQL / ClickHouse — while
 the client writes `c.ns.t`, the engine reading a first part that is a connection as its database; every
@@ -137,6 +137,31 @@ physical connections (`backend_agent_t`, one each, over `connectors/`) of every 
   backend pool while it is open: more open blocks than the pool's capacity (the sum of `pool_size`
   over the connections sharing that backend) make the next one wait up to the checkout timeout.
   A connection may use slots contributed by a sibling while they are idle.
+- **EXPLAIN** (`begin_explain(session)` / `end_explain(session)`, sent by the session around the
+  statement to every actor). In between, `storage_offer` of that session also has the backend explain:
+  for each take it generates the statement with its values, runs `EXPLAIN <sql>` as a read of the
+  statement (`explain_statement`: the block's slot and steps inside a block; a refusal fails the offer,
+  so the statement) and answers the lines with the take — the connection, the SQL, the expected columns,
+  the backend's plan. ClickHouse explains no mutation and is not asked. The contract has no place for the
+  lines of a table no take covers (otterbrix's `transfer_scan`), so the actor keeps them
+  (`explaining_`, in the order of the plan, with the scan's own LIMIT off the block's `read_cap`) and
+  `end_explain` hands them to the session. An INSERT is offered nowhere: the session asks `explain_insert` for its
+  statement without the values. Every statement has `Remote SQL` and `Expected`; which statements a kind of backend
+  explains is `no_plan_of` (a switch without a default: a new kind must answer). `types/explain_text.hpp` is what the actor, the renderer
+  (`runtime/explain_renderer.cpp`) and the session (`session/explain_scans.cpp`) agree on.
+- **A failed statement** (`fail_statement(transaction_id, command_id, why)`, sent by an actor to its
+  peers, `set_peers`). otterbrix opens every source of a plan at once, awaits all of them and answers the
+  first error in the order of the plan; its storage contract has no message that stops a source. So an
+  actor whose read failed (`storage_fetch_next_batch` / `storage_run_block` opening a cursor,
+  `report_failure`) answers the statement's other reads with that error, here and on every peer
+  (`stop_statement`): the ones waiting for a slot leave the pool's queue unsent (`cancel_statement`),
+  the ones that arrive later are refused before any SQL (`failed_`, kept 60 s), the ones that run are
+  answered at once while their agent finishes the statement and its rows are dropped (`reads_`,
+  `settle_reads`; the slot stays busy until then). Every source therefore answers the first failure, so
+  the error the client gets does not depend on the plan's order, nor on a PostgreSQL transaction the
+  failure broke. The statement is its transaction id and command id, neither given twice. Never stopped:
+  a write (RETURNING included) and a transaction step (a BEGIN / SAVEPOINT given up would leave a block
+  without it after a ROLLBACK TO). `set_peers({})` on every actor comes before any of them is destroyed.
 - **A closed connection** (`end_session(session)`, sent by `query_session_t::close` to every actor,
   not awaited). otterbrix's own ROLLBACK of a closed session is a statement for one of its executors,
   each of which runs one statement at a time, and every executor may be running a
@@ -153,10 +178,15 @@ physical connections (`backend_agent_t`, one each, over `connectors/`) of every 
   before the first statement of a savepoint level (a read too: a failed PostgreSQL statement aborts
   the backend transaction until a ROLLBACK TO a savepoint set before it); `storage_prepare` = (the
   deferred DROPs, then) COMMIT — refused, the transaction is left for the abort that follows, which
-  rolls it back and frees the agent; `abort_transaction(0)` = ROLLBACK (or unpin for an agent
+  rolls it back and frees the agent; `abort_transaction` takes otterbrix's `revert_from_t`
+  (`{sub_id, command_id}`): `{0, 0}` = ROLLBACK (or unpin for an agent
   pinned without BEGIN) plus the MySQL / ClickHouse compensations, the last first — each recorded
-  only once its DDL ran; `abort_transaction(k)` = `ROLLBACK TO` the oldest backend savepoint of a
-  level ≥ k, the later ones forgotten; `storage_release_prepared` without a prepare = ROLLBACK (a
+  only once its DDL ran; `{k, 0}` = `ROLLBACK TO` the oldest backend savepoint of a
+  level ≥ k, the later ones forgotten; `{0, c}` = the statement of command c alone, which otterbrix
+  asks for when it could not record a statement of a block: ROLLBACK when the backend transaction
+  began with it, `ROLLBACK TO` a savepoint set for it or after it, else refused
+  (`unimplemented_yet`, nothing sent: a backend savepoint is set per level, not per statement, and a
+  ROLLBACK would take the block's earlier writes) — otterbrix logs the refusal; `storage_release_prepared` without a prepare = ROLLBACK (a
   block that only read) or unpin. The agent marks its transaction broken by a failed statement
   (PostgreSQL: any; MySQL: `write_conflict` — a deadlock / lock wait timeout, rolled back whole — or
   a lost connection): only ROLLBACK (and on PostgreSQL the ROLLBACK TO a savepoint set before the
@@ -222,7 +252,10 @@ forms on PostgreSQL and MariaDB, including the affected-row count, the stored ro
 unchanged source table. There is no automated end-to-end case for these forms in the suite.
 Transactions (autocommit, a block, ROLLBACK,
 ROLLBACK TO, a reader's unpin, a refused write, ClickHouse, a client's DDL and its refusals, a broken
-PostgreSQL / MySQL transaction); `conform_to_result`. `tests/unit/connectors/test_backend_agent.cpp`
+PostgreSQL / MySQL transaction); a failed branch of a statement over several connections
+(`tests/federation/test_federation_failures.cpp`: its error at once whatever the plan's order, the waiting
+and later reads unsent, the same inside a block, the block going on from its savepoint, other statements
+untouched, an INSERT … SELECT that writes nothing); `conform_to_result`. `tests/unit/connectors/test_backend_agent.cpp`
 (`test_unit_connectors`): the agent's transaction statements per dialect, a failed COMMIT, cancel, a
 write relying on a strict `sql_mode` refused on a session without one, and
 the actor's checkout (a transaction's agent, the queue, `pool_size` open blocks, the shutdown, a closed

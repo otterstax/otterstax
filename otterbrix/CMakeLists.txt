@@ -22,6 +22,7 @@ set(OTTERBRIX_HEADERS
     translators/output/file_sink.hpp
     operators/engine_requests.hpp
     parser/parser.hpp
+    query_generation/sql_function_generator.hpp
     query_generation/sql_query_generator.hpp
 )
 
@@ -40,6 +41,7 @@ set(OTTERBRIX_SOURCES
     translators/internal/doc_to_chunk.cpp
     operators/engine_requests.cpp
     parser/parser.cpp
+    query_generation/sql_function_generator.cpp
     query_generation/sql_query_generator.cpp
 )
 

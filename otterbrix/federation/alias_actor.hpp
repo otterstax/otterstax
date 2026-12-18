@@ -5,6 +5,7 @@
 
 #include "otterbrix/federation/backend_pool.hpp"
 #include "otterbrix/federation/metadata.hpp"
+#include "types/explain_text.hpp"
 
 #include <actor-zeta.hpp>
 #include <actor-zeta/actor/actor_mixin.hpp>
@@ -73,12 +74,20 @@ namespace sql_gen {
 // (ctx.txn.transaction_id) to its COMMIT / ROLLBACK / unpin; BEGIN goes before the first statement
 // of a block (a read too: a REPEATABLE READ snapshot holds only inside a transaction) or before an
 // autocommit write, SAVEPOINT s<sub_id> before the first statement of a savepoint level,
-// storage_prepare is COMMIT, abort_transaction(0) ROLLBACK and abort_transaction(k) ROLLBACK TO the
-// oldest savepoint of a level >= k; a release without a prepare rolls back what is open and returns
+// storage_prepare is COMMIT, abort_transaction({0, 0}) ROLLBACK and abort_transaction({k, 0}) ROLLBACK
+// TO the oldest savepoint of a level >= k. abort_transaction({0, c}) undoes the statement of command c
+// alone: a ROLLBACK when the backend transaction began with it, a ROLLBACK TO a savepoint set for it,
+// else refused, the block's earlier writes untouched. A release without a prepare rolls back what is open and returns
 // the agent. A statement of the backend transaction that failed breaks it (the agent: PostgreSQL
 // until a ROLLBACK TO a savepoint set before it, a MySQL deadlock for good): its COMMIT is refused.
 // ClickHouse has no transaction: its reads take any agent and a write inside a transaction block is
 // refused.
+//
+// Failures. otterbrix opens every source of a plan at once and waits for all of them, and its contract
+// has no message that stops one. So the actor whose read failed tells the others (fail_statement, the
+// peers): every actor answers the statement's reads with that first error — the ones waiting for an
+// agent leave the queue unsent, the ones that arrive later are refused before any SQL, the ones that
+// run are answered at once while their agent finishes the statement and drops its rows.
 //
 // Registration. A CREATE TABLE / DROP TABLE / ALTER TABLE of a connection's table on the
 // registration session (registration_session(), catalog/registration.hpp) only records the table:
@@ -136,6 +145,7 @@ namespace otterstax::federation {
         using execution_context_t = services::disk::execution_context_t;
         using session_id_t = services::disk::session_id_t;
         using pool_t = actor_zeta::scheduler::sharing_scheduler;
+        using rows_answer_t = core::result_wrapper_t<std::vector<components::vector::data_chunk_t>>;
 
         // `resource` must be thread-safe: the pages and receipts the actor answers live on it and
         // otterbrix frees them on its threads. `backend_pool`: the physical connections of this
@@ -196,6 +206,10 @@ namespace otterstax::federation {
         void set_unreachable_interval(std::chrono::milliseconds interval) noexcept {
             backend_pool_.set_unreachable_interval(interval);
         }
+        // The actors of the server's other connections: told when a read of a statement fails here
+        // (fail_statement). Set once every actor is built; emptied on every actor before any of them is
+        // destroyed (`this` may be among them: it is skipped).
+        void set_peers(std::vector<alias_actor_t*> peers);
 
         // ---- storage_contract, in its order ----
 
@@ -244,7 +258,7 @@ namespace otterstax::federation {
         unique_future<core::error_t> storage_prepare(execution_context_t ctx, std::pmr::set<oid_t> tables);
         unique_future<void> storage_release_prepared(execution_context_t ctx, std::pmr::set<oid_t> tables);
         unique_future<core::error_t>
-        abort_transaction(execution_context_t ctx, uint64_t from_sub_id, std::pmr::set<oid_t> tables);
+        abort_transaction(execution_context_t ctx, components::table::revert_from_t from, std::pmr::set<oid_t> tables);
         unique_future<core::result_wrapper_t<std::pmr::vector<services::disk::block_take_t>>>
         storage_offer(execution_context_t ctx,
                       components::logical_plan::detached_block_t block,
@@ -278,9 +292,23 @@ namespace otterstax::federation {
         // release of it then only forgets it. A transaction whose COMMIT runs, or ran, is left to
         // otterbrix's release.
         unique_future<void> end_session(session_id_t session);
+        // A read of command `command_id` of transaction `transaction_id` failed with `why` on another
+        // connection: the statement's reads here are answered with it (stop_statement).
+        unique_future<void> fail_statement(uint64_t transaction_id, uint64_t command_id, core::error_t why);
 
-        // The contract, checked; the dispatch is the contract's eighteen in its order, then discover
-        // and end_session.
+        // The next statement of `session` is an EXPLAIN, until end_explain: its offers (storage_offer)
+        // ask the backend to EXPLAIN each statement it would be sent and answer that plan with the take.
+        unique_future<void> begin_explain(session_id_t session);
+        // The reads of whole tables its offers left to otterbrix, in the order of the plan (a take
+        // carries its own lines, such a read has none to carry them).
+        unique_future<std::vector<otterstax::explain::scan_t>> end_explain(session_id_t session);
+        // The lines of an EXPLAIN under an INSERT into `relation` (its name in otterbrix), whose rows otterbrix
+        // hands over: the statement without the values, what is written and what is expected. Nothing is sent.
+        unique_future<core::result_wrapper_t<otterstax::explain::scan_t>>
+        explain_insert(std::string relation, otterstax::explain::insert_t insert);
+
+        // The contract, checked; the dispatch is the contract's eighteen in its order, then discover,
+        // end_session, fail_statement, begin_explain, end_explain and explain_insert.
         using contract_check = actor_zeta::implements<services::disk::storage_contract,
                                                       &alias_actor_t::storage_fetch_next_batch,
                                                       &alias_actor_t::storage_close_cursor,
@@ -319,7 +347,11 @@ namespace otterstax::federation {
                                                             &alias_actor_t::storage_release_block,
                                                             &alias_actor_t::storage_run_write,
                                                             &alias_actor_t::discover,
-                                                            &alias_actor_t::end_session>;
+                                                            &alias_actor_t::end_session,
+                                                            &alias_actor_t::fail_statement,
+                                                            &alias_actor_t::begin_explain,
+                                                            &alias_actor_t::end_explain,
+                                                            &alias_actor_t::explain_insert>;
 
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);
 
@@ -346,6 +378,13 @@ namespace otterstax::federation {
             bool pinned{true}; // `sql` runs on the transaction's agent (else any)
         };
 
+        using statement_key_t = federation::statement_key_t;
+
+        struct savepoint_t {
+            uint64_t sub_id{0};
+            uint64_t command_id{0};
+        };
+
         // The connection inside one otterbrix transaction.
         struct participant_t {
             session_id_t session; // the engine session of its requests
@@ -354,9 +393,12 @@ namespace otterstax::federation {
             bool closed{false};
             bool preparing{false}; // storage_prepare runs its COMMIT
             bool pinned{false};    // a request ran on the transaction's agent
-            bool began{false};     // BEGIN was sent
-            // The backend savepoints s<sub_id>, in the order they were set.
-            std::vector<uint64_t> savepoints;
+            bool began{false};  // BEGIN was sent
+            // The command of its first request: the statement the backend transaction began with.
+            uint64_t first_command{0};
+            // The backend savepoints s<sub_id>, in the order they were set, each with the command of the
+            // statement it was set for.
+            std::vector<savepoint_t> savepoints;
             // A DROP of a client's statement, run at prepare (inside the transaction on PostgreSQL).
             std::vector<std::string> at_prepare;
             // What undoes the DDL MySQL / ClickHouse ran at once (recorded once it ran), run at
@@ -382,6 +424,8 @@ namespace otterstax::federation {
             oid_t table{components::catalog::INVALID_OID};
             std::vector<std::size_t> columns;
             std::vector<components::expressions::expression_ptr> where;
+            // The rows a table_read asks for at most; -1: all.
+            std::int64_t limit{-1};
             // The columns of the answer, as otterbrix planned the taken node.
             std::vector<components::types::complex_logical_type> types;
         };
@@ -399,6 +443,21 @@ namespace otterstax::federation {
             actor_zeta::behavior_t behavior;
         };
 
+        // A read a pool slot runs: its answer is handed on when it is there, or the statement's failure
+        // before that (`answered`), the slot busy until then either way.
+        struct running_read_t {
+            slot_id_t slot{};
+            std::optional<statement_key_t> statement;
+            unique_future<rows_answer_t> rows;
+            actor_zeta::promise<rows_answer_t> promise;
+            bool answered{false};
+        };
+
+        // A statement a read of which failed.
+        struct failed_statement_t {
+            core::error_t why;
+            std::chrono::steady_clock::time_point at;
+        };
         void loop_body();
 
         // Every helper below runs on the loop thread.
@@ -406,7 +465,7 @@ namespace otterstax::federation {
         bool owns(const qualified_name_t& name) const;
         std::optional<registered_table_t> table_locked(oid_t oid) const;
         qualified_name_t generator_target(const registered_table_t& table) const;
-        participant_t& participant(uint64_t transaction, const session_id_t& session);
+        participant_t& participant(const components::table::transaction_data& txn, const session_id_t& session);
         // The steps a statement of `txn` on its transaction's agent needs before it: BEGIN (before
         // the first statement of a block, or a write), SAVEPOINT s<sub_id> before the first
         // statement of a savepoint level. None on ClickHouse.
@@ -419,7 +478,27 @@ namespace otterstax::federation {
         // A write the connection cannot take: ClickHouse inside a block, RETURNING off PostgreSQL.
         [[nodiscard]] core::error_t refused_write(const execution_context_t& ctx, bool returning) const;
 
+        // ---- failures ----
+        // The statement of `txn` (nullopt: a read of no transaction, which nothing names).
+        static std::optional<statement_key_t> statement_of(const components::table::transaction_data& txn) noexcept;
+        // The error `statement` failed with, or no_error.
+        [[nodiscard]] core::error_t failure_of(const std::optional<statement_key_t>& statement) const;
+        // Answers the reads of `statement` here with `why`, the later ones too; false when it had failed
+        // already (the first error stays).
+        bool stop_statement(const statement_key_t& statement, const core::error_t& why);
+        // A read of `statement` failed here with `why`: stops it here and on the peers.
+        void report_failure(const std::optional<statement_key_t>& statement, const core::error_t& why);
+        // Hands on the answers the agents settled; whether there was one.
+        bool settle_reads();
+
         // ---- the agents ----
+        // Acquires a pool slot for `transaction` (nullopt: autocommit) of `session`, refusing closed
+        // transactions unless `ending` and already-failed statements before any pool checkout.
+        unique_future<core::result_wrapper_t<slot_id_t>>
+        acquire_slot(std::optional<uint64_t> transaction,
+                     const session_id_t& session,
+                     bool ending = false,
+                     std::optional<statement_key_t> statement = {});
         // Dispatches `method(args...)` on a pool slot for `transaction` (nullopt: autocommit) of
         // `session`, refusing closed transactions unless `ending`.
         template<typename Method, typename... Args>
@@ -429,18 +508,47 @@ namespace otterstax::federation {
                               Method method,
                               Args&&... args);
 
-        unique_future<core::error_t> run_steps(uint64_t transaction, session_id_t session, std::vector<step_t> steps);
+        // `statement`: the read they come before (a refused step fails it, report_failure).
+        unique_future<core::error_t> run_steps(uint64_t transaction,
+                                               session_id_t session,
+                                               std::vector<step_t> steps,
+                                               std::optional<statement_key_t> statement = {});
         // The steps that end `state` without a COMMIT: ROLLBACK (or unpin), then the compensations of
         // the DDL MySQL / ClickHouse ran at once, the last first.
         static std::vector<step_t> rollback_steps(participant_t& state);
+        // The first page of a table's scan and of a taken block (a cursor of the rows its read answered).
+        unique_future<core::result_wrapper_t<services::disk::fetch_batch_t>>
+        open_scan(session_id_t session,
+                  oid_t table_oid,
+                  int64_t limit,
+                  std::vector<size_t> projected_cols,
+                  components::table::transaction_data txn);
+        unique_future<core::result_wrapper_t<services::disk::fetch_batch_t>>
+        open_block(execution_context_t ctx,
+                   std::pmr::string request,
+                   components::vector::storage_parameters parameters);
         // The rows of `sql`, held to `types`; `declared`: ClickHouse's types of the columns read.
-        unique_future<core::result_wrapper_t<std::vector<components::vector::data_chunk_t>>>
+        // `as_answered`: the rows as the backend answered them, `types` unused (an EXPLAIN's columns are
+        // the backend's own).
+        // `statement`: whose read it is (stop_statement); nullopt for a write that answers rows (RETURNING),
+        // which runs to its end and answers its own outcome.
+        unique_future<rows_answer_t>
         read(std::optional<uint64_t> transaction,
              session_id_t session,
+             std::optional<statement_key_t> statement,
              std::string sql,
              std::vector<std::optional<std::string>> declared,
              std::vector<components::types::complex_logical_type> types,
-             core::date::time_zone_t timezone);
+             core::date::time_zone_t timezone,
+             bool as_answered = false);
+        // The lines of an EXPLAIN under a statement the backend is sent: the statement, the columns
+        // expected of it, the backend's own plan of it. The backend runs `EXPLAIN <sql>` as a read of
+        // the statement `ctx` belongs to (its agent inside a block), never `sql` itself.
+        unique_future<core::result_wrapper_t<std::vector<std::string>>>
+        explain_statement(execution_context_t ctx,
+                          std::string sql,
+                          std::string expected,
+                          bool write);
         // `strict_store`: the statement relies on a strict sql_mode (sql_gen::statement_needs_t).
         unique_future<core::result_wrapper_t<write_answer_t>> write(std::optional<uint64_t> transaction,
                                                                     session_id_t session,
@@ -457,11 +565,21 @@ namespace otterstax::federation {
                                                  std::span<const registered_column_t> columns,
                                                  bool with_table) const;
         services::disk::host_rows_t names_delete(std::size_t key_column, std::span<const oid_t> keys) const;
+        // A read of a whole table an offered block leaves to otterbrix (explained only).
+        struct whole_read_t {
+            std::string relation;
+            std::string sql;
+            std::vector<components::types::complex_logical_type> types;
+        };
+        // Forgets an offered block and its takes.
+        void forget_block(uint64_t block);
         // storage_offer's probe (alias_actor_offer.cpp): what of `block` the dialect can say.
+        // `whole_reads` (an EXPLAIN): filled with the tables no take covers.
         core::result_wrapper_t<std::pmr::vector<services::disk::block_take_t>>
         offer_block(const execution_context_t& ctx,
                     std::unique_ptr<components::logical_plan::detached_block_t> block,
-                    const components::vector::storage_parameters& parameters);
+                    const components::vector::storage_parameters& parameters,
+                    std::vector<whole_read_t>* whole_reads);
         // The statement of a take with `parameters` (placeholders: every parameter `?`); `needs`
         // (optional): what it asks of the session that runs it.
         core::result_wrapper_t<std::string> take_sql(const take_t& take,
@@ -495,6 +613,11 @@ namespace otterstax::federation {
         std::map<std::pair<oid_t, std::string>, std::pair<std::string, std::string>> staged_columns_;
         oid_t names_table_{components::catalog::INVALID_OID};
 
+        // Written by the host, read by the loop thread, under peers_mutex_: held over a send to a peer, so
+        // a peer is not destroyed under it once set_peers({}) returned.
+        std::mutex peers_mutex_;
+        std::vector<alias_actor_t*> peers_;
+
         // The loop thread's own.
         std::list<in_flight_t> in_flight_;
         std::map<uint64_t, cursor_t> cursors_;
@@ -514,6 +637,12 @@ namespace otterstax::federation {
             uint64_t next_row_offset{0};
         };
         std::map<session_id_t, insert_progress_t> inserts_;
+        std::list<running_read_t> reads_;
+        // The sessions between begin_explain and end_explain.
+        std::map<session_id_t, std::vector<otterstax::explain::scan_t>> explaining_;
+        // Kept for failure_kept after the failure: a statement's reads all arrive within one opening of
+        // its plan.
+        std::map<statement_key_t, failed_statement_t> failed_;
 
         services::loop_thread_t loop_thread_;
     };

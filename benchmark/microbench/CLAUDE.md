@@ -160,8 +160,8 @@ SQL generation for the backends, exercised via `sql_gen::generate_query`.
 #### `generate_query` — one query block per dialect
 
 The query block (the aggregate that reads the remote table, with its clauses) is parsed once by
-`GreenplumParser` before the timing loop — the shape a backend actor's offer hands the generator
-(`otterbrix/federation/backend_actor_offer.cpp`); only `generate_query` is timed.
+`GreenplumParser` before the timing loop — the shape a connection actor's offer hands the generator
+(`otterbrix/federation/alias_actor_offer.cpp`); only `generate_query` is timed.
 
 | Benchmark | Backend | Block |
 |-----------|---------|-------|
@@ -254,7 +254,7 @@ by const ref). Links `kafka_runtime` (a separate `target_link_libraries` call in
 ### Query-generation benchmark (`benchmark/microbench/bench_query_gen.cpp`)
 
 1. Add the SQL as a `const char*` fixture: one query block over ONE remote table written with its
-   alias (`alias.db.schema.table`), the shape a backend actor's offer hands the generator.
+   alias (`alias.db.schema.table`), the shape a connection actor's offer hands the generator.
 2. `parse_block(parser, sql, uid)` parses it once outside the timing loop and finds the aggregate
    that reads the connection's table (`block_of`); `bench_block` times `sql_gen::generate_query` over it
    with the block's own target (`statement_target_t{block.node->target()}`) and parameters.

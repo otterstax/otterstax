@@ -3,8 +3,8 @@
 
 #pragma once
 
+#include "otterbrix/federation/backend_pool.hpp"
 #include "otterbrix/federation/metadata.hpp"
-#include "otterbrix/federation/reachability.hpp"
 
 #include <actor-zeta.hpp>
 #include <actor-zeta/actor/actor_mixin.hpp>
@@ -17,7 +17,7 @@
 #include <actor-zeta/mailbox/message.hpp>
 #include <actor-zeta/scheduler/sharing_scheduler.hpp>
 
-#include <components//casts/cast_registry.hpp>
+#include <components/casts/cast_registry.hpp>
 #include <components/logical_plan/detached_block.hpp>
 #include <components/planner/host_hooks.hpp>
 #include <components/session/session.hpp>
@@ -46,22 +46,23 @@ namespace sql_gen {
     struct statement_needs_t;
 } // namespace sql_gen
 
-// The backend actor of one connection of config.yaml: the storage of every table of the connection
+// The connection actor of one connection of config.yaml: the storage of every table of the connection
 // (otterbrix's storage contract, services/disk/storage_contract.hpp; docs/embedding-host-api.md, "The
 // backend actor"). otterbrix plans every statement and reaches a remote table's rows only through
 // these eighteen messages, sent to the address the map of open_engine gives the table's connection
 // (backend_address(): one entry per connection, one actor each). The actor turns each into SQL of the
-// connection's dialect (otterbrix/query_generation/) and hands it to one of its agents
-// (backend_agent.hpp: one physical connection each, pool_size of them), which run on the runtime's
-// backends pool; it never blocks its loop.
+// connection's dialect (otterbrix/query_generation/) and leases a slot of its backend pool
+// (backend_pool.hpp: the physical connections of every connection with the same backend_key_t,
+// backend_agent.hpp one each), which run on the runtime's backends pool; it never blocks its loop.
 //
 // Shaped like otterbrix's manager_disk_t with its agent_disk_t: an actor_mixin with a loop thread of
 // its own; enqueue pushes into an inbox under a mutex and wakes the loop, the loop starts each
-// message's behavior and resumes the coroutines whose awaited reply is ready. A statement takes a
-// free agent (the agent of its transaction, when it has one), is sent to it and the agent is
-// scheduled on the pool; with no agent free the statement waits in the actor's queue (no thread is
-// held) until one is released, up to the checkout timeout. The agent settles the answer and wakes the
-// loop (actor-zeta has no waker on a future). With nothing to do the loop sleeps.
+// message's behavior and resumes the coroutines whose awaited reply is ready. A statement takes its
+// transaction's pinned slot, else a free one, is sent to the slot's agent and the agent is scheduled
+// on the pool; with no slot free the statement waits in the pool's queue (no thread is held) until
+// one is released, up to the checkout timeout. The agent settles the answer and wakes the actor that
+// issued the call through wake() (actor-zeta has no waker on a future). With nothing to do the
+// loop sleeps.
 //
 // Names. otterbrix keeps every remote table in lower case (c.d.s.t, its columns); the backend's
 // spelling of each is the actor's, keyed by the table's oid and the columns' attoids, kept in the
@@ -85,18 +86,10 @@ namespace sql_gen {
 // the contract) answers a discovery of the backend, the session's registration of a table a
 // statement missed.
 namespace otterstax::federation {
-
     using components::catalog::oid_t;
 
-    // The agents (backend_agent.hpp), complete where the actor sends to them.
-    class backend_agent_t;
-    using backend_agent_ptr = std::unique_ptr<backend_agent_t, actor_zeta::pmr::deleter_t>;
-    enum class write_kind_t : std::uint8_t;
-    struct write_answer_t;
-    enum class transaction_step_t : std::uint8_t;
-
     // A connection of config.yaml as the actor serves it.
-    struct connection_t {
+    struct alias_t {
         std::string name; // as config.yaml spells it; otterbrix knows it folded (fold_identifier)
         backend_type_t kind{backend_type_t::PostgreSQL};
     };
@@ -118,7 +111,6 @@ namespace otterstax::federation {
         std::optional<uint64_t> dropped_by{};
     };
 
-
     // A table of a connection's database: its oid and full name in otterbrix (lower case), where it
     // is on the backend (the database of MySQL / ClickHouse or the schema of PostgreSQL, and the
     // table, as the backend spells them) and its columns in the declared order.
@@ -137,7 +129,7 @@ namespace otterstax::federation {
     // The rows one write message carries at most (backend_address_t::max_rows_per_write).
     std::uint64_t max_rows_per_write(backend_type_t kind) noexcept;
 
-    class backend_actor_t final : public actor_zeta::actor::actor_mixin<backend_actor_t> {
+    class alias_actor_t final : public actor_zeta::actor::actor_mixin<alias_actor_t> {
     public:
         template<typename T>
         using unique_future = actor_zeta::unique_future<T>;
@@ -146,28 +138,30 @@ namespace otterstax::federation {
         using pool_t = actor_zeta::scheduler::sharing_scheduler;
 
         // `resource` must be thread-safe: the pages and receipts the actor answers live on it and
-        // otterbrix frees them on its threads. `agents`: the connection's agents (pool_size, at
-        // least one), built over `resource` and not yet serving; the actor schedules them on `pool`
-        // (the runtime's backends pool), which must stop before the actor is destroyed (the agents
-        // are destroyed with it). A loop thread the OS refuses is construction_error().
-        backend_actor_t(std::pmr::memory_resource* resource,
-                        connection_t connection,
-                        session_id_t registration_session,
-                        std::vector<backend_agent_ptr> agents,
-                        pool_t* pool);
-        backend_actor_t(const backend_actor_t&) = delete;
-        backend_actor_t& operator=(const backend_actor_t&) = delete;
-        ~backend_actor_t();
+        // otterbrix frees them on its threads. `backend_pool`: the physical connections of this
+        // connection's backend, owned by the caller (backend_group_t) and outliving the actor. A loop
+        // thread the OS refuses is construction_error().
+        alias_actor_t(std::pmr::memory_resource* resource,
+                           alias_t alias,
+                           session_id_t registration_session,
+                           backend_pool_t& backend_pool);
+        alias_actor_t(const alias_actor_t&) = delete;
+        alias_actor_t& operator=(const alias_actor_t&) = delete;
+        ~alias_actor_t();
 
         std::pmr::memory_resource* resource() const noexcept { return resource_; }
         auto make_type() const noexcept -> const char* { return "otterstax_backend"; }
         [[nodiscard]] const core::error_t& construction_error() const noexcept { return construction_error_; }
         // How many times the loop woke up (a test reads it: no work, no pass).
-        [[nodiscard]] std::uint64_t loop_passes() const noexcept { return loop_passes_.load(std::memory_order_relaxed); }
+        [[nodiscard]] std::uint64_t loop_passes() const noexcept {
+            return loop_passes_.load(std::memory_order_relaxed);
+        }
+        // Wakes the loop thread (called by backend_agent_t / backend_pool_t when a future settles).
+        void wake() noexcept;
 
         // ---- the host's side: thread-safe, not messages ----
 
-        const connection_t& connection() const noexcept { return connection_; }
+        const alias_t& alias() const noexcept { return alias_; }
         // The entry of the map open_engine reads: the connection (folded), this actor, its
         // max_rows_per_write. The name lives in the actor.
         components::planner::backend_address_t backend_address() noexcept;
@@ -190,20 +184,18 @@ namespace otterstax::federation {
         // The spelling of the table `oid`, if the actor knows it.
         [[nodiscard]] std::optional<registered_table_t> table(oid_t oid) const;
         // The transactions holding an agent right now.
-        [[nodiscard]] std::size_t pinned() const noexcept { return pinned_.load(std::memory_order_relaxed); }
+        [[nodiscard]] std::size_t pinned() const noexcept { return backend_pool_.pinned_by(this); }
         // The statements waiting in the queue for an agent right now.
-        [[nodiscard]] std::size_t waiting() const noexcept { return waiting_.load(std::memory_order_relaxed); }
+        [[nodiscard]] std::size_t waiting() const noexcept { return backend_pool_.waiting_by(this); }
         // How long a statement waits for a free agent (60 s by default), then io_error.
         void set_checkout_timeout(std::chrono::milliseconds timeout) noexcept {
             checkout_timeout_ms_.store(timeout.count(), std::memory_order_relaxed);
         }
-        // How long a failed connect marks the connection unreachable (10 s; a test shortens it).
+        // How long a failed connect marks the backend unreachable (10 s; a test shortens it). The
+        // mark is the pool's — every alias sharing the backend reads it.
         void set_unreachable_interval(std::chrono::milliseconds interval) noexcept {
-            reachability_.interval_ms.store(interval.count(), std::memory_order_relaxed);
+            backend_pool_.set_unreachable_interval(interval);
         }
-        // Aborts the statements the agents run and refuses every later one (the shutdown, once the
-        // engine is gone: then the pool stops, then the actor goes). Never blocks.
-        void cancel_agents() noexcept;
 
         // ---- storage_contract, in its order ----
 
@@ -290,44 +282,44 @@ namespace otterstax::federation {
         // The contract, checked; the dispatch is the contract's eighteen in its order, then discover
         // and end_session.
         using contract_check = actor_zeta::implements<services::disk::storage_contract,
-                                                      &backend_actor_t::storage_fetch_next_batch,
-                                                      &backend_actor_t::storage_close_cursor,
-                                                      &backend_actor_t::storage_total_rows,
-                                                      &backend_actor_t::storage_append,
-                                                      &backend_actor_t::storage_update,
-                                                      &backend_actor_t::storage_delete_rows,
-                                                      &backend_actor_t::create_storage_disk,
-                                                      &backend_actor_t::mark_storage_dropped_many,
-                                                      &backend_actor_t::add_storage_column,
-                                                      &backend_actor_t::stamp_column_dropped,
-                                                      &backend_actor_t::storage_prepare,
-                                                      &backend_actor_t::storage_release_prepared,
-                                                      &backend_actor_t::abort_transaction,
-                                                      &backend_actor_t::storage_offer,
-                                                      &backend_actor_t::storage_run_block,
-                                                      &backend_actor_t::storage_close_block,
-                                                      &backend_actor_t::storage_release_block,
-                                                      &backend_actor_t::storage_run_write>;
-        using dispatch_traits = actor_zeta::dispatch_traits<&backend_actor_t::storage_fetch_next_batch,
-                                                            &backend_actor_t::storage_close_cursor,
-                                                            &backend_actor_t::storage_total_rows,
-                                                            &backend_actor_t::storage_append,
-                                                            &backend_actor_t::storage_update,
-                                                            &backend_actor_t::storage_delete_rows,
-                                                            &backend_actor_t::create_storage_disk,
-                                                            &backend_actor_t::mark_storage_dropped_many,
-                                                            &backend_actor_t::add_storage_column,
-                                                            &backend_actor_t::stamp_column_dropped,
-                                                            &backend_actor_t::storage_prepare,
-                                                            &backend_actor_t::storage_release_prepared,
-                                                            &backend_actor_t::abort_transaction,
-                                                            &backend_actor_t::storage_offer,
-                                                            &backend_actor_t::storage_run_block,
-                                                            &backend_actor_t::storage_close_block,
-                                                            &backend_actor_t::storage_release_block,
-                                                            &backend_actor_t::storage_run_write,
-                                                            &backend_actor_t::discover,
-                                                            &backend_actor_t::end_session>;
+                                                      &alias_actor_t::storage_fetch_next_batch,
+                                                      &alias_actor_t::storage_close_cursor,
+                                                      &alias_actor_t::storage_total_rows,
+                                                      &alias_actor_t::storage_append,
+                                                      &alias_actor_t::storage_update,
+                                                      &alias_actor_t::storage_delete_rows,
+                                                      &alias_actor_t::create_storage_disk,
+                                                      &alias_actor_t::mark_storage_dropped_many,
+                                                      &alias_actor_t::add_storage_column,
+                                                      &alias_actor_t::stamp_column_dropped,
+                                                      &alias_actor_t::storage_prepare,
+                                                      &alias_actor_t::storage_release_prepared,
+                                                      &alias_actor_t::abort_transaction,
+                                                      &alias_actor_t::storage_offer,
+                                                      &alias_actor_t::storage_run_block,
+                                                      &alias_actor_t::storage_close_block,
+                                                      &alias_actor_t::storage_release_block,
+                                                      &alias_actor_t::storage_run_write>;
+        using dispatch_traits = actor_zeta::dispatch_traits<&alias_actor_t::storage_fetch_next_batch,
+                                                            &alias_actor_t::storage_close_cursor,
+                                                            &alias_actor_t::storage_total_rows,
+                                                            &alias_actor_t::storage_append,
+                                                            &alias_actor_t::storage_update,
+                                                            &alias_actor_t::storage_delete_rows,
+                                                            &alias_actor_t::create_storage_disk,
+                                                            &alias_actor_t::mark_storage_dropped_many,
+                                                            &alias_actor_t::add_storage_column,
+                                                            &alias_actor_t::stamp_column_dropped,
+                                                            &alias_actor_t::storage_prepare,
+                                                            &alias_actor_t::storage_release_prepared,
+                                                            &alias_actor_t::abort_transaction,
+                                                            &alias_actor_t::storage_offer,
+                                                            &alias_actor_t::storage_run_block,
+                                                            &alias_actor_t::storage_close_block,
+                                                            &alias_actor_t::storage_release_block,
+                                                            &alias_actor_t::storage_run_write,
+                                                            &alias_actor_t::discover,
+                                                            &alias_actor_t::end_session>;
 
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);
 
@@ -362,7 +354,7 @@ namespace otterstax::federation {
             bool closed{false};
             bool preparing{false}; // storage_prepare runs its COMMIT
             bool pinned{false};    // a request ran on the transaction's agent
-            bool began{false};  // BEGIN was sent
+            bool began{false};     // BEGIN was sent
             // The backend savepoints s<sub_id>, in the order they were set.
             std::vector<uint64_t> savepoints;
             // A DROP of a client's statement, run at prepare (inside the transaction on PostgreSQL).
@@ -407,25 +399,7 @@ namespace otterstax::federation {
             actor_zeta::behavior_t behavior;
         };
 
-        // An agent and who holds it.
-        struct agent_slot_t {
-            backend_agent_ptr agent;
-            bool busy{false};
-            std::optional<uint64_t> transaction; // the transaction it is pinned to
-        };
-
-        // A statement waiting for an agent.
-        struct waiter_t {
-            std::optional<uint64_t> transaction;
-            session_id_t session;
-            bool ending{false}; // a step that ends its transaction: a close never takes it out
-            actor_zeta::promise<core::result_wrapper_t<std::size_t>> promise;
-            std::chrono::steady_clock::time_point deadline;
-        };
-
         void loop_body();
-        void wake() noexcept;
-        static void wake_hook(void* self) noexcept;
 
         // Every helper below runs on the loop thread.
         [[nodiscard]] core::error_t error(core::error_code_t code, const std::string& what) const;
@@ -446,24 +420,16 @@ namespace otterstax::federation {
         [[nodiscard]] core::error_t refused_write(const execution_context_t& ctx, bool returning) const;
 
         // ---- the agents ----
-        // An agent for a statement of `transaction` (nullopt: of none) of `session`: its own agent, else
-        // a free one (then pinned to it); answers when one is free, io_error after the checkout
-        // timeout; connection_closed for a closed transaction (end_session) unless `ending`, a step
-        // that ends it.
-        unique_future<core::result_wrapper_t<std::size_t>>
-        acquire(std::optional<uint64_t> transaction, const session_id_t& session, bool ending = false);
-        std::optional<std::size_t> free_for(const std::optional<uint64_t>& transaction) const;
-        void take(std::size_t agent, const std::optional<uint64_t>& transaction);
-        // The agent is free again (and, `unpin`, no transaction's): the next waiter it suits takes it.
-        void release(std::size_t agent, bool unpin);
-        void serve_waiters();
-        void expire_waiters();
-        // Sends `method(args...)` to the agent and schedules it on the pool.
+        // Dispatches `method(args...)` on a pool slot for `transaction` (nullopt: autocommit) of
+        // `session`, refusing closed transactions unless `ending`.
         template<typename Method, typename... Args>
-        auto send_to(std::size_t agent, Method method, Args&&... args);
+        auto dispatch_to_pool(std::optional<uint64_t> transaction,
+                              const session_id_t& session,
+                              bool ending,
+                              Method method,
+                              Args&&... args);
 
-        unique_future<core::error_t>
-        run_steps(uint64_t transaction, session_id_t session, std::vector<step_t> steps);
+        unique_future<core::error_t> run_steps(uint64_t transaction, session_id_t session, std::vector<step_t> steps);
         // The steps that end `state` without a COMMIT: ROLLBACK (or unpin), then the compensations of
         // the DDL MySQL / ClickHouse ran at once, the last first.
         static std::vector<step_t> rollback_steps(participant_t& state);
@@ -477,11 +443,11 @@ namespace otterstax::federation {
              core::date::time_zone_t timezone);
         // `strict_store`: the statement relies on a strict sql_mode (sql_gen::statement_needs_t).
         unique_future<core::result_wrapper_t<write_answer_t>> write(std::optional<uint64_t> transaction,
-                                                                   session_id_t session,
-                                                                   std::string sql,
-                                                                   write_kind_t kind,
-                                                                   bool strict_store = false,
-                                                                   qualified_name_t table = {});
+                                                                    session_id_t session,
+                                                                    std::string sql,
+                                                                    write_kind_t kind,
+                                                                    bool strict_store = false,
+                                                                    qualified_name_t table = {});
         services::disk::fetch_batch_t open_cursor(std::vector<components::vector::data_chunk_t> chunks,
                                                   std::vector<components::types::complex_logical_type> types);
         core::result_wrapper_t<services::disk::fetch_batch_t> next_page(uint64_t cursor_id);
@@ -491,7 +457,7 @@ namespace otterstax::federation {
                                                  std::span<const registered_column_t> columns,
                                                  bool with_table) const;
         services::disk::host_rows_t names_delete(std::size_t key_column, std::span<const oid_t> keys) const;
-        // storage_offer's probe (backend_actor_offer.cpp): what of `block` the dialect can say.
+        // storage_offer's probe (alias_actor_offer.cpp): what of `block` the dialect can say.
         core::result_wrapper_t<std::pmr::vector<services::disk::block_take_t>>
         offer_block(const execution_context_t& ctx,
                     std::unique_ptr<components::logical_plan::detached_block_t> block,
@@ -505,11 +471,11 @@ namespace otterstax::federation {
                                                      sql_gen::statement_needs_t* needs = nullptr) const;
 
         std::pmr::memory_resource* resource_;
-        connection_t connection_;
+        alias_t alias_;
         std::string folded_name_;
         session_id_t registration_session_;
         components::casts::cast_registry_t casts_;
-        pool_t* pool_;
+        backend_pool_t& backend_pool_;
         core::error_t construction_error_{core::error_t::no_error()};
 
         // The inbox and the wake flag: the only state enqueue touches, under mutex_.
@@ -519,11 +485,8 @@ namespace otterstax::federation {
         bool poked_{false};
         std::atomic<bool> running_{true};
         std::atomic<std::uint64_t> loop_passes_{0};
-        std::atomic<std::size_t> pinned_{0};
-        std::atomic<std::size_t> waiting_{0};
-        std::atomic<std::chrono::milliseconds::rep> checkout_timeout_ms_{60000};
-        // Read and written by the agents (declared before agents_, which goes first).
-        reachability_t reachability_;
+        std::atomic<std::chrono::milliseconds::rep> checkout_timeout_ms_{
+            std::chrono::milliseconds{std::chrono::seconds{60}}.count()};
 
         // What the host's side writes too, under tables_mutex_.
         mutable std::mutex tables_mutex_;
@@ -541,8 +504,6 @@ namespace otterstax::federation {
         std::map<uint64_t, participant_t> transactions_;
         uint64_t next_cursor_id_{1};
         uint64_t next_take_id_{1};
-        std::vector<agent_slot_t> agents_;
-        std::map<uint64_t, std::size_t> pins_; // transaction -> its agent
         // The INSERT each session runs: its DEFAULT cells number the statement's rows, not a message's,
         // so the rows its earlier messages brought are counted here (storage_append).
         struct insert_progress_t {
@@ -553,14 +514,9 @@ namespace otterstax::federation {
             uint64_t next_row_offset{0};
         };
         std::map<session_id_t, insert_progress_t> inserts_;
-        std::deque<waiter_t> waiters_;
-        // The discoveries the actor ran, from 1: an agent reads its dialect metadata again when it
-        // changed (backend_agent_t::read).
-        std::uint64_t metadata_{1};
 
         services::loop_thread_t loop_thread_;
     };
 
-    using backend_actor_ptr = std::unique_ptr<backend_actor_t, actor_zeta::pmr::deleter_t>;
-
+    using alias_actor_ptr = std::unique_ptr<alias_actor_t, actor_zeta::pmr::deleter_t>;
 } // namespace otterstax::federation

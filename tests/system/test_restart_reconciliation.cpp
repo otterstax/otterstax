@@ -4,7 +4,7 @@
 // The registration of the remote tables over restarts and backend changes
 // (catalog::register_connections, backends::register_remote_tables). Every start
 // discovers the configured connections again and brings otterbrix's catalog in
-// line, on the backend actor's registration session (no SQL to a backend), so a
+// line, on the connection actor's registration session (no SQL to a backend), so a
 // restart on the SAME data dir — the way a server restart is — sees the backend
 // as it is now: a table keeps answering, a table whose backend schema changed is
 // read with its new columns, a table the backend dropped is gone. A connection
@@ -390,7 +390,7 @@ namespace {
             options.fresh = false;
             for (const auto& alias : aliases) {
                 options.connections.postgresql.push_back(config::PgConnectionDesc{.alias = alias,
-                                                                                  .host = "localhost",
+                                                                                  .host = alias,
                                                                                   .port = "5432",
                                                                                   .username = "user",
                                                                                   .password = "pass",

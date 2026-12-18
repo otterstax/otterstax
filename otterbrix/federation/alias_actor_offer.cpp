@@ -15,7 +15,7 @@
 //    says are sent with a read of the columns the block reads, the others stay otterbrix's
 //    (residual); else its children are tried.
 
-#include "backend_actor.hpp"
+#include "alias_actor.hpp"
 
 #include "otterbrix/query_generation/sql_query_generator.hpp"
 #include "utility/tracy_profiler.hpp"
@@ -29,13 +29,11 @@
 #include <deque>
 
 namespace otterstax::federation {
-
     namespace disk = services::disk;
     using namespace components::logical_plan;
     using components::types::complex_logical_type;
 
     namespace {
-
         void preorder(const node_t& node, std::vector<const node_t*>& order, std::vector<std::size_t>& sizes) {
             const auto at = order.size();
             order.push_back(&node);
@@ -92,17 +90,16 @@ namespace otterstax::federation {
             std::deque<std::vector<std::string>> columns;
             std::vector<sql_gen::relation_t> relations;
         };
-
     } // namespace
 
     core::result_wrapper_t<std::string>
-    backend_actor_t::take_sql(const take_t& take,
+    alias_actor_t::take_sql(const take_t& take,
                               const components::vector::storage_parameters* parameters,
                               bool placeholders,
                               bool returning,
                               sql_gen::statement_needs_t* needs) const {
         const auto& block = *blocks_.at(take.block);
-        const auto kind = connection_.kind;
+        const auto kind = alias_.kind;
         const sql_gen::generation_options_t options{.placeholders = placeholders, .validated = true, .returning = returning};
         spelled_t spelled;
         // The detached table `oid` in the backend's spelling: its name, its columns in the block's
@@ -192,10 +189,10 @@ namespace otterstax::federation {
     }
 
     core::result_wrapper_t<std::pmr::vector<disk::block_take_t>>
-    backend_actor_t::offer_block(const execution_context_t& ctx,
+    alias_actor_t::offer_block(const execution_context_t& ctx,
                                  std::unique_ptr<detached_block_t> block,
                                  const components::vector::storage_parameters& parameters) {
-        OTX_ZONE_N("backend_actor::offer_block");
+        OTX_ZONE_N("alias_actor::offer_block");
         std::pmr::vector<disk::block_take_t> takes{resource_};
         if (!block->root || block->tables.empty()) {
             return takes;
@@ -203,7 +200,7 @@ namespace otterstax::federation {
         if (!owns(block->tables.front().name)) {
             return takes;
         }
-        const auto& target = connection_;
+        const auto& target = alias_;
         const auto block_id = next_block_id_++;
         blocks_.emplace(block_id, std::move(block));
         const auto& root = *blocks_.at(block_id)->root;
@@ -335,5 +332,4 @@ namespace otterstax::federation {
         }
         return takes;
     }
-
 } // namespace otterstax::federation

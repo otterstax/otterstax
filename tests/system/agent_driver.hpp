@@ -4,7 +4,7 @@
 #pragma once
 
 // One backend agent (otterbrix/federation/backend_agent.hpp) over a connector a test's factory
-// builds, on a pool of its own, driven from the test thread: what a backend actor sends an agent
+// builds, on a pool of its own, driven from the test thread: what a connection actor sends an agent
 // (read / write / discover), without an engine or an actor.
 
 #include "otterbrix/federation/backend_agent.hpp"
@@ -22,7 +22,6 @@
 #include <vector>
 
 namespace otterstax::test {
-
     class agent_driver_t {
     public:
         agent_driver_t(mysql::connector_factory factory, std::string alias = "1")
@@ -53,7 +52,10 @@ namespace otterstax::test {
 
         template<typename Method, typename... Args>
         auto send(Method method, Args&&... args) {
-            auto [needs_sched, future] = actor_zeta::send(agent_.get(), method, std::forward<Args>(args)...);
+            auto [needs_sched, future] = actor_zeta::send(agent_.get(),
+                                                          method,
+                                                          std::forward<Args>(args)...,
+                                                          static_cast<federation::alias_actor_t*>(nullptr));
             if (needs_sched) {
                 pool_.enqueue(agent_.get());
             }
@@ -65,8 +67,10 @@ namespace otterstax::test {
             return std::move(future).take_ready();
         }
 
-        federation::backend_agent_t::rows_t read(std::string sql, std::vector<std::optional<std::string>> declared = {}) {
-            return wait(send(&federation::backend_agent_t::read, std::move(sql), std::move(declared), std::uint64_t{1}));
+        federation::backend_agent_t::rows_t read(std::string sql,
+                                                 std::vector<std::optional<std::string>> declared = {}) {
+            return wait(
+                send(&federation::backend_agent_t::read, std::move(sql), std::move(declared), std::uint64_t{1}));
         }
         core::result_wrapper_t<federation::write_answer_t> write(std::string sql, federation::write_kind_t kind) {
             return wait(send(&federation::backend_agent_t::write, std::move(sql), kind, false, qualified_name_t{}));
@@ -92,5 +96,4 @@ namespace otterstax::test {
         actor_zeta::scheduler::sharing_scheduler pool_;
         federation::backend_agent_ptr agent_;
     };
-
 } // namespace otterstax::test

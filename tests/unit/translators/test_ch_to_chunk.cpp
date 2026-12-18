@@ -37,7 +37,6 @@ using namespace components::types;
 using namespace components::vector;
 
 namespace {
-
 clickhouse::Block make_block_3col(int rows) {
     auto col_id = std::make_shared<clickhouse::ColumnInt32>();
     auto col_score = std::make_shared<clickhouse::ColumnFloat64>();
@@ -67,7 +66,6 @@ std::vector<std::optional<std::string>> by_position(const clickhouse::Block& blo
     }
     return out;
 }
-
 } // namespace
 
 TEST_CASE("ch_to_struct: schema extraction for primitive types") {
@@ -237,7 +235,6 @@ TEST_CASE("ch_to_struct: Int64 and UInt32 columns") {
 // wire types, the Nullable wrapper and the named-type overrides, so a refactor of
 // the type mapping or of the value readers shows up as a changed value.
 namespace {
-
 template<typename ColumnT, typename ValueT>
 clickhouse::ColumnRef make_nullable(const std::vector<std::optional<ValueT>>& values) {
     auto nested = std::make_shared<ColumnT>();
@@ -380,7 +377,6 @@ clickhouse::Block make_tuple_block(int32_t first_id, const std::vector<std::opti
     block.AppendColumn("rec", tuple);
     return block;
 }
-
 } // namespace
 
 TEST_CASE("ch_to_chunk characterization: column type and value per wire type code") {
@@ -568,7 +564,7 @@ TEST_CASE("ch_to_chunk: a named Tuple two levels deep reads as the type discover
     REQUIRE(row.child_count() == 2);
     CHECK(row.child(0).value<std::string_view>() == "web");
     CHECK(row.child(1).child(0).value<std::string_view>() == "10.0.0.1");
-    // Without it the wire's type names the fields otherwise — what a read the backend actor declared
+    // Without it the wire's type names the fields otherwise — what a read the connection actor declared
     // nothing for would answer: no Tuple field name travels on the wire.
     auto bare = tsl::ch_to_chunk(res, {block}, std::vector<std::optional<std::string>>(1));
     REQUIRE_FALSE(bare.has_error());
@@ -594,7 +590,6 @@ TEST_CASE("ch_to_struct characterization: Array override is a LIST") {
 }
 
 namespace {
-
 // One Array row per entry of `nums` and of `tags`, holding that entry's elements.
 clickhouse::Block make_array_block(const std::vector<std::vector<int32_t>>& nums,
                                    const std::vector<std::vector<std::optional<std::string>>>& tags) {
@@ -616,7 +611,6 @@ clickhouse::Block make_array_block(const std::vector<std::vector<int32_t>>& nums
     block.AppendColumn("tags", tags_col);
     return block;
 }
-
 } // namespace
 
 TEST_CASE("ch_to_chunk: Array override reads every row's elements across block boundaries") {
@@ -738,7 +732,6 @@ TEST_CASE("ch_to_chunk: Date and Date32 columns read the calendar day the wire c
 // rc-2, the process aborts on rc-3). Each case reads back a non-NULL payload an untouched slot
 // would not hold, and checks that the value read back has the column vector's type.
 namespace {
-
     using overrides_t = std::unordered_map<std::string, std::string>;
 
     clickhouse::Block one_column_block(const char* name, clickhouse::ColumnRef column) {
@@ -850,7 +843,6 @@ namespace {
             require_struct_is_chunk_types(make_block(0, rows), overrides, chunk);
         });
     }
-
 } // namespace
 
 TEST_CASE("ch_to_chunk: a named-type override reads each wire value as the column type") {

@@ -321,7 +321,7 @@ core::result_wrapper_t<ServiceConfig> load_config(std::pmr::memory_resource* res
         if (auto not_map = require_map(config, "(document)", resource); not_map.contains_error()) {
             return not_map;
         }
-        if (auto unknown = require_known_keys(config, "(document)", {"service", "connections"}, resource);
+        if (auto unknown = require_known_keys(config, "(document)", {"service", "connections", "backends", "aliases"}, resource);
             unknown.contains_error()) {
             return unknown;
         }
@@ -413,15 +413,28 @@ core::result_wrapper_t<ServiceConfig> load_config(std::pmr::memory_resource* res
         }
     }
 
-    // Connections live in the same file under the `connections:` key — the single
-    // source of truth for remote backends and s3 aliases. parse_connections
-    // validates required fields; its first invalid entry is the result, so
-    // startup aborts (a broken connection must not be ignored).
-    auto connections = parse_connections(config["connections"], resource);
-    if (connections.has_error()) {
-        return connections.error();
+    const bool has_legacy = static_cast<bool>(config["connections"]) && !config["connections"].IsNull();
+    const bool has_new = (static_cast<bool>(config["backends"]) && !config["backends"].IsNull()) ||
+                         (static_cast<bool>(config["aliases"]) && !config["aliases"].IsNull());
+    if (has_legacy && has_new) {
+        return core::error_t(
+            core::error_code_t::invalid_parameter,
+            std::pmr::string{"cannot mix legacy 'connections' with 'backends'/'aliases' in the same config file",
+                             resource});
     }
-    server_config.connections = std::move(connections.value());
+    if (has_new) {
+        auto parsed = parse_backends_and_aliases(config["backends"], config["aliases"], resource);
+        if (parsed.has_error()) {
+            return parsed.error();
+        }
+        server_config.connections = std::move(parsed.value());
+    } else {
+        auto connections = parse_connections(config["connections"], resource);
+        if (connections.has_error()) {
+            return connections.error();
+        }
+        server_config.connections = std::move(connections.value());
+    }
     return server_config;
 }
 

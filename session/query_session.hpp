@@ -61,7 +61,7 @@ namespace otterstax::session {
     // otterstax::kafka::KafkaManager (Kafka DDL and writes) with the names of
     // its objects (an INSERT tells a Kafka write by them), and what the
     // session needs of the remote connections: every configured connection
-    // with its backend actor (remote_backends_t::connections(): the
+    // with its connection actor (remote_backends_t::connections(): the
     // registration of a table a statement missed — the actor discovers it and
     // its registration session records it —, the database-name guard). A
     // query over remote tables reaches the backends through the engine.
@@ -81,7 +81,7 @@ namespace otterstax::session {
     };
 
     // What every query session sends to, complete: an empty address, or
-    // connections without the backend actor, is invalid_parameter naming it
+    // connections without the connection actor, is invalid_parameter naming it
     // (the message on `resource`).
     [[nodiscard]] core::result_wrapper_t<session_services_t>
     make_session_services(std::pmr::memory_resource* resource,
@@ -138,7 +138,7 @@ namespace otterstax::session {
     // after startup) registers it, on every route to the engine — a run, a
     // describe (every prepare), a pre-built plan, COPY's inner query
     // (on_engine): catalog::registration_target names the table among the
-    // statement's four-part names, the connection's backend actor discovers it
+    // statement's four-part names, the connection actor discovers it
     // (a message the session awaits: its thread does not wait for the
     // backend), catalog::registration_plans records it on the actor's
     // registration session — inside a block too, which it does not touch —

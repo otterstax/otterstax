@@ -119,7 +119,7 @@ TEST_CASE("registration: a table created on the backend is registered after a st
     CHECK(target->second.database.t == "bill");
     // The connection's actor discovers the table on one of its agents (the agent's MySQL discovery
     // over the fake server's result sets), answering the test thread through a future.
-    auto [needs_sched, future] = actor_zeta::send(target->first.actor, &fed::backend_actor_t::discover, target->second);
+    auto [needs_sched, future] = actor_zeta::send(target->first.actor, &fed::alias_actor_t::discover, target->second);
     static_cast<void>(needs_sched);
     auto discovered = wait_ready(std::move(future));
     INFO((discovered.has_error() ? std::string{discovered.error().what} : std::string{}));

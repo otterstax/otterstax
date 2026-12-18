@@ -585,6 +585,7 @@ namespace fakebackend {
         core::error_t connect() override { return core::error_t::no_error(); }
         // Connected until its server went down (set_down), then until a reconnect reached it.
         bool isConnected() override {
+            ++pings;
             if (server_.down()) {
                 connected_ = false;
             }
@@ -599,10 +600,16 @@ namespace fakebackend {
         bool isClosed() const noexcept override { return false; }
         std::string alias() const noexcept override { return "fake"; }
         void cancel() noexcept override { cancelled.store(true); }
+        bool last_error_timed_out() const noexcept override { return timed_out.load(); }
 
         boost::asio::awaitable<core::result_wrapper_t<std::unique_ptr<components::vector::data_chunk_t>>>
         runQuery(std::string_view query,
                  otterstax::function_ref_t<std::unique_ptr<components::vector::data_chunk_t>(Arg)>) override {
+            if (server_.down() || !connected_) {
+                connected_ = false;
+                co_return core::error_t(core::error_code_t::io_error,
+                                        std::pmr::string{"fake backend: connection lost", &resource_});
+            }
             if (server_.reads_blocked()) {
                 server_.hang();
                 while (!cancelled.load()) {
@@ -621,6 +628,11 @@ namespace fakebackend {
         }
         boost::asio::awaitable<core::result_wrapper_t<int64_t>>
         runQuery(std::string_view query, otterstax::function_ref_t<int64_t(Arg)> handler) override {
+            if (server_.down() || !connected_) {
+                connected_ = false;
+                co_return core::error_t(core::error_code_t::io_error,
+                                        std::pmr::string{"fake backend: connection lost", &resource_});
+            }
             if (aborted_) {
                 co_return refused_aborted(query);
             }
@@ -640,6 +652,11 @@ namespace fakebackend {
         }
         boost::asio::awaitable<core::error_t>
         runQuery(std::string_view query, otterstax::function_ref_t<otterstax::asio_error_t(Arg)> handler) override {
+            if (server_.down() || !connected_) {
+                connected_ = false;
+                co_return core::error_t(core::error_code_t::io_error,
+                                        std::pmr::string{"fake backend: connection lost", &resource_});
+            }
             if constexpr (mysql_kind) {
                 if (auto metadata = server_.mysql_metadata(query)) {
                     co_return otterstax::as_query_result<otterstax::asio_error_t>(handler(*metadata));
@@ -696,6 +713,8 @@ namespace fakebackend {
         }
 
         std::atomic<bool> cancelled{false};
+        std::atomic<bool> timed_out{false};
+        std::atomic<int> pings{0};
         std::atomic<int> reconnects{0};
         std::atomic<int> closes{0};
 

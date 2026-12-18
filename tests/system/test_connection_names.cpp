@@ -107,11 +107,11 @@ namespace {
         stack_options_t options;
         options.connectors = fake_servers_t::connectors();
         options.connections.mysql.push_back(
-            config::MysqlConnectionDesc{.alias = "my", .host = "fake", .database = "bill"});
+            config::MysqlConnectionDesc{.alias = "my", .host = "my", .database = "bill"});
         options.connections.postgresql.push_back(
-            config::PgConnectionDesc{.alias = "pg", .host = "fake", .database = "shop_db", .schema = "shop"});
+            config::PgConnectionDesc{.alias = "pg", .host = "pg", .database = "shop_db", .schema = "shop"});
         options.connections.postgresql.push_back(
-            config::PgConnectionDesc{.alias = "pg_sales", .host = "fake", .database = "shop_db", .schema = "sales"});
+            config::PgConnectionDesc{.alias = "pg_sales", .host = "pg_sales", .database = "shop_db", .schema = "sales"});
         return options;
     }
 

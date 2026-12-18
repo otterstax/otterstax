@@ -72,7 +72,7 @@ before the first `co_await`), is the root `CLAUDE.md`, "Profiling Instrumentatio
 
 ## Anti-patterns
 
-1. `actor_zeta::spawn` outside the owner of the actor (`remote_backends_t` for the backend actors
+1. `actor_zeta::spawn` outside the owner of the actor (`remote_backends_t` for the connection actors
    and agents, `main.cpp` / the test stack for the S3 / file / Kafka actors, `session_factory_t`
    for the sessions).
 2. `std::make_unique` for an actor (use `actor_zeta::spawn` with the pmr deleter).

@@ -44,6 +44,7 @@ set(${PROJECT_NAME}_SOURCES
     test_federated_queries.cpp
     test_connection_names.cpp
     test_registration_scope.cpp
+    test_backend_sharing.cpp
     test_prepared_types.cpp
 )
 

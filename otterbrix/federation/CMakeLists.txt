@@ -1,8 +1,9 @@
-# The federation core: the backend actor of each connection of config.yaml (otterbrix's storage
+# The federation core: the connection actor of each connection of config.yaml (otterbrix's storage
 # contract), its agents (one physical connection each, on the runtime's backends pool), and the host
 # table of the backends' spelling. See CLAUDE.md in this directory.
 set(OTTERSTAX_FEDERATION_HEADERS
-    backend_actor.hpp
+    alias_actor.hpp
+    backend_pool.hpp
     backend_agent.hpp
     reachability.hpp
     conform.hpp
@@ -10,8 +11,9 @@ set(OTTERSTAX_FEDERATION_HEADERS
 )
 
 set(OTTERSTAX_FEDERATION_SOURCES
-    backend_actor.cpp
-    backend_actor_offer.cpp
+    alias_actor.cpp
+    alias_actor_offer.cpp
+    backend_pool.cpp
     backend_agent.cpp
     conform.cpp
     metadata.cpp

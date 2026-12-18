@@ -22,7 +22,6 @@
 #include <optional>
 
 namespace otterstax::runtime {
-
     // `service.engine` → the engine's configuration::config: wal and disk
     // straight into data_dir (the single-directory layout), the log into
     // config::log_directory, and main_path — the directory the engine locks —
@@ -59,7 +58,7 @@ namespace otterstax::runtime {
         // open_engine (internal_error) — is the error; its message lives on
         // new_delete_resource, so it outlives the runtime. A refusal once the
         // pools were lent spends them: the next engine needs a new runtime_t.
-        // `primitives` maps every host connection to its backend actor
+        // `primitives` maps every host connection to its connection actor
         // (remote_backends_t::primitives(); read once, during the call); empty
         // is an engine with no connection, where a statement reaching a
         // connection's database is refused. The actors must outlive the engine.
@@ -95,5 +94,4 @@ namespace otterstax::runtime {
         log_t log_;
         std::optional<services::engine::engine_t> engine_;
     };
-
 } // namespace otterstax::runtime

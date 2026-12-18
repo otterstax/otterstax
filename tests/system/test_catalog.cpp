@@ -106,7 +106,7 @@ namespace {
                                            const std::string& schema,
                                            const std::string& table) {
         return config::PgConnectionDesc{.alias = alias,
-                                        .host = "localhost",
+                                        .host = alias,
                                         .port = "5432",
                                         .username = "user",
                                         .password = "pass",
@@ -116,7 +116,7 @@ namespace {
     }
 
     config::ChConnectionDesc ch_events(const std::string& alias, const std::string& database) {
-        return config::ChConnectionDesc{.alias = alias, .host = "localhost", .database = database, .table = "events"};
+        return config::ChConnectionDesc{.alias = alias, .host = alias, .database = database, .table = "events"};
     }
 
     // A stack over the PostgreSQL mock (each table it is asked about answers

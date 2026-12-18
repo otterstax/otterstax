@@ -1,11 +1,10 @@
 # OtterStax server configuration — the single config file.
 #
-# Holds both the wire-server settings (under `service:`) and, under
-# `connections:`, every remote backend and s3 alias. Read once at startup
-# (default path: config.yaml, relative to the server's working directory;
-# override with --config PATH). The `connections:` section is the single source
-# of truth for connections — there is no runtime add/remove API. Edit and
-# restart to change them.
+# Holds wire-server settings (`service:`), physical backend pools and s3
+# credentials (`backends:`), and SQL aliases bound to those backends
+# (`aliases:`). Read once at startup (default path: config.yaml, relative to
+# the server's working directory; override with --config PATH). Legacy configs
+# using `connections:` are still accepted with default pool settings.
 
 service:
   flight_sql:
@@ -13,7 +12,7 @@ service:
     port: 8815
 
   # Wire-protocol server ports. NB: these are the ports OtterStax listens on —
-  # not to be confused with the backends under `connections:` (same names,
+  # not to be confused with the backends under `backends:` (same names,
   # different meaning).
   mysql:
     port: 8816
@@ -36,46 +35,50 @@ service:
   engine:
     data_dir: /tmp/test_collection_sql/base
 
-# Remote backends + s3 aliases. All sections are optional. `port` is a string;
-# a postgresql `schema` limits the connection to that schema (empty: every user
-# schema of the database); `table` limits discovery to that table both at
-# startup and on first use. `pool_size` (default 4) is the number of
-# connections kept open to a backend — a transaction block holds one until it
-# ends; s3 region/session_token/endpoint are optional. The `alias` is the
-# outermost qualifier of a remote name: alias.namespace.table. The namespace
-# is a PostgreSQL schema or a MySQL/ClickHouse database. Local tables use
-# local.namespace.table. An S3 alias is used by CREATE EXTERNAL TABLE and COPY.
-# A backend alias starts with a lowercase letter or underscore and can contain
-# lowercase letters, digits, and underscores. The names `local`, `federation`,
-# and `main` are reserved in every section, regardless of case.
-connections:
+# Physical backend pools + s3 credentials. All sections are optional. Each SQL
+# backend entry owns one backend_pool_t keyed by `name` (two entries may target
+# the same server to isolate workloads with different pool/timeout budgets).
+# `pool:` is optional (defaults: max_size=4, min_size=max_size, idle_timeout_ms=60000,
+# check_after_idle_ms=30000, checkout_timeout_ms=60000, connect_timeout_ms=10000,
+# statement_timeout_ms=90000, connect_backoff_ms=10000).
+backends:
   mysql:
-    - alias: mysql
+    - name: mysql_main
       host: demo-mariadb
       port: "3306"
       username: demo
       password: demo
       database: bill
-      table: ""
+      pool:
+        max_size: 4
+        min_size: 1
 
   postgresql:
-    - alias: pg
+    - name: pg_main
       host: demo-postgres
       port: "5432"
       username: demo
       password: demo
       database: shop
-      schema: shop
-      table: ""
+      pool:
+        max_size: 4
+        min_size: 1
+        idle_timeout_ms: 60000
+        check_after_idle_ms: 30000
+        checkout_timeout_ms: 60000
+        connect_timeout_ms: 10000
+        statement_timeout_ms: 90000
+        connect_backoff_ms: 10000
 
   clickhouse:
-    - alias: ch
+    - name: ch_main
       host: demo-clickhouse
       port: "9000"
       username: demo
       password: demo
       database: ev
-      table: ""
+      pool:
+        max_size: 4
 
   s3:
     - alias: demo_s3
@@ -83,3 +86,20 @@ connections:
       secret_key: rustfsadmin
       region: us-east-1
       endpoint: demo-rustfs:9000
+
+# Logical SQL aliases bound to declared backends. The `alias` is the outermost
+# qualifier of a remote name: alias.namespace.table. Multiple aliases may share
+# one backend pool. A postgresql `schema` limits discovery to that schema
+# (empty: every user schema of the database); `table` limits discovery to one
+# table. Names `local`, `federation`, and `main` are reserved.
+aliases:
+  - alias: mysql
+    backend: mysql_main
+    table: ""
+  - alias: pg
+    backend: pg_main
+    schema: shop
+    table: ""
+  - alias: ch
+    backend: ch_main
+    table: ""

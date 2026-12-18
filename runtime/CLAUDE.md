@@ -113,7 +113,7 @@ configuration::config make_engine_configuration(const config::EngineConfig&);
   exec / disk stop. The runtime then marks its engine pools spent.
 - **`primitives`** are the host's backend map (`components/planner/host_hooks.hpp`):
   `backend_address_t{connection, address, max_rows_per_write}` for every configured
-  connection, each on that connection's backend actor (`federation::backend_actor_t`). `open_engine`
+  connection, each on that connection actor (`federation::alias_actor_t`). `open_engine`
   reads it once and every executor copies it, so the array need not outlive the call,
   but the actors must outlive the engine. Empty is an engine with no connection (a
   statement reaching a connection's database is refused, the engine runs on). The
@@ -156,7 +156,9 @@ command line, config::load_config → ServiceConfig{ engine, runtime, … }   (f
 initialize_all_loggers(config::log_directory(server_config.engine))   — log_dir, else data_dir
 runtime_config.backends.threads = backends::backends_threads(<configured>, connections);  runtime_t runtime(runtime_config)
 remote_backends_t(runtime.resource(), {.runtime = &runtime}).open(connections, retry)
-                                     → per connection: pool_size agents, the discovery, a backend actor
+                                     → per connection: pool_size agents, the discovery; connections
+                                       of one backend_key_t share a backend_pool_t, one connection
+                                       actor per connection over it
                                        (an unreachable one included); an error → log, return 1
 auto engine = engine_t::open(runtime, server_config.engine, remote->primitives())   → error: log, return 1
 s3 connector, FileManager, S3Manager, KafkaManager spawned (main's locals, after the engine)

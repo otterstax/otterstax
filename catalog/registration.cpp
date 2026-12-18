@@ -335,7 +335,7 @@ namespace otterstax::catalog {
         OTX_ZONE_N("catalog::register_connections");
         auto log = get_logger(logger_tag::BACKENDS);
         // The actor of a connection by its name in otterbrix (folded).
-        auto actor_of = [&connections](const std::string& folded) -> fed::backend_actor_t* {
+        auto actor_of = [&connections](const std::string& folded) -> fed::alias_actor_t* {
             for (const auto& discovery : connections) {
                 if (fed::fold_identifier(discovery.connection.name) == folded) {
                     return discovery.connection.actor;
@@ -553,7 +553,7 @@ namespace otterstax::catalog {
             }
         }
         {
-            std::map<fed::backend_actor_t*, std::vector<fed::registered_table_t>> known;
+            std::map<fed::alias_actor_t*, std::vector<fed::registered_table_t>> known;
             for (const auto& [oid, entry] : catalog) {
                 if (auto* actor = actor_of(entry.connection)) {
                     known[actor].push_back(entry.table);

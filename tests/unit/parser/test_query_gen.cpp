@@ -42,7 +42,6 @@ using namespace components::types;
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
 namespace {
-
 ParsedQueryDataPtr parse_or_die(GreenplumParser& p, const std::string& sql) {
     auto r = p.parse(sql);
     REQUIRE_FALSE(r.has_error());
@@ -264,7 +263,6 @@ core::result_wrapper_t<std::string> literal_of(const components::vector::vector_
     }
     return single_value_literal(values.value());
 }
-
 } // namespace
 
 
@@ -833,7 +831,6 @@ TEST_CASE("generate_insert_rows: backslash is escaped per dialect") {
 }
 
 namespace {
-
     // How PostgreSQL's scanner (scan.l) reads the string constant at the start of `text`: '...' with
     // '' one quote and — in an E'...' constant, or in any constant under
     // standard_conforming_strings = off — a backslash escaping the character after it (\b \f \n \r
@@ -894,7 +891,6 @@ namespace {
         }
         return std::nullopt;
     }
-
 } // namespace
 
 // A PostgreSQL server reads every string literal the generator writes back as the value, whole and
@@ -1101,7 +1097,7 @@ TEST_CASE("generate_insert_rows: an unsupported value type is unimplemented_yet,
 }
 
 // otterbrix rc-8 names the DEFAULT cells of VALUES (storage_contract's insert_defaults_t): the
-// backend actor hands them on per column, rows of the chunk, and each is the dialect's keyword.
+// connection actor hands them on per column, rows of the chunk, and each is the dialect's keyword.
 TEST_CASE("generate_insert_rows: a DEFAULT cell is the keyword on PostgreSQL and MySQL") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     auto* resource = &arena;
@@ -2032,7 +2028,6 @@ TEST_CASE("generate_query: same node, different backends produce different refer
 // still the current output.
 
 namespace {
-
 enum class stage_t
 {
     generated,
@@ -2250,7 +2245,6 @@ dialect_outcomes_t parse_refuses_everywhere(core::error_code_t code, const std::
 dialect_outcomes_t generate_refuses_everywhere(core::error_code_t code, const std::string& what) {
     return dialect_outcomes_t{generate_refuses(code, what), generate_refuses(code, what), generate_refuses(code, what)};
 }
-
 } // namespace
 
 TEST_CASE("characterization: UPDATE SET constants and NULL per dialect") {
@@ -2328,7 +2322,7 @@ TEST_CASE("characterization: UPDATE SET bound parameters per dialect") {
 
     // Generated before any Bind: the parsed plan is the describe plan, whose `$n` are untyped NULL
     // placeholders, indistinguishable from a NULL literal. A session binds before anything is
-    // generated (the backend actor gets the bound statement's parameters).
+    // generated (the connection actor gets the bound statement's parameters).
     check_dialects(parser,
                    sql,
                    dialect_outcomes_t{
@@ -2880,7 +2874,6 @@ TEST_CASE("characterization: CREATE TABLE and CREATE INDEX on an alias keep thei
 // ── the validated tree's numeric casts (the federation's pushdown) ─────────────
 
 namespace {
-
     // A statement of the validated tree over bill.orders, whose columns `columns` types.
     outcome_t validated_outcome(const node_ptr& node,
                                 const parameter_node_t& params,
@@ -2924,7 +2917,6 @@ namespace {
 
     const std::string unfaithful_cast =
         "this numeric CAST has no spelling in the backend's dialect that range-checks and rounds as the engine does";
-
 } // namespace
 
 TEST_CASE("validated: a user's numeric CAST is written in each dialect and never dropped") {
@@ -3186,7 +3178,6 @@ TEST_CASE("validated: a CAST into a DECIMAL of more than 30 fraction digits is r
 // ClickHouse accurateCast — and a DOUBLE into FLOAT is a bound value the engine takes (ClickHouse)
 // or MySQL's store, which rounds to the nearest FLOAT as the engine does.
 namespace {
-
     // UPDATE bill.orders SET <column> = <value>.
     node_ptr orders_update_set(std::pmr::memory_resource* resource, const char* column, const expression_ptr& value) {
         std::pmr::vector<expression_ptr> updates{resource};
@@ -3225,7 +3216,6 @@ namespace {
         REQUIRE_FALSE(generated.has_error());
         return needs;
     }
-
 } // namespace
 
 TEST_CASE("validated: an UPDATE assignment narrowed to its column is left to the backend's range-checked store") {

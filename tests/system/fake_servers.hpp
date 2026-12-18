@@ -36,7 +36,6 @@
 #include <vector>
 
 namespace otterstax::test {
-
     class fake_servers_t {
     public:
         fake_servers_t() { registry() = this; }
@@ -47,15 +46,21 @@ namespace otterstax::test {
         // The server of the connection `alias` (created on first use).
         fakebackend::fake_backend_t& add(const std::string& alias, backend_type_t kind) {
             std::lock_guard guard(mutex_);
-            auto& slot = servers_[alias];
+            auto& slot = servers_[resolve_locked(alias)];
             if (!slot.server) {
                 slot.server = std::make_unique<fakebackend::fake_backend_t>(kind);
             }
             return *slot.server;
         }
+        // `alias` reaches the server of `server` (the two aliases model one physical backend, so
+        // their pool is shared). Call before the stack opens.
+        void share(const std::string& alias, const std::string& server) {
+            std::lock_guard guard(mutex_);
+            shared_[alias] = server;
+        }
         fakebackend::fake_backend_t& server(const std::string& alias) {
             std::lock_guard guard(mutex_);
-            auto found = servers_.find(alias);
+            auto found = servers_.find(resolve_locked(alias));
             REQUIRE(found != servers_.end());
             return *found->second.server;
         }
@@ -91,7 +96,7 @@ namespace otterstax::test {
                     std::vector<components::types::complex_logical_type> columns,
                     std::vector<fakebackend::row_t> rows) {
             std::lock_guard guard(mutex_);
-            auto& slot = servers_.at(alias);
+            auto& slot = servers_.at(resolve_locked(alias));
             slot.answers->emplace(std::move(sql), answer_t{std::move(columns), std::move(rows)});
             auto* answers = slot.answers.get();
             slot.server->on_scan([answers](const std::string& query, std::pmr::memory_resource* resource)
@@ -129,6 +134,11 @@ namespace otterstax::test {
             static fake_servers_t* current = nullptr;
             return current;
         }
+        // Caller holds mutex_.
+        [[nodiscard]] std::string resolve_locked(const std::string& alias) const {
+            auto found = shared_.find(alias);
+            return found == shared_.end() ? alias : found->second;
+        }
         static int next_number() {
             static std::atomic<int> number{0};
             return ++number;
@@ -150,6 +160,7 @@ namespace otterstax::test {
 
         std::mutex mutex_;
         std::map<std::string, slot_t> servers_;
+        // Aliases that model the same physical backend: the server of another alias.
+        std::map<std::string, std::string> shared_;
     };
-
 } // namespace otterstax::test

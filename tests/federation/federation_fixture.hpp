@@ -3,14 +3,14 @@
 
 #pragma once
 
-// A real otterbrix engine (otterbrix::base_otterbrix_t) opened with OtterStax's backend actors in a
+// A real otterbrix engine (otterbrix::base_otterbrix_t) opened with OtterStax's connection actors in a
 // temporary directory: one actor per connection, over agents (backend_agent_t) on a pool of the
 // test's own, each agent over a fake connector (an IConnector of tests/mock's kind) that answers
 // from a fake server: canned tables, a log of every statement and transaction step. No live
 // backend is involved.
 
 #include "catalog/registration.hpp"
-#include "otterbrix/federation/backend_actor.hpp"
+#include "otterbrix/federation/alias_actor.hpp"
 #include "otterbrix/federation/backend_agent.hpp"
 #include "tests/mock/fake_backend.hpp"
 
@@ -88,7 +88,7 @@ namespace fedtest {
         }
 
         fake_backend_t& backend(const std::string& name) { return *backends_[index(name)]; }
-        fed::backend_actor_t& actor(const std::string& name) { return *actors_.at(index(name)); }
+        fed::alias_actor_t& actor(const std::string& name) { return *actors_.at(index(name)); }
 
         std::vector<cat::configured_connection_t> connections() {
             std::vector<cat::configured_connection_t> out;
@@ -119,11 +119,15 @@ namespace fedtest {
                         REQUIRE_FALSE(agents.back()->connect().contains_error());
                     }
                 }
-                actors_.push_back(actor_zeta::spawn<fed::backend_actor_t>(&resource_,
-                                                                          fed::connection_t{spec.name, spec.kind},
+                backend_pools_.push_back(std::make_unique<fed::backend_pool_t>(
+                    &resource_,
+                    fed::backend_key_t{spec.kind, spec.name, "", "", spec.database},
+                    pool_.get()));
+                backend_pools_.back()->add_agents(std::move(agents));
+                actors_.push_back(actor_zeta::spawn<fed::alias_actor_t>(&resource_,
+                                                                          fed::alias_t{spec.name, spec.kind},
                                                                           registration_session_,
-                                                                          std::move(agents),
-                                                                          pool_.get()));
+                                                                          *backend_pools_.at(i)));
                 REQUIRE_FALSE(actors_.back()->construction_error().contains_error());
                 addresses_.push_back(actors_.back()->backend_address());
             }
@@ -161,13 +165,14 @@ namespace fedtest {
 
         void close() {
             engine_.reset();
-            for (auto& actor : actors_) {
-                actor->cancel_agents();
+            for (auto& backend_pool : backend_pools_) {
+                backend_pool->cancel_all();
             }
             if (pool_) {
                 pool_->stop();
             }
             actors_.clear();
+            backend_pools_.clear();
             addresses_.clear();
             pool_.reset();
         }
@@ -222,7 +227,8 @@ namespace fedtest {
         std::vector<std::unique_ptr<fake_backend_t>> backends_;
         components::session::session_id_t registration_session_;
         std::unique_ptr<actor_zeta::scheduler::sharing_scheduler> pool_;
-        std::vector<fed::backend_actor_ptr> actors_;
+        std::vector<std::unique_ptr<fed::backend_pool_t>> backend_pools_;
+        std::vector<fed::alias_actor_ptr> actors_;
         std::vector<components::planner::backend_address_t> addresses_;
         std::optional<engine_t> engine_;
         components::session::session_id_t session_;

@@ -12,7 +12,7 @@ goes parse → ownership guard → its route: CREATE EXTERNAL TABLE / COPY ... T
 Kafka DDL and writes, else the engine on the connection's engine session. A
 remote table is an ordinary table of otterbrix's catalog (a table of a
 connection, `uid.ns.t`); otterbrix plans every statement over it and reaches its
-rows through the connection's backend actor (`otterbrix/federation/CLAUDE.md`).
+rows through the connection actor (`otterbrix/federation/CLAUDE.md`).
 When a statement misses a table created on the backend after startup, the session
 can discover and register it. The statement runs again only if registration
 succeeds, the session is outside a transaction block and the statement can be
@@ -109,7 +109,7 @@ answer the RPC awaits (`begin` … `finish`) keeps the Spark session from
 expiring until the wait ends; a release still closes it at once. A connection
 may go away in the middle of a statement:
 
-- `close()` first sends `backend_actor_t::end_session` to the backend actor of
+- `close()` first sends `alias_actor_t::end_session` to the connection actor of
   every connection (not awaited): the connection's statements waiting for a
   backend connection leave the actor's queue (`connection_closed`) and its
   transaction rolls back there on the agent it holds, which is free again at
@@ -164,7 +164,7 @@ every request of `otterbrix/operators/engine_requests.hpp` names, called by the
 session directly), `s3` (`db::S3Manager`), `file` (`conn::file::FileManager`),
 `kafka` (`otterstax::kafka::KafkaManager`) with `kafka_objects` (its object names,
 read under their lock — an INSERT tells a Kafka write by them), and the remote
-connections: `connections` (every configured connection with its backend actor,
+connections: `connections` (every configured connection with its connection actor,
 `remote_backends_t::connections()` — what the registration of a missed table
 needs). A query over remote
 tables reaches the backends through the engine, never through the session. No
@@ -278,7 +278,7 @@ written (`plan::statement_names`): `catalog::registration_target` names a
 three-part name of a connection (`uid.ns.t`), and a short `t` / `s.t` is completed with the
 session's place, whose `current_connection()` names that connection (`uid.ns.t`). For
 each target the connection's
-backend actor discovers the table (a message the session awaits — its thread
+connection actor discovers the table (a message the session awaits — its thread
 does not wait for the backend) and `catalog::registration_plans` records it on
 the actor's registration session (`catalog/CLAUDE.md`), whatever the client's
 block: the registration does not touch it. The statement is then built again
@@ -407,7 +407,7 @@ at function scope.
 `tests/session/` (`test_session`) over the stack of `tests/system/session_stack.hpp`
 (runtime → remote backends over mock connectors (`mock_connectors()`), the
 configured connections registered → real engine in a temp dir opened with the
-backend actors' map → the S3 / file / Kafka actors → session factory):
+connection actors' map → the S3 / file / Kafka actors → session factory):
 `tests/session/test_session_pipeline.cpp` (a remote SELECT through the backend and the engine,
 failure texts, N parallel connections, in-order completion, the parser boundary,
 the ownership guard), `tests/session/test_session_prepared.cpp` (reusable entries, a failed

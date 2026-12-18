@@ -4,7 +4,7 @@
 #pragma once
 
 #include "otterbrix/backend_type.hpp"
-#include "otterbrix/federation/backend_actor.hpp"
+#include "otterbrix/federation/alias_actor.hpp"
 
 #include <components/base/collection_full_name.hpp>
 #include <components/cursor/cursor.hpp>
@@ -30,7 +30,7 @@
 //                database when it names none; MySQL / ClickHouse: the backend's database
 //   c.d.s.t      CREATE TABLE with the discovered columns
 //
-// every name in lower case (the backend's spelling goes to the backend actor, staged before the
+// every name in lower case (the backend's spelling goes to the connection actor, staged before the
 // CREATE, and from its DDL reply into federation.public.remote_names). Every statement runs on the
 // actor's registration session, so no SQL reaches a backend: the table is there already.
 namespace otterstax::catalog {
@@ -45,8 +45,8 @@ namespace otterstax::catalog {
         std::string database; // config.yaml's `database:`, as spelled
         std::string schema;   // PostgreSQL's `schema:`; empty: every user schema
         std::string table;    // config.yaml's `table:`; empty: every table of the database (schema)
-        // The connection's backend actor: its registration staging, its discovery (discover).
-        federation::backend_actor_t* actor{nullptr};
+        // The connection actor: its registration staging, its discovery (discover).
+        federation::alias_actor_t* actor{nullptr};
     };
 
     // The connection's one engine database, the name the engine's current_database() answers in its

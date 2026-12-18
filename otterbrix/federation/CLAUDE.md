@@ -12,19 +12,21 @@ the client writes `c.ns.t`, the engine reading a first part that is a connection
 part lower case); otterbrix resolves every
 name, plans every statement and reaches the table's rows only through the eighteen messages of its
 storage contract (`services/disk/storage_contract.hpp`), sent to the address the map of
-`open_engine` gives the connection. OtterStax answers them with one actor per connection of
-config.yaml, `backend_actor_t`, which turns each message into SQL of the connection's dialect
-(`otterbrix/query_generation/`) and hands it to one of the connection's agents, `backend_agent_t`
-(`pool_size` of them, one physical connection each, over the connectors of `connectors/`).
+`open_engine` gives the connection. OtterStax answers them with one actor per configured connection,
+`alias_actor_t`, which turns each message into SQL of the connection's dialect
+(`otterbrix/query_generation/`) and leases a slot from its **backend pool**, `backend_pool_t` — the
+physical connections (`backend_agent_t`, one each, over `connectors/`) of every connection whose
+`backend_key_t` matches, shared.
 
 ## Files
 
 | File | What |
 |------|------|
-| `backend_actor.hpp/.cpp` | `backend_actor_t`: the loop (manager_disk_t's shape: `actor_mixin`, `services::loop_thread_t`, an inbox under a mutex, `co_await actor_zeta::dispatch`), the eighteen handlers plus `discover` and `end_session`, the agents' checkout (`acquire` / `release`, the waiters' queue), the host's side (`registration_session`, `set_names_table`, `load_tables`, `stage_table` / `stage_column` / `unstage_*`, `cancel_agents`), `backend_address()` (its entry of the map `open_engine` takes), `max_rows_per_write` (PostgreSQL / MySQL 1000, ClickHouse 10 000) |
-| `backend_agent.hpp/.cpp` | `backend_agent_t`: one physical connection (agent_disk_t's shape: a `basic_actor` on the runtime's backends pool); messages `read` / `write` / `step` / `discover`, `connect` / `discover_now` (startup), `check_session` (every session it opens) / `session_refused`, `cancel`; the transaction statements of each dialect (`transaction_statement`), `mysql_update_rows_matched`, `pg_commit_rolled_back` |
-| `otterbrix/federation/backend_actor_offer.cpp` | `storage_offer`'s probe and the statement of a take (`take_sql`) |
-| `otterbrix/federation/reachability.hpp` | `reachability_t`: the mark a failed connect of a connection leaves for 10 s, read by its agents before they connect |
+| `alias_actor.hpp/.cpp` | `alias_actor_t`: the loop (manager_disk_t's shape: `actor_mixin`, `services::loop_thread_t`, an inbox under a mutex, `co_await actor_zeta::dispatch`), the eighteen handlers plus `discover` and `end_session`, the pool checkout (`acquire` / `release`, delegated to `backend_pool_t`), the host's side (`registration_session`, `set_names_table`, `load_tables`, `stage_table` / `stage_column` / `unstage_*`), `backend_address()` (its entry of the map `open_engine` takes), `max_rows_per_write` (PostgreSQL / MySQL 1000, ClickHouse 10 000) |
+| `backend_pool.hpp/.cpp` | `backend_pool_t` / `backend_key_t`: the shared physical connections of one backend — slots, transaction pins keyed by `(owner, transaction)`, the FIFO checkout waiters, `cancel_all`; allocated once at startup, then called from the actors' loop threads under one mutex |
+| `backend_agent.hpp/.cpp` | `backend_agent_t`: one physical connection (agent_disk_t's shape: a `basic_actor` on the runtime's backends pool); messages `read` / `write` / `step` / `discover`, each with a `alias_actor_t*` waker, `connect` / `discover_now` (startup), `check_session` (every session it opens) / `session_refused`, `cancel`; the transaction statements of each dialect (`transaction_statement`), `mysql_update_rows_matched`, `pg_commit_rolled_back`. It names only the backend in its logs/errors; the connection actor adds the alias |
+| `otterbrix/federation/alias_actor_offer.cpp` | `storage_offer`'s probe and the statement of a take (`take_sql`) |
+| `otterbrix/federation/reachability.hpp` | `reachability_t`: the mark a failed connect of a backend leaves for 10 s, owned by the pool and read by its agents before they connect |
 | `conform.hpp/.cpp` | `conform_to_result`: a backend's answer held to the columns otterbrix planned, by otterbrix's own explicit casts |
 | `otterbrix/federation/metadata.hpp` | `federation.public.remote_names` (the host table of the backends' spelling), `fold_identifier`, `remote_table_name_t`, `generator_name`, `discovered_table_t` / `discovered_tables_t` |
 
@@ -32,20 +34,31 @@ config.yaml, `backend_actor_t`, which turns each message into SQL of the connect
 
 - **Loop.** `enqueue_impl` pushes the message into the inbox and wakes the loop; the loop starts each
   message's behavior and resumes the coroutines whose awaited future is ready. An agent's answer
-  settles on a backends-pool thread, and an actor-zeta future wakes nobody, so the agent
-  wakes the loop itself after it settled (`backend_agent_t::set_owner`); idle, the loop sleeps (a
-  1 s bound while something is in flight). Every handler's Tracy zone closes before its first
-  `co_await` (the coroutines interleave on the loop thread).
+  settles on a backends-pool thread, and an actor-zeta future wakes nobody, so the agent wakes the
+  issuing actor itself through `alias_actor_t::wake()` (a workaround for actor-zeta's missing
+  self-wake); idle, the loop sleeps (a 1 s bound while something is in flight).
+  Every handler's Tracy zone closes before its first `co_await` (the coroutines interleave on the
+  loop thread).
+- **Pool.** The agents do not belong to the actor: `backend_pool_t` owns them and is shared by every
+  connection with the same `(dialect, host, port, username, database)`. Its capacity is the sum of
+  their `pool_size` (with lazy opening above the summed `min_pool_size` and idle reaping after
+  `idle_timeout_ms` driven by `alias_actor_t::loop_body`, never closing pinned slots or the last
+  open slot while another slot is connecting). `free_locked()` prefers already-open slots. The actor
+  leases a slot: its transaction's pinned slot, else a free one; with
+  none free it appends a waiter to the pool (no thread held) up to the checkout timeout (default 60 s,
+  `checkout_timeout_ms` / `set_checkout_timeout`; precision ~1 s), then `io_error` "no free connection of … within N ms
+  (pool_size K)". A statement waiting for its own transaction's slot has no timeout (an end of the
+  transaction given up would leave the slot pinned). The pool is a passive object under one mutex;
+  a release or expiry may grant/fail a waiter of another actor and wakes it while holding the pool
+  mutex (lock order pool → actor, so `drop_owner` cannot free the owner between the grant and its
+  wake).
 - **Agents.** Each agent owns its connector and the connector's `io_context`, which it runs on the
   pool thread for the length of one statement (the connector's deadlines and `cancel()` work as on
   any io_context); the actor sends an agent one statement at a time and schedules it on the backends
-  pool (`runtime_t::backends_scheduler()`, sized in `config/CLAUDE.md`). A statement takes its
-  transaction's agent, else a free one; with none free it waits in the actor's queue (no thread
-  held) up to the checkout timeout (60 s, `set_checkout_timeout`; precision ~1 s, the loop's bound),
-  then `io_error` "no free connection of … within N ms (pool_size K)". A statement waiting for its own
-  transaction's agent has no timeout (an end of the transaction given up would leave the agent
-  pinned). An agent pings before a statement outside a transaction and reconnects a connection that
-  failed it; a pinned connection is not reconnected (it would lose the transaction).
+  pool (`runtime_t::backends_scheduler()`, sized in `config/CLAUDE.md`). Outside a transaction an agent
+  pings only after sitting idle for `check_after_idle_ms` (default 30 s) and retries a read or discovery
+  once on a stale transport error (never a write, never inside a transaction, and never after a timeout);
+  a pinned connection is not reconnected (it would lose the transaction).
 - **Every session checked.** A session an agent opens — `connect()` at startup, every reconnect
   (a lost connection, `reset_session`) — is checked before it serves (`check_session`) and set to read temporal values in one form: PostgreSQL
   `SET DateStyle = ISO; SET IntervalStyle = postgres; SET TimeZone = 'UTC'` (what `pg_to_chunk` parses), MySQL
@@ -119,14 +132,15 @@ config.yaml, `backend_actor_t`, which turns each message into SQL of the connect
   `storage_run_write` hands the agent's `write`), then its error answered — a KILL that failed adds its
   own; several mutations named together are left, the error says so.
 - **Transactions** (PostgreSQL / MySQL). A request of a transaction block, or of a transaction that
-  already wrote, runs on the agent pinned to `ctx.txn.transaction_id` from its first request to its
-  end; an autocommit read takes any agent. A block therefore holds one agent while it is open: more
-  open blocks on a connection than its `pool_size` (default 4) make the next one wait up to the
-  checkout timeout.
+  already wrote, runs on the slot pinned to `ctx.txn.transaction_id` from its first request to its
+  end; an autocommit read takes any free slot. A block therefore holds one slot of its connection's
+  backend pool while it is open: more open blocks than the pool's capacity (the sum of `pool_size`
+  over the connections sharing that backend) make the next one wait up to the checkout timeout.
+  A connection may use slots contributed by a sibling while they are idle.
 - **A closed connection** (`end_session(session)`, sent by `query_session_t::close` to every actor,
   not awaited). otterbrix's own ROLLBACK of a closed session is a statement for one of its executors,
   each of which runs one statement at a time, and every executor may be running a
-  statement of another block waiting in this actor's queue for the agent the closed block holds: the
+  statement of another block waiting in the pool's queue for the slot the closed block holds: the
   ROLLBACK would wait for them until their checkout timeout. So the actor ends the session itself: its
   statements waiting for an agent are answered `connection_closed` at once and leave the queue; its
   transaction (any not preparing or prepared: a COMMIT that runs or ran is otterbrix's to end) gets
@@ -148,12 +162,13 @@ config.yaml, `backend_actor_t`, which turns each message into SQL of the connect
   a lost connection): only ROLLBACK (and on PostgreSQL the ROLLBACK TO a savepoint set before the
   failure) runs on it, its COMMIT is a ROLLBACK and refused, and a PostgreSQL COMMIT answered with
   the tag ROLLBACK is refused too.
-- **An unreachable connection.** A connect an agent tried before a statement or a discovery (its
-  connection lost or never opened) that failed marks the connection unreachable for 10 s
-  (`reachability_t`, owned by the actor, `set_unreachable_interval` for tests; no config key, no
-  timer): until then every agent that would have to connect answers at once `io_error` `connection
-  "<alias>" is unreachable …` without trying; the first one after it tries again, and a connect that
-  succeeds clears the mark. A connection that is connected is not affected.
+- **An unreachable backend.** A connect an agent tried before a statement or a discovery (its
+  connection lost or never opened) that failed marks the backend unreachable for 10 s
+  (`reachability_t`, owned by the pool, `set_unreachable_interval` for tests; no config key, no
+  timer): until then every agent that would have to connect answers at once `io_error` `the backend
+  is unreachable …` without trying; the first one after it tries again, and a connect that succeeds
+  clears the mark. A connection that is connected is not affected. Two connections sharing the
+  backend share its mark (same key = same physical target).
 - **Columns.** A client's ADD COLUMN / DROP COLUMN changes the actor's columns of the table only for
   its own transaction until it ended (`registered_column_t::added_by` / `dropped_by`,
   `visible_columns`): `projected_cols` are positions among the columns of the scan's snapshot, which
@@ -169,15 +184,18 @@ config.yaml, `backend_actor_t`, which turns each message into SQL of the connect
 
 ## Contracts
 
-- The actors and their agents live in `backends::remote_backends_t`: `open()` builds `pool_size`
-  agents and one actor per configured connection — an unreachable one included (its agents connect
-  on their first statement, its statements fail at the connection), one whose server cannot be
-  written to left out (a MySQL session under `NO_BACKSLASH_ESCAPES`, an agent's
-  `check_session`: no actor, no address, a statement naming it refused by the engine); `remote_backends_t::primitives()` is
-  the map (one address per connection). Shutdown, after the engine: `cancel_agents()` on every actor
-  (the running statements aborted through the connector's `cancel()`, `connectors/CLAUDE.md`; later
-  ones refused) → `runtime_t::stop_backends()` → the actors and agents destroyed. A MySQL reconnect in
-  progress is ended by `cancel()` too.
+- `backends::remote_backends_t` owns one `backend_group_t` per physical backend: the pool (with the
+  agents of every connection whose `backend_key_t` matches) and the connection actors that use it.
+  `open()` contributes `pool_size` agents per configured connection to its group's pool — an unreachable one included (its
+  agents connect on their first statement, its statements fail at the connection), one whose server
+  cannot be written to left out (a MySQL session under `NO_BACKSLASH_ESCAPES`, an agent's
+  `check_session`: no actor, no address, a statement naming it refused by the engine). All pools are
+  frozen before the actors are spawned; `backend_group_t` declares the pool first, so the actors are
+  destroyed before it and an actor's `backend_pool_t&` never dangles. `remote_backends_t::primitives()`
+  is the map (one address per connection). Shutdown, after the engine: `pool.cancel_all()` on every
+  group (the running statements aborted through the connector's `cancel()`, `connectors/CLAUDE.md`;
+  later ones refused) → `runtime_t::stop_backends()` → the groups destroyed (actors, then pools).
+  A MySQL reconnect in progress is ended by `cancel()` too.
 - The requests of one transaction run on its agent in the order they were started; the loop never
   blocks on an agent.
 - Nothing throws; a refusal is a `core::error_t` with the backend's code and text.
@@ -185,7 +203,8 @@ config.yaml, `backend_actor_t`, which turns each message into SQL of the connect
 ## Tests
 
 `tests/federation/` (`test_federation`): a real otterbrix (`otterbrix::base_otterbrix_t`) opened with
-one actor per connection over agents on fake connectors (`tests/federation/federation_fixture.hpp`,
+one connection actor per connection, each over a `backend_pool_t` of fake agents
+(`tests/federation/federation_fixture.hpp`,
 `tests/mock/fake_backend.hpp`: canned tables, a log of every statement and transaction step, answers
 settled on the pool's threads on demand): registration
 without SQL, restarts (no DDL, the spelling kept, a dropped table, a changed column, an unreachable

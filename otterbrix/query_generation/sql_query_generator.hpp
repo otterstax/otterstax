@@ -23,7 +23,7 @@
 #include <vector>
 
 // The SQL OtterStax sends to a remote backend (MySQL, PostgreSQL, ClickHouse), written in the
-// backend's dialect. The caller is the host's backend actor (otterbrix/federation/): it generates
+// backend's dialect. The caller is the host's connection actor (otterbrix/federation/): it generates
 // from the blocks otterbrix offers it (storage_offer: a detached copy of a validated sub-tree, whose
 // nodes read their table through table_oid() and carry no table metadata — every name and column
 // reaches the generator through statement_target_t / relation_t), the scans of a table
@@ -31,7 +31,6 @@
 // table (generate_create_table / drop / add / drop column). The discovery probe
 // (catalog/discovery.hpp) generates a SELECT from a hand-built node.
 namespace sql_gen {
-
     // One column of a remote table: its spelling on the backend and its engine type (the declared
     // type, whole: a DECIMAL with its width and scale).
     struct remote_column_t {
@@ -195,5 +194,4 @@ namespace sql_gen {
                                                              const qualified_name_t& table,
                                                              std::string_view column,
                                                              std::pmr::memory_resource* resource);
-
 } // namespace sql_gen

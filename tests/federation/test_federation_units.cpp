@@ -12,13 +12,11 @@
 using namespace fedtest;
 
 namespace {
-
     struct casts_t {
         std::pmr::synchronized_pool_resource resource;
         components::casts::cast_registry_t registry{&resource};
         casts_t() { components::casts::register_default_casts(registry); }
     };
-
 } // namespace
 
 TEST_CASE("conform: a column of another type is cast to the declared one and named") {
@@ -62,7 +60,7 @@ TEST_CASE("the map open_engine takes: one address per connection, its own actor'
                                 {"b", backend_type_t::MySQL, "bill", ""},
                                 {"c", backend_type_t::ClickHouse, "ev", ""}});
     stack.open();
-    std::vector<fedtest::fed::backend_actor_t*> actors;
+    std::vector<fedtest::fed::alias_actor_t*> actors;
     for (const char* name : {"a", "b", "c"}) {
         auto address = stack.actor(name).backend_address();
         CHECK(address.connection == name);

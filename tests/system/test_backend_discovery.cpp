@@ -229,7 +229,7 @@ namespace {
             auto* actor = remote.actor(scope.connection.t);
             REQUIRE(actor != nullptr);
             auto [needs_sched, future] =
-                actor_zeta::send(actor, &otterstax::federation::backend_actor_t::discover, scope);
+                actor_zeta::send(actor, &otterstax::federation::alias_actor_t::discover, scope);
             static_cast<void>(needs_sched);
             REQUIRE(otterstax::test::poll_until_ready(future, std::chrono::seconds(30)));
             return std::move(future).take_ready();
@@ -445,9 +445,9 @@ TEST_CASE("MySQL discovery: a configured table is the only table the startup dis
     // table and never lists the database.
     config::ConnectionsConfig connections;
     connections.mysql.push_back(
-        config::MysqlConnectionDesc{.alias = "scoped", .host = "localhost", .database = "db", .table = "orders"});
+        config::MysqlConnectionDesc{.alias = "scoped", .host = "scoped", .database = "db", .table = "orders"});
     connections.mysql.push_back(
-        config::MysqlConnectionDesc{.alias = "whole", .host = "localhost", .database = "db", .table = ""});
+        config::MysqlConnectionDesc{.alias = "whole", .host = "whole", .database = "db", .table = ""});
     auto opened = remote.open(connections, config::ConnectionRetryConfig{});
     INFO(opened.what.c_str());
     REQUIRE_FALSE(opened.contains_error());
@@ -508,9 +508,9 @@ TEST_CASE("MySQL discovery: a server under NO_BACKSLASH_ESCAPES is left out and 
     otterstax::test::stack_options_t options;
     options.connectors.mysql = &sql_mode_mysql_factory;
     options.connections.mysql.push_back(
-        config::MysqlConnectionDesc{.alias = "plain", .host = "localhost", .database = "db", .table = "orders"});
+        config::MysqlConnectionDesc{.alias = "plain", .host = "plain", .database = "db", .table = "orders"});
     options.connections.mysql.push_back(
-        config::MysqlConnectionDesc{.alias = "nbe", .host = "localhost", .database = "db", .table = "orders"});
+        config::MysqlConnectionDesc{.alias = "nbe", .host = "nbe", .database = "db", .table = "orders"});
     otterstax::test::session_stack_owner owner("/tmp/otterstax_backend_discovery_mysql_nbe", options);
 
     // Startup goes on without the refused connection; nothing of it is recorded.

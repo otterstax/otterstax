@@ -358,6 +358,13 @@ namespace otterstax::session {
                                                rebuild_fn rebuild,
                                                uint64_t window);
 
+        // An EXPLAIN of a statement the engine plans: its plan, with what each backend is sent and expected to answer,
+        // under the columns of the statement's own result. Runs nothing; refused when any of these is not known.
+        unique_future<session_result> explain(components::types::complex_logical_type schema,
+                                              ParsedQueryDataPtr data,
+                                              rebuild_fn rebuild,
+                                              uint64_t window);
+
         // The statement on the engine (on_engine), its answer as a payload.
         unique_future<session_result> run_on_engine(components::types::complex_logical_type schema,
                                                     ParsedQueryDataPtr data,

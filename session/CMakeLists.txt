@@ -1,4 +1,5 @@
 set(SESSION_HEADERS
+    explain_scans.hpp
     plan_inspection.hpp
     query_session.hpp
     session_factory.hpp
@@ -7,6 +8,7 @@ set(SESSION_HEADERS
 )
 
 set(SESSION_SOURCES
+    explain_scans.cpp
     plan_inspection.cpp
     query_session.cpp
     session_factory.cpp

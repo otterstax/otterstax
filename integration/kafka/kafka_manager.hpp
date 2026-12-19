@@ -98,6 +98,15 @@ namespace otterstax::kafka {
         actor_zeta::unique_future<components::cursor::cursor_t_ptr>
         add_stream_insert(session_hash_t id, std::string stream, std::string insert_sql);
 
+        // The plan of the write produce (`source`) or add_stream_insert (no `source`: `insert_sql`) would make, as the
+        // text of an EXPLAIN: what each topic is sent or gives, in which columns, and the engine's plan of the rows.
+        // Refused as the write itself is, up to its first effect; nothing is published, registered or consumed
+        actor_zeta::unique_future<components::cursor::cursor_t_ptr>
+        explain_write(session_hash_t id,
+                      std::string relname,
+                      components::logical_plan::node_ptr source,
+                      std::string insert_sql);
+
         // The registered objects' names, for the query sessions.
         const kafka_object_names_t& object_names() const noexcept { return object_names_; }
 
@@ -119,7 +128,10 @@ namespace otterstax::kafka {
         bool has_poller(const std::string& name) const { return pollers_.count(name) != 0; }
 
         using dispatch_traits = actor_zeta::
-            dispatch_traits<&KafkaManager::execute, &KafkaManager::produce, &KafkaManager::add_stream_insert>;
+            dispatch_traits<&KafkaManager::execute,
+                            &KafkaManager::produce,
+                            &KafkaManager::add_stream_insert,
+                            &KafkaManager::explain_write>;
 
         actor_zeta::behavior_t behavior(actor_zeta::mailbox::message* msg);
 
@@ -149,6 +161,20 @@ namespace otterstax::kafka {
         // Non-coroutine (returns the send() future); the caller co_awaits
         actor_zeta::unique_future<components::cursor::cursor_t_ptr>
         send_plan(components::logical_plan::execution_plan_t plan);
+
+        // produce / add_stream_insert, or with `explains` their EXPLAIN in place of the first effect
+        actor_zeta::unique_future<components::cursor::cursor_t_ptr>
+        write_rows(session_hash_t id, std::string relname, components::logical_plan::node_ptr source, bool explains);
+        actor_zeta::unique_future<components::cursor::cursor_t_ptr>
+        insert_query(session_hash_t id, std::string stream, std::string insert_sql, bool explains);
+        // The text: the write to kafka.`object` with the lines `write` over the engine's plan `plan`, whose given rows
+        // are, with a `source`, the messages of kafka.`source` with the lines `read`
+        actor_zeta::unique_future<components::cursor::cursor_t_ptr>
+        explained(components::logical_plan::execution_plan_t plan,
+                  std::string object,
+                  std::vector<std::string> write,
+                  std::string source,
+                  std::vector<std::string> read);
 
         // execute() dispatches to one coroutine handler per kafka DDL op
         actor_zeta::unique_future<components::cursor::cursor_t_ptr> handle_create_source(kafka_node_ptr node);

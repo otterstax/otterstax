@@ -7,6 +7,7 @@ set(${PROJECT_NAME}_SOURCES
     test_fromless_filters.cpp
     test_parser_integration.cpp
     test_query_gen.cpp
+    test_query_gen_functions.cpp
     test_parser_extras.cpp
     test_s3_extension.cpp
     test_file_extension.cpp

@@ -10,12 +10,15 @@
 
 #include <components/logical_plan/node_create_database.hpp>
 #include <components/logical_plan/node_create_schema.hpp>
+#include <components/logical_plan/node_data.hpp>
 #include <components/logical_plan/node_drop.hpp>
+#include <components/logical_plan/node_insert.hpp>
 #include <components/logical_plan/node_set_setting.hpp>
 #include <components/logical_plan/node_transaction.hpp>
 
 #include <algorithm>
 #include <deque>
+#include <map>
 #include <string_view>
 
 namespace otterstax::session::plan {
@@ -154,6 +157,34 @@ namespace otterstax::session::plan {
             default:
                 return std::nullopt;
         }
+    }
+
+    std::optional<otterstax::explain::insert_t> insert_columns(const ParsedQueryData& data) {
+        OTX_ZONE_N("plan::insert_columns");
+        if (!data.plan || !plan_root(*data.plan)) {
+            return std::nullopt;
+        }
+        const logical_plan::node_t* statement = plan_statement_node(plan_root(*data.plan).get());
+        if (statement == nullptr || statement->type() != logical_plan::node_type::insert_t) {
+            return std::nullopt;
+        }
+        const auto& insert = static_cast<const logical_plan::node_insert_t&>(*statement);
+        otterstax::explain::insert_t out;
+        out.returning = !insert.returning().empty();
+        for (const auto& column : insert.key_translation()) {
+            out.columns.push_back(column.as_string());
+        }
+        if (!insert.children().empty() && insert.children().front()->type() == logical_plan::node_type::data_t) {
+            const auto& rows = static_cast<const logical_plan::node_data_t&>(*insert.children().front());
+            out.width = rows.data_chunk().column_count();
+            std::map<std::size_t, std::size_t> defaults;
+            for (const auto& cell : insert.default_cells()) {
+                if (++defaults[cell.column] == rows.size()) {
+                    out.default_columns.push_back(cell.column);
+                }
+            }
+        }
+        return out;
     }
 
     std::vector<session_payload::setting_change_t> setting_changes(std::pmr::memory_resource* resource,

@@ -173,26 +173,43 @@ TEST_CASE("integration: several statements in one query are rejected") {
 }
 
 // ── EXPLAIN ───────────────────────────────────────────────────────────────────
-// The transformer lowers EXPLAIN to the inner statement's plan and keeps the
-// explain mode on a plan this pipeline discards, so an accepted EXPLAIN would
-// execute the inner statement. parse() must reject it before that.
+// The transformer lowers EXPLAIN to the inner statement's plan and stamps the
+// explain mode on it: the mode is all that keeps the inner statement from
+// running, so every accepted form must carry it.
 
-TEST_CASE("integration: EXPLAIN SELECT is rejected") {
+TEST_CASE("integration: EXPLAIN is the plan of its statement, marked as explained") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     GreenplumParser parser(&arena);
 
-    auto result = parser.parse("EXPLAIN SELECT id FROM orders;");
-    REQUIRE(result.has_error());
-    REQUIRE(result.error().type == core::error_code_t::unimplemented_yet);
+    for (const char* sql : {"EXPLAIN SELECT id FROM orders;",
+                            "EXPLAIN DELETE FROM orders WHERE id = 1;",
+                            "EXPLAIN UPDATE orders SET id = 2 WHERE id = 1;",
+                            "EXPLAIN INSERT INTO orders VALUES (1);",
+                            "EXPLAIN SELECT id FROM orders WHERE id = $1;",
+                            "EXPLAIN VERBOSE SELECT id FROM orders;",
+                            "EXPLAIN (ANALYZE false) DELETE FROM orders WHERE id = 1;"}) {
+        INFO(sql);
+        auto result = parser.parse(sql);
+        REQUIRE_FALSE(result.has_error());
+        CHECK(result.value()->tag == T_ExplainStmt);
+        CHECK(result.value()->plan->explain == components::logical_plan::explain_type::plan);
+    }
 }
 
-TEST_CASE("integration: EXPLAIN DELETE is rejected, not executed") {
+TEST_CASE("integration: EXPLAIN ANALYZE, an unknown option and a statement without a plan are refused") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     GreenplumParser parser(&arena);
 
-    auto result = parser.parse("EXPLAIN DELETE FROM orders WHERE id = 1;");
-    REQUIRE(result.has_error());
-    REQUIRE(result.error().type == core::error_code_t::unimplemented_yet);
+    for (const char* sql : {"EXPLAIN ANALYZE SELECT id FROM orders;",
+                            "EXPLAIN (ANALYZE) DELETE FROM orders WHERE id = 1;",
+                            "EXPLAIN ANALYZE DELETE FROM orders WHERE id = $1;",
+                            "EXPLAIN (FORMAT JSON) SELECT id FROM orders;"}) {
+        INFO(sql);
+        auto result = parser.parse(sql);
+        REQUIRE(result.has_error());
+        CHECK(result.error().type == core::error_code_t::unimplemented_yet);
+    }
+    CHECK(parser.parse("EXPLAIN CREATE TABLE t (id bigint);").has_error());
 }
 
 // ── Transaction control ───────────────────────────────────────────────────────

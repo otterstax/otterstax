@@ -686,8 +686,8 @@ TEST_CASE("connection names: the host's catalog functions answer from any place"
 }
 
 // A query block without FROM that filters, at every depth, answers as PostgreSQL does (the session's parser gives it a
-// one-row source: give_fromless_filters_a_row; straight on the engine it aborts the process,
-// [.engine-defect-fromless-where]) — the server keeps serving.
+// one-row source: give_fromless_filters_a_row; straight on the engine:
+// [engine-defect-fromless-where]) — the server keeps serving.
 TEST_CASE("connection names: a query block without FROM that filters") {
     names_t f("otterstax_cn_fromless_where");
     f.ok("SET search_path = 'pg.shop';");

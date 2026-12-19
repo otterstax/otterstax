@@ -131,6 +131,13 @@ namespace fedtest {
                 REQUIRE_FALSE(actors_.back()->construction_error().contains_error());
                 addresses_.push_back(actors_.back()->backend_address());
             }
+            std::vector<fed::alias_actor_t*> peers;
+            for (auto& actor : actors_) {
+                peers.push_back(actor.get());
+            }
+            for (auto& actor : actors_) {
+                actor->set_peers(peers);
+            }
             std::vector<cat::connection_discovery_t> discoveries;
             for (const auto& connection : connections()) {
                 cat::connection_discovery_t discovery{connection, false, fed::discovered_tables_t{&resource_}};
@@ -165,6 +172,9 @@ namespace fedtest {
 
         void close() {
             engine_.reset();
+            for (auto& actor : actors_) {
+                actor->set_peers({});
+            }
             for (auto& backend_pool : backend_pools_) {
                 backend_pool->cancel_all();
             }

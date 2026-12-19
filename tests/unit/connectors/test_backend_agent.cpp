@@ -15,6 +15,7 @@
 #include <actor-zeta/spawn.hpp>
 #include <catch2/catch_all.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -425,10 +426,14 @@ namespace {
             }
         }
 
-        // A read of the table by engine transaction `txn`, inside a block or not.
-        auto read(std::uint64_t txn, bool block, components::session::session_id_t session = {}) {
+        // A read of the table by engine transaction `txn`, as command `command_id` of savepoint level `sub_id`.
+        auto read_as(std::uint64_t txn,
+                     std::uint64_t sub_id,
+                     std::uint64_t command_id,
+                     components::session::session_id_t session = {}) {
             components::table::transaction_data data{txn, 0};
-            data.command_id = block ? 1 : 0;
+            data.sub_id = sub_id;
+            data.command_id = command_id;
             auto [needs_sched, future] = actor_zeta::send(actor.get(),
                                                           &fed::alias_actor_t::storage_fetch_next_batch,
                                                           session,
@@ -440,6 +445,10 @@ namespace {
             static_cast<void>(needs_sched);
             return std::move(future);
         }
+        // The same, inside a block or not.
+        auto read(std::uint64_t txn, bool block, components::session::session_id_t session = {}) {
+            return read_as(txn, 0, block ? 1 : 0, session);
+        }
         // The client's connection of `session` closed (query_session_t::close).
         void end_session(const components::session::session_id_t& session) {
             auto [needs_sched, future] = actor_zeta::send(actor.get(), &fed::alias_actor_t::end_session, session);
@@ -447,16 +456,18 @@ namespace {
             wait_ready(std::move(future));
         }
         // otterbrix's ROLLBACK of transaction `txn`.
-        void abort(std::uint64_t txn) {
+        void abort(std::uint64_t txn) { CHECK_FALSE(undo(txn, {}).contains_error()); }
+        // otterbrix's undo of what `from` covers: ROLLBACK, ROLLBACK TO a savepoint, or one statement.
+        core::error_t undo(std::uint64_t txn, components::table::revert_from_t from) {
             components::execution_context_t ctx;
             ctx.txn = components::table::transaction_data{txn, 0};
             auto [needs_sched, future] = actor_zeta::send(actor.get(),
                                                           &fed::alias_actor_t::abort_transaction,
                                                           ctx,
-                                                          std::uint64_t{0},
+                                                          from,
                                                           std::pmr::set<fed::oid_t>{&resource});
             static_cast<void>(needs_sched);
-            CHECK_FALSE(wait_ready(std::move(future)).contains_error());
+            return wait_ready(std::move(future));
         }
         void release(std::uint64_t txn) {
             components::execution_context_t ctx;
@@ -511,7 +522,8 @@ TEST_CASE("actor: a transaction holds one agent until it ends, another takes the
     // A release frees its agent: the next one takes it.
     stack.release(1);
     CHECK(stack.actor->pinned() == 1);
-    CHECK(answered_rows(wait_ready(stack.read(3, true))));
+    // The block's next statement: the refused one stays refused (otterbrix numbers each one).
+    CHECK(answered_rows(wait_ready(stack.read_as(3, 0, 2))));
     CHECK(stack.actor->pinned() == 2);
     // An autocommit read holds no agent past its statement.
     stack.release(2);
@@ -581,7 +593,8 @@ TEST_CASE("actor: four open blocks on four agents do not wait for each other, a 
     REQUIRE(refused.has_error());
     CHECK(refused.error().type == core::error_code_t::io_error);
     stack.release(2);
-    CHECK(answered_rows(wait_ready(stack.read(5, true))));
+    // The block's next statement: the refused one stays refused (otterbrix numbers each one).
+    CHECK(answered_rows(wait_ready(stack.read_as(5, 0, 2))));
     CHECK(stack.actor->pinned() == 4);
 }
 
@@ -655,6 +668,51 @@ TEST_CASE("actor: a closed connection's block ends on its agent at once and its 
     CHECK(late.error().type == core::error_code_t::connection_closed);
     CHECK(answered_rows(wait_ready(stack.read(5, true))));
     CHECK(stack.actor->pinned() == 1);
+}
+
+// otterbrix rc-9 undoes a failed statement of a block alone (revert_from_t {0, command}); rc-8 sent the
+// whole transaction's undo.
+TEST_CASE("actor: the undo of one statement never takes the block's earlier statements with it") {
+    actor_stack_t stack(1);
+    const auto count = [&](const std::string& step) {
+        const auto log = stack.server.log();
+        return std::count(log.begin(), log.end(), step);
+    };
+    SECTION("the statement the backend transaction began with: ROLLBACK, its agent is free") {
+        CHECK(answered_rows(wait_ready(stack.read_as(1, 0, 3))));
+        CHECK(stack.actor->pinned() == 1);
+        CHECK_FALSE(stack.undo(1, {0, 3}).contains_error());
+        CHECK(count("rollback") == 1);
+        CHECK(stack.actor->pinned() == 0);
+    }
+    SECTION("a later statement of the same level: refused, the transaction stands until its ROLLBACK") {
+        CHECK(answered_rows(wait_ready(stack.read_as(1, 0, 3))));
+        CHECK(answered_rows(wait_ready(stack.read_as(1, 0, 4))));
+        CHECK(stack.undo(1, {0, 4}).type == core::error_code_t::unimplemented_yet);
+        CHECK(count("rollback") == 0);
+        CHECK(stack.actor->pinned() == 1);
+        stack.abort(1);
+        CHECK(count("rollback") == 1);
+        CHECK(stack.actor->pinned() == 0);
+    }
+    SECTION("the first statement of a savepoint level: ROLLBACK TO that savepoint") {
+        CHECK(answered_rows(wait_ready(stack.read_as(1, 0, 3))));
+        CHECK(answered_rows(wait_ready(stack.read_as(1, 1, 5))));
+        CHECK_FALSE(stack.undo(1, {0, 5}).contains_error());
+        CHECK(count("rollback_to_savepoint s1") == 1);
+        CHECK(count("rollback") == 0);
+        CHECK(stack.actor->pinned() == 1);
+        stack.abort(1);
+    }
+    SECTION("ROLLBACK TO a savepoint goes back to the oldest level it covers") {
+        CHECK(answered_rows(wait_ready(stack.read_as(1, 0, 3))));
+        CHECK(answered_rows(wait_ready(stack.read_as(1, 1, 5))));
+        CHECK(answered_rows(wait_ready(stack.read_as(1, 2, 7))));
+        CHECK_FALSE(stack.undo(1, {1, 0}).contains_error());
+        CHECK(count("rollback_to_savepoint s1") == 1);
+        CHECK(count("rollback_to_savepoint s2") == 0);
+        stack.abort(1);
+    }
 }
 
 TEST_CASE("pg_commit_rolled_back: the tag a COMMIT of an aborted transaction answers") {
@@ -812,7 +870,14 @@ namespace otterstax::federation {
                                                      bool ending,
                                                      std::chrono::milliseconds timeout,
                                                      std::string_view alias) {
-            return pool.acquire(owner, transaction, session, ending, timeout, alias);
+            return pool.acquire(lease_request_t{
+                .owner = owner,
+                .transaction = transaction,
+                .session = session,
+                .ending = ending,
+                .timeout = timeout,
+                .alias = alias,
+            });
         }
 
         static void release(backend_pool_t& pool, slot_id_t slot, bool unpin) { pool.release(slot, unpin); }

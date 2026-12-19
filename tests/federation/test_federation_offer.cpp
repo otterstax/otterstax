@@ -107,10 +107,9 @@ TEST_CASE("offer: a GROUP BY block is one statement and its answer is held to ot
                     return std::nullopt;
                 }
                 // A backend answering the sum as text (MySQL's DECIMAL of an integer SUM).
-                return chunk_of(
-                    resource,
-                    {column("note", logical_type::TEXT), column("s", logical_type::TEXT)},
-                    {{std::string{"a"}, std::string{"5"}}});
+                return chunk_of(resource,
+                                {column("note", logical_type::TEXT), column("s", logical_type::TEXT)},
+                                {{std::string{"a"}, std::string{"5"}}});
             });
         auto cursor = stack.ok("SELECT note, sum(amount) AS s FROM " + table_of(d, "orders") + " GROUP BY note;");
         CHECK(rows_of(cursor) == std::vector<std::string>{"a|5"});
@@ -141,6 +140,32 @@ TEST_CASE("offer: a JOIN of two tables of one connection is one statement") {
         INFO(sql);
         CHECK(sql.find("JOIN") != std::string::npos);
         CHECK(starting_with(stack.backend(d.connection).log(), "scan ").size() >= 1);
+    }
+}
+
+// otterbrix rc-9's one window function. The dialects write no window, so the block stays with otterbrix and
+// only the table's read goes to the backend: a filter or a LIMIT over the number must not travel with it.
+TEST_CASE("offer: row_number() over a connection's table is otterbrix's, the read under it the backend's") {
+    auto owned = make_stack();
+    auto& stack = *owned;
+    stack.open();
+    for (const auto& d : dialects()) {
+        INFO(d.connection);
+        const auto table = table_of(d, "orders");
+        auto numbered =
+            stack.ok("SELECT id, row_number() OVER (ORDER BY amount DESC) AS rn FROM " + table + " ORDER BY id;");
+        CHECK(rows_of(numbered) == std::vector<std::string>{"1|3", "2|2", "3|1"});
+        auto top = stack.ok("SELECT id FROM (SELECT id, row_number() OVER (ORDER BY amount DESC) AS rn FROM " + table +
+                            ") s WHERE rn = 1;");
+        CHECK(rows_of(top) == std::vector<std::string>{"3"});
+        const auto reads = starting_with(stack.backend(d.connection).log(), "scan ");
+        REQUIRE_FALSE(reads.empty());
+        for (const auto& sql : reads) {
+            INFO(sql);
+            CHECK(sql.find("row_number") == std::string::npos);
+            CHECK(sql.find("WHERE") == std::string::npos);
+            CHECK(sql.find("LIMIT") == std::string::npos);
+        }
     }
 }
 
@@ -225,7 +250,8 @@ TEST_CASE("offer: RETURNING is the backend's to answer") {
     CHECK(sent.back().find(" RETURNING `id`, `amount`, `note`") != std::string::npos);
     // A refusal is the server's: the fake refuses what the test tells it to, as MySQL refuses RETURNING.
     stack.backend(my.connection).fail_statements("UPDATE", core::error_code_t::sql_parse_error);
-    const auto update = stack.refused("UPDATE " + table_of(my, "orders") + " SET note = 'z' WHERE id = 2 RETURNING id;");
+    const auto update =
+        stack.refused("UPDATE " + table_of(my, "orders") + " SET note = 'z' WHERE id = 2 RETURNING id;");
     INFO(std::string{update.what});
     CHECK(update.type == core::error_code_t::sql_parse_error);
     const auto& ch = dialects()[2];
@@ -491,8 +517,8 @@ TEST_CASE("remote INSERT: two statements in one transaction keep their own DEFAU
         REQUIRE(writes.size() == 3);
         const auto columns = " (" + d.quote + "id" + d.quote + ", " + d.quote + "note" + d.quote + ") VALUES ";
         CHECK(writes.front().find(columns + "(1, DEFAULT), (2, 'explicit')") != std::string::npos);
-        CHECK(writes[1].find(columns + "(" + std::to_string(limit + 1) + ", DEFAULT), (" +
-                             std::to_string(limit + 2) + ", 'tail')") != std::string::npos);
+        CHECK(writes[1].find(columns + "(" + std::to_string(limit + 1) + ", DEFAULT), (" + std::to_string(limit + 2) +
+                             ", 'tail')") != std::string::npos);
         // Its own statement numbers from 0: row 1 takes the backend's DEFAULT, not a stale offset.
         CHECK(writes.back().find(columns + "(1, DEFAULT), (2, 'next')") != std::string::npos);
         for (const auto& write : writes) {
@@ -525,8 +551,9 @@ TEST_CASE("offer: character functions agree with Otterbrix over UTF-8 text") {
         const std::string length = d.kind == backend_type_t::ClickHouse ? "lengthUTF8(" : "CHAR_LENGTH(";
         const std::string slice = d.kind == backend_type_t::ClickHouse ? "substringUTF8(" : "SUBSTRING(";
         stack.backend(d.connection)
-            .on_scan([length, slice](const std::string& sql,
-                                    std::pmr::memory_resource* resource) -> std::optional<components::vector::data_chunk_t> {
+            .on_scan([length,
+                      slice](const std::string& sql,
+                             std::pmr::memory_resource* resource) -> std::optional<components::vector::data_chunk_t> {
                 // The literal's query reads `note` beside the calls so the block keeps its table.
                 if (sql.find("'aébc'") != std::string::npos && sql.find(length) != std::string::npos) {
                     return chunk_of(resource,
@@ -536,7 +563,8 @@ TEST_CASE("offer: character functions agree with Otterbrix over UTF-8 text") {
                                     {{std::int64_t{4}, std::string{"éb"}, std::string{"aébc"}}});
                 }
                 if (sql.find(length) != std::string::npos && sql.find(slice) != std::string::npos) {
-                    return chunk_of(resource, {column("n", logical_type::BIGINT), column("s", logical_type::TEXT)},
+                    return chunk_of(resource,
+                                    {column("n", logical_type::BIGINT), column("s", logical_type::TEXT)},
                                     {{std::int64_t{4}, std::string{"éb"}}});
                 }
                 return std::nullopt;
@@ -569,5 +597,88 @@ TEST_CASE("offer: character functions agree with Otterbrix over UTF-8 text") {
         INFO(literal_pushed);
         CHECK(literal_pushed.find(length) != std::string::npos);
         CHECK(literal_pushed.find(slice) != std::string::npos);
+    }
+}
+
+TEST_CASE("offer: #898 functions push down when equivalent and fall back or refuse DML otherwise") {
+    auto owned = make_stack();
+    auto& stack = *owned;
+    for (const auto& d : dialects()) {
+        stack.backend(d.connection)
+            .add_table({d.database,
+                        d.schema,
+                        "fn_rows",
+                        {column("id", logical_type::BIGINT),
+                         column("note", logical_type::TEXT),
+                         column("val", logical_type::DOUBLE)},
+                        {{std::int64_t{8}, std::string{"aba"}, double{2.5}}}});
+    }
+    stack.open();
+
+    for (const auto& d : dialects()) {
+        CAPTURE(d.connection);
+        const auto name = table_of(d, "fn_rows");
+        const bool pg = d.kind == backend_type_t::PostgreSQL;
+        const bool ch = d.kind == backend_type_t::ClickHouse;
+        const std::string replace_fn = ch ? "replaceAll(" : "REPLACE(";
+        const std::string md5_fn = ch ? "lower(hex(MD5(" : "MD5(";
+
+        stack.backend(d.connection)
+            .on_scan([replace_fn,
+                      md5_fn](const std::string& sql,
+                              std::pmr::memory_resource* resource) -> std::optional<components::vector::data_chunk_t> {
+                if (sql.find(replace_fn) != std::string::npos) {
+                    return chunk_of(resource, {column("r", logical_type::TEXT)}, {{std::string{"zbz"}}});
+                }
+                if (sql.find(md5_fn) != std::string::npos) {
+                    return chunk_of(resource,
+                                    {column("m", logical_type::TEXT)},
+                                    {{std::string{"29c3eea3f305d6b823f562ac4be35217"}}});
+                }
+                if (sql.find("BTRIM(") != std::string::npos) {
+                    return chunk_of(resource, {column("b", logical_type::TEXT)}, {{std::string{"b"}}});
+                }
+                return std::nullopt;
+            });
+
+        // Pushdown on all 3 dialects: replace and md5.
+        CHECK(rows_of(stack.ok("SELECT replace(note, 'a', 'z') AS r FROM " + name + ";")) ==
+              std::vector<std::string>{"zbz"});
+        CHECK(last_read(stack, d).find(replace_fn) != std::string::npos);
+
+        CHECK(rows_of(stack.ok("SELECT md5(note) AS m FROM " + name + ";")) ==
+              std::vector<std::string>{"29c3eea3f305d6b823f562ac4be35217"});
+        CHECK(last_read(stack, d).find(md5_fn) != std::string::npos);
+
+        // Two-argument btrim: pushed on PostgreSQL, falls back to otterbrix on MySQL & ClickHouse.
+        CHECK(rows_of(stack.ok("SELECT btrim(note, 'a') AS b FROM " + name + ";")) == std::vector<std::string>{"b"});
+        CHECK((last_read(stack, d).find("BTRIM(") != std::string::npos) == pg);
+
+        // round(double): refused everywhere (half-away-from-zero vs ties-to-even), evaluated by engine.
+        CHECK(rows_of(stack.ok("SELECT round(val) AS rv FROM " + name + ";")) == std::vector<std::string>{"3.000000"});
+        const auto round_read = last_read(stack, d);
+        CHECK(round_read.find("ROUND(") == std::string::npos);
+        CHECK(round_read.find("round(") == std::string::npos);
+
+        // to_oct: refused everywhere on SELECT (engine evaluates it) and refused on remote UPDATE without writing.
+        CHECK(rows_of(stack.ok("SELECT to_oct(id) AS o FROM " + name + ";")) == std::vector<std::string>{"10"});
+        CHECK(last_read(stack, d).find("OCT(") == std::string::npos);
+
+        const auto writes_before = starting_with(stack.backend(d.connection).log(), "write ").size();
+        const auto bad_update = stack.refused("UPDATE " + name + " SET note = to_oct(id) WHERE id = 8;");
+        CHECK(bad_update.type == core::error_code_t::unimplemented_yet);
+        CHECK(starting_with(stack.backend(d.connection).log(), "write ").size() == writes_before);
+
+        // A DELETE whose WHERE holds to_oct is refused the same way: nothing is written.
+        const auto bad_delete = stack.refused("DELETE FROM " + name + " WHERE to_oct(id) = '10';");
+        CHECK(bad_delete.type == core::error_code_t::unimplemented_yet);
+        CHECK(starting_with(stack.backend(d.connection).log(), "write ").size() == writes_before);
+
+        // Two-argument btrim in UPDATE: refused without writing on MySQL & ClickHouse.
+        if (!pg) {
+            const auto bad_trim_update = stack.refused("UPDATE " + name + " SET note = btrim(note, 'a') WHERE id = 8;");
+            CHECK(bad_trim_update.type == core::error_code_t::unimplemented_yet);
+            CHECK(starting_with(stack.backend(d.connection).log(), "write ").size() == writes_before);
+        }
     }
 }

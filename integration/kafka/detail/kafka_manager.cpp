@@ -148,6 +148,8 @@ namespace otterstax::kafka {
             co_await actor_zeta::dispatch(this, &KafkaManager::produce, msg);
         } else if (cmd == actor_zeta::msg_id<KafkaManager, &KafkaManager::add_stream_insert>) {
             co_await actor_zeta::dispatch(this, &KafkaManager::add_stream_insert, msg);
+        } else if (cmd == actor_zeta::msg_id<KafkaManager, &KafkaManager::explain_write>) {
+            co_await actor_zeta::dispatch(this, &KafkaManager::explain_write, msg);
         }
     }
 

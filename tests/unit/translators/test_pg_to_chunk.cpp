@@ -276,3 +276,35 @@ TEST_CASE("pg_to_chunk: date and time columns are the engine's temporal types") 
     REQUIRE(refused.has_error());
     CHECK(std::string{refused.error().what.c_str()}.find("ts") != std::string::npos);
 }
+
+// An enum label the agent's pg_enum map lacks (ALTER TYPE … ADD VALUE after the map was read) is
+// refused as invalid_text_representation naming the column and the type, never read as NULL; a
+// known label reads as its entry and a NULL cell stays NULL.
+TEST_CASE("pg_to_chunk: enum labels") {
+    auto* res = std::pmr::new_delete_resource();
+    constexpr Oid mood_oid = 16385;
+    tsl::pg_enum_oid_map enums;
+    enums[mood_oid] = tsl::pg_enum_descriptor{"mood", {"happy", "sad"}};
+
+    SECTION("known labels and NULL") {
+        pg_result_guard g(make_tuples_result({{"v", mood_oid}}, {{"sad"}, {nullptr}, {"happy"}}));
+        auto converted = tsl::pg_to_chunk(res, g.get(), enums);
+        REQUIRE_FALSE(converted.has_error());
+        auto& chunk = converted.value();
+        REQUIRE(chunk.size() == 3);
+        REQUIRE(chunk.data[0].type().type() == logical_type::ENUM);
+        CHECK(otterstax::test::cell(chunk, 0, 0).value<int32_t>() == 1);
+        CHECK(otterstax::test::cell(chunk, 0, 1).is_null());
+        CHECK(otterstax::test::cell(chunk, 0, 2).value<int32_t>() == 0);
+    }
+    SECTION("unknown label is refused") {
+        pg_result_guard g(make_tuples_result({{"v", mood_oid}}, {{"happy"}, {"angry"}}));
+        auto converted = tsl::pg_to_chunk(res, g.get(), enums);
+        REQUIRE(converted.has_error());
+        CHECK(converted.error().type == core::error_code_t::invalid_text_representation);
+        const std::string what{converted.error().what.c_str()};
+        CHECK(what.find("'angry'") != std::string::npos);
+        CHECK(what.find("column 'v'") != std::string::npos);
+        CHECK(what.find("mood") != std::string::npos);
+    }
+}

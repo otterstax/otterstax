@@ -2399,8 +2399,8 @@ TEST_CASE("characterization: UPDATE SET operators and functions written as SQL p
             // the SQL-standard aggregates case-insensitively.
             {"lower(s)", set_a_is("LOWER(`s`)", "LOWER(\"s\")", "lower(`s`)")},
             {"coalesce(a, 0)", set_a_is("COALESCE(`a`, 0)", "COALESCE(\"a\", 0)", "coalesce(`a`, 0)")},
-            // otterbrix rc-8 transforms `||` into the function textcat, which no dialect is sent.
-            {"s || 'x'", generate_refuses_everywhere(unsupported, "function is not pushed down to the backend: textcat")},
+            // otterbrix lowers `||` to textcat (NULL-propagating concatenation).
+            {"s || 'x'", set_a_is("CONCAT(`s`, 'x')", "TEXTCAT(\"s\", 'x')", "concat(`s`, 'x')")},
             // The cast keeps its column operand. Each dialect spells the target
             // type its own way: MySQL CAST takes SIGNED / UNSIGNED / CHAR rather
             // than a column type name.

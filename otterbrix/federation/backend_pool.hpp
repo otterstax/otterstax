@@ -53,6 +53,14 @@ namespace otterstax::federation {
         [[nodiscard]] std::string label() const;
     };
 
+    // One statement's reads across the connection actors (otterbrix tags every request of a
+    // statement with the same transaction_id and command_id).
+    struct statement_key_t {
+        std::uint64_t transaction{0};
+        std::uint64_t command{0};
+        friend auto operator<=>(const statement_key_t&, const statement_key_t&) = default;
+    };
+
     struct lease_request_t {
         alias_actor_t* owner{nullptr};
         std::optional<std::uint64_t> transaction;
@@ -60,6 +68,7 @@ namespace otterstax::federation {
         bool ending{false};
         std::chrono::milliseconds timeout{0};
         std::string_view alias;
+        std::optional<statement_key_t> statement;
     };
 
     // Physical connections of one backend, shared by all connection actors with the same
@@ -99,6 +108,24 @@ namespace otterstax::federation {
         // Never closes the last open slot while another slot is connecting.
         std::size_t reap_idle(std::chrono::steady_clock::time_point now);
 
+        // Leases a slot (the transaction's pinned slot, else a free one) or queues a waiter.
+        // `request.ending`: transaction-ending step, only runs on the transaction's pinned slot.
+        unique_future acquire(const lease_request_t& request);
+        void release(slot_id_t slot, bool unpin);
+        [[nodiscard]] core::error_t alias_error(std::string_view alias, core::error_t error) const;
+
+        template<typename Method, typename... Args>
+        auto send_on_slot(slot_id_t slot, alias_actor_t* owner, Method method, Args&&... args)
+            -> std::invoke_result_t<Method, backend_agent_t*, std::decay_t<Args>..., alias_actor_t*> {
+            auto* target = agent(slot);
+            auto [needs_sched, future] =
+                actor_zeta::send(target, method, std::forward<Args>(args)..., owner);
+            if (needs_sched) {
+                scheduler_->enqueue(target);
+            }
+            return future;
+        }
+
         // Leases a slot, dispatches `method(args..., request.owner)` on the pool scheduler,
         // releases (and unpins when `request.ending`) the slot, and prefixes agent errors with the
         // dialect and alias.
@@ -106,20 +133,11 @@ namespace otterstax::federation {
         auto execute(lease_request_t request,
                      Method method,
                      Args... args) -> std::invoke_result_t<Method, backend_agent_t*, Args..., alias_actor_t*> {
-            auto slot = co_await acquire(request.owner,
-                                         request.transaction,
-                                         request.session,
-                                         request.ending,
-                                         request.timeout,
-                                         request.alias);
+            auto slot = co_await acquire(request);
             if (slot.has_error()) {
                 co_return slot.error();
             }
-            auto* target = agent(slot.value());
-            auto [needs_sched, future] = actor_zeta::send(target, method, std::move(args)..., request.owner);
-            if (needs_sched) {
-                scheduler_->enqueue(target);
-            }
+            auto future = send_on_slot(slot.value(), request.owner, method, std::move(args)...);
             auto result = co_await std::move(future);
             release(slot.value(), request.ending);
             if constexpr (std::is_same_v<decltype(result), core::error_t>) {
@@ -143,20 +161,13 @@ namespace otterstax::federation {
         void expire_waiters(std::chrono::steady_clock::time_point now);
         // Cancels `owner`'s non-ending waiters of `session` with connection_closed.
         void cancel_waiters(alias_actor_t* owner, const components::session::session_id_t& session);
+        // Cancels `owner`'s waiters of `statement` with `why`.
+        void cancel_statement(alias_actor_t* owner, const statement_key_t& statement, const core::error_t& why);
         void cancel_all() noexcept;
 
     private:
         friend struct backend_pool_test_access_t;
 
-        // Leases a slot (the transaction's pinned slot, else a free one) or queues a waiter.
-        // `ending`: transaction-ending step, only runs on the transaction's pinned slot.
-        unique_future acquire(alias_actor_t* owner,
-                              std::optional<std::uint64_t> transaction,
-                              const components::session::session_id_t& session,
-                              bool ending,
-                              std::chrono::milliseconds timeout,
-                              std::string_view alias);
-        void release(slot_id_t slot, bool unpin);
         [[nodiscard]] backend_agent_t* agent(slot_id_t slot) const noexcept;
 
         struct pin_t {
@@ -186,6 +197,7 @@ namespace otterstax::federation {
             // The transaction is not pinned yet: the slot a grant gives it is pinned then.
             bool pin_on_grant{false};
             bool ending{false};
+            std::optional<statement_key_t> statement;
             actor_zeta::promise<core::result_wrapper_t<slot_id_t>> promise;
             std::chrono::steady_clock::time_point deadline;
             std::chrono::milliseconds timeout{0};
@@ -195,7 +207,6 @@ namespace otterstax::federation {
         [[nodiscard]] std::size_t open_count_locked() const noexcept;
         [[nodiscard]] std::optional<slot_id_t> free_locked() const noexcept;
         [[nodiscard]] std::optional<slot_id_t> pin_locked(const pin_t& pin) const noexcept;
-        [[nodiscard]] core::error_t alias_error(std::string_view alias, core::error_t error) const;
         void serve_waiters_locked();
 
         std::pmr::memory_resource* resource_;

@@ -42,6 +42,7 @@ set(${PROJECT_NAME}_SOURCES
     test_prepare_plan.cpp
     test_constant_aggregates.cpp
     test_federated_queries.cpp
+    test_explain.cpp
     test_connection_names.cpp
     test_registration_scope.cpp
     test_backend_sharing.cpp

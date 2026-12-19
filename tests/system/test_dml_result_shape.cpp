@@ -219,20 +219,30 @@ TEST_CASE("a plain SELECT is unaffected — the DML guard must not eat real colu
     });
 }
 
-// The transformer lowers EXPLAIN to the inner statement's plan and keeps the
-// explain mode on a plan this pipeline discards, so an accepted EXPLAIN would
-// run the inner statement. The refusal must hold on the full query-session path,
-// not only in the parser: the rows are still there afterwards.
-TEST_CASE("EXPLAIN DELETE is refused by the query session and deletes nothing") {
+// An EXPLAIN is the inner statement's plan with the explain mode on it. Its
+// answer is the text of the plan, rows of one column whatever the statement
+// owes, and the statement does not run: the rows are still there afterwards.
+TEST_CASE("EXPLAIN of a write answers its plan and writes nothing") {
     with_session_stack("/tmp/test_dml_shape_explain_delete", [](session_stack s) {
         session_hash_t id = 7500;
         seed_people(s, id, 3);
 
-        auto r = run_session_sql_payload(s, id++, "EXPLAIN DELETE FROM dmldb.people WHERE id <= 2;");
-        REQUIRE(r.has_error());
-        REQUIRE(r.error().type == core::error_code_t::unimplemented_yet);
-
-        REQUIRE(engine_row_count(s, "local.dmldb", "people") == 3);
+        for (const char* sql : {"EXPLAIN DELETE FROM dmldb.people WHERE id <= 2;",
+                                "EXPLAIN DELETE FROM dmldb.people WHERE id <= 2 RETURNING id;",
+                                "EXPLAIN UPDATE dmldb.people SET name = 'x';",
+                                "EXPLAIN INSERT INTO dmldb.people (id, name) VALUES (9, 'x');"}) {
+            INFO(sql);
+            auto r = run_session_sql_payload(s, id++, sql);
+            INFO(r.error().what.c_str());
+            REQUIRE_FALSE(r.has_error());
+            CHECK(r.value().column_count() == 1);
+            CHECK(r.value().affected_rows == 0);
+            CHECK(engine_row_count(s, "local.dmldb", "people") == 3);
+        }
+        auto analyzed = run_session_sql_payload(s, id++, "EXPLAIN ANALYZE DELETE FROM dmldb.people WHERE id <= 2;");
+        REQUIRE(analyzed.has_error());
+        CHECK(analyzed.error().type == core::error_code_t::unimplemented_yet);
+        CHECK(engine_row_count(s, "local.dmldb", "people") == 3);
     });
 }
 

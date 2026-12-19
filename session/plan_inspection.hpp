@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "types/explain_text.hpp"
 #include "otterbrix/parser/parser.hpp"
 #include "session/query_session.hpp"
 #include "session/session_payload.hpp"
@@ -57,6 +58,10 @@ namespace otterstax::session::plan {
         bool table_ddl{false};
     };
     std::optional<write_target_t> write_target(const ParsedQueryData& data);
+
+    // The columns an INSERT writes, as an EXPLAIN shows them (alias_actor_t::explain_insert); nullopt for every
+    // other statement.
+    std::optional<otterstax::explain::insert_t> insert_columns(const ParsedQueryData& data);
 
     // A client's namespace DDL lands in `local`: CREATE / DROP SCHEMA of a bare name is local's schema, wherever the
     // session stands; so is CREATE / DROP DATABASE when the client's database is a schema. When it is a catalog,

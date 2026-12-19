@@ -57,6 +57,9 @@ must exist and must set `service.engine.data_dir`, which holds the engine's tabl
 by default, logs. If either is absent, the server writes the reason to stderr and exits with code 1.
 The public image reads `/otterstax/config.yaml` (see [Docker](#docker)).
 
+Upgrading a data directory written with otterbrix `1.0.0b2-rc-8`: drop the B-tree indexes of local
+tables and create them again, or `UPDATE` and `DELETE` of those tables fail.
+
 ```yaml
 service:
   flight_sql: { host: "0.0.0.0", port: 8815 }
@@ -176,7 +179,7 @@ COPY (SELECT * FROM eg.t) TO 's3://bucket/exported/out.csv' WITH (s3_alias = 'de
 
 ## Building
 
-otterbrix (`1.0.0b2-rc-8`) and actor-zeta come from the `otterbrix` Conan remote; `--build missing`
+otterbrix (`1.0.0b2-rc-9`) and actor-zeta come from the `otterbrix` Conan remote; `--build missing`
 builds otterbrix from its recipe where the remote has no binary for your configuration (see
 [`CLAUDE.md`](CLAUDE.md#critical-dependency-versions-conanfilepy)). Size the build jobs to your RAM
 (about 1.5 GB per job).

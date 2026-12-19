@@ -213,13 +213,15 @@ namespace otterstax::federation {
         return found == pins_.end() ? std::nullopt : std::optional<slot_id_t>{found->second};
     }
 
-    backend_pool_t::unique_future backend_pool_t::acquire(alias_actor_t* owner,
-                                                          std::optional<std::uint64_t> transaction,
-                                                          const components::session::session_id_t& session,
-                                                          bool ending,
-                                                          std::chrono::milliseconds timeout,
-                                                          std::string_view alias) {
+    backend_pool_t::unique_future backend_pool_t::acquire(const lease_request_t& request) {
         OTX_ZONE_N("backend_pool::acquire");
+        auto* owner = request.owner;
+        const auto transaction = request.transaction;
+        const auto& session = request.session;
+        const bool ending = request.ending;
+        const auto timeout = request.timeout;
+        const std::string_view alias = request.alias;
+        const auto statement = request.statement;
         actor_zeta::promise<core::result_wrapper_t<slot_id_t>> promise(resource_);
         auto future = promise.get_future();
         std::lock_guard guard(mutex_);
@@ -243,6 +245,7 @@ namespace otterstax::federation {
                                                 transaction,
                                                 false,
                                                 ending,
+                                                statement,
                                                 std::move(promise),
                                                 std::chrono::steady_clock::time_point::max(),
                                                 timeout,
@@ -269,6 +272,7 @@ namespace otterstax::federation {
                                         transaction,
                                         true,
                                         ending,
+                                        statement,
                                         std::move(promise),
                                         std::chrono::steady_clock::now() + timeout,
                                         timeout,
@@ -287,6 +291,7 @@ namespace otterstax::federation {
                                     std::nullopt,
                                     false,
                                     false,
+                                    statement,
                                     std::move(promise),
                                     std::chrono::steady_clock::now() + timeout,
                                     timeout,
@@ -414,6 +419,24 @@ namespace otterstax::federation {
             }
             it->promise.set_value(
                 make_error(resource_, core::error_code_t::connection_closed, "the connection is closed"));
+            if (it->owner != nullptr) {
+                it->owner->wake();
+            }
+            it = waiters_.erase(it);
+        }
+    }
+
+    void backend_pool_t::cancel_statement(alias_actor_t* owner,
+                                          const statement_key_t& statement,
+                                          const core::error_t& why) {
+        OTX_ZONE_N("backend_pool::cancel_statement");
+        std::lock_guard guard(mutex_);
+        for (auto it = waiters_.begin(); it != waiters_.end();) {
+            if (it->owner != owner || it->statement != statement) {
+                ++it;
+                continue;
+            }
+            it->promise.set_value(core::error_on(resource_, why));
             if (it->owner != nullptr) {
                 it->owner->wake();
             }

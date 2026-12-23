@@ -2258,7 +2258,9 @@ TEST_CASE("characterization: UPDATE SET constants and NULL per dialect") {
                          {"-1", set_a_is("-1", "-1", "-1")},
                          // A literal wider than 32 bits reaches the statement whole.
                          {"5000000000", set_a_is("5000000000", "5000000000", "5000000000")},
-                         {"2.5", set_a_is("2.5", "2.5", "2.5")},
+                         {"2.5", set_a_is("2.5", "2.5", "toDecimal128('2.5', 1)")},
+                         // Only the exponent notation is a DOUBLE.
+                         {"25e-1", set_a_is("2.5", "2.5", "2.5")},
                          {"'x'", set_a_is("'x'", "'x'", "'x'")},
                          {"''", set_a_is("''", "''", "''")},
                          {"true", set_a_is("TRUE", "TRUE", "TRUE")},
@@ -2272,8 +2274,30 @@ TEST_CASE("characterization: UPDATE SET constants and NULL per dialect") {
         "UPDATE mysql.bill.schema.orders SET i = 1, s = 'x', n = NULL, d = 2.5 WHERE id = 7;",
         {sql_is("UPDATE `bill`.`orders` SET `i` = 1, `s` = 'x', `n` = NULL, `d` = 2.5 WHERE `id` = 7;"),
          sql_is("UPDATE \"schema\".\"orders\" SET \"i\" = 1, \"s\" = 'x', \"n\" = NULL, \"d\" = 2.5 WHERE \"id\" = 7;"),
-         sql_is("ALTER TABLE `bill`.`orders` UPDATE `i` = 1, `s` = 'x', `n` = NULL, `d` = 2.5 WHERE `id` = 7 SETTINGS mutations_sync = 2;")},
+         sql_is("ALTER TABLE `bill`.`orders` UPDATE `i` = 1, `s` = 'x', `n` = NULL, `d` = toDecimal128('2.5', 1) WHERE `id` = 7 SETTINGS mutations_sync = 2;")},
         resource);
+}
+
+TEST_CASE("query gen: output names") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+    check_dialects(
+        parser,
+        "SELECT count(*), count(DISTINCT a), sum(a) FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT COUNT(*) AS `count`, COUNT(DISTINCT `a`) AS `count`, SUM(`a`) AS `sum` FROM `bill`.`orders`;"),
+         sql_is("SELECT COUNT(*) AS \"count\", COUNT(DISTINCT \"a\") AS \"count\", SUM(\"a\") AS \"sum\" FROM "
+                "\"schema\".\"orders\";"),
+         // ClickHouse refuses two expressions under one alias.
+         sql_is("SELECT COUNT(*) AS `count`, COUNT(DISTINCT `a`), SUM(`a`) AS `sum` FROM `bill`.`orders`;")},
+        resource);
+    // An unaliased product is named `*`.
+    check_dialects(parser,
+                   "SELECT a * b FROM mysql.bill.schema.orders;",
+                   {sql_is("SELECT (`a` * `b`) AS `*` FROM `bill`.`orders`;"),
+                    sql_is("SELECT (\"a\" * \"b\") AS \"*\" FROM \"schema\".\"orders\";"),
+                    sql_is("SELECT (`a` * `b`) AS `*` FROM `bill`.`orders`;")},
+                   resource);
 }
 
 TEST_CASE("characterization: UPDATE SET bound parameters per dialect") {
@@ -3171,7 +3195,7 @@ TEST_CASE("validated: a CAST into a DECIMAL of more than 30 fraction digits is r
 
 // otterbrix wraps an UPDATE assignment whose value is not of its column's type in a cast_kind::cast
 // to the column's type (validate_logical_plan.cpp: an assignment cast, the same node as a user's
-// CAST), and types a literal BIGINT / DOUBLE: `SET i = i + 1` over an INTEGER column reads
+// CAST), and types a literal BIGINT / DECIMAL (DOUBLE with an exponent): `SET i = i + 1` over an INTEGER column reads
 // `SET i = CAST(i + 1 AS INTEGER)`, `SET f = 2.5` over a FLOAT one `SET f = CAST(2.5 AS FLOAT)`.
 // MySQL's CAST neither narrows nor range-checks and ClickHouse's wraps: there the store into the
 // column range-checks instead — MySQL's under a strict sql_mode (the statement needs one), a
@@ -3291,6 +3315,18 @@ TEST_CASE("validated: an UPDATE assignment narrowed to its column is left to the
     SECTION("SET f = 2.5 over a FLOAT column: a bound DOUBLE the engine takes needs no strict mode") {
         const auto node =
             orders_update_set(resource, "f", cast_to(resource, param_storage{read_parameter(resource, half)}, real));
+        check_validated(node,
+                        params,
+                        columns,
+                        set_column_is("f", mysql_set_is("f", "2.5"), "CAST(2.5 AS float4)", ch_set_is("f", "CAST(2.5 AS Float32)")),
+                        resource);
+        CHECK_FALSE(needs_of(node, params, backend_type_t::MySQL, columns, resource).strict_store);
+    }
+    SECTION("SET f = 2.5 of a DECIMAL literal: always in FLOAT's range") {
+        auto literal = components::vector::make_decimal(resource, components::types::int128_t{25}, 2, 1);
+        const auto exact = params.add_parameter(std::move(literal.value()), parameter_kind::literal);
+        const auto node =
+            orders_update_set(resource, "f", cast_to(resource, param_storage{read_parameter(resource, exact)}, real));
         check_validated(node,
                         params,
                         columns,

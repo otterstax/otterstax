@@ -98,11 +98,21 @@ Notable dialect points:
 - `/` over the validated tree whose result type is integral is integer division as the engine computes
   it (truncation toward zero): PostgreSQL `/`, MySQL `DIV`, ClickHouse `intDiv(a, b)`; over the parser's
   tree it is written as written;
+- a plain fractional literal is a DECIMAL (`2.5` is DECIMAL(2, 1); `25e-1` is a DOUBLE), so arithmetic
+  with one is DECIMAL arithmetic. A product is the exact DECIMAL(p1 + p2, s1 + s2): refused on MySQL past
+  30 fraction digits and on ClickHouse past the storage of its operands. A quotient is truncated toward
+  zero at the operands' common scale s: PostgreSQL `DIV(a * 10^s, b) * 10^-s`, MySQL
+  `(a * 10^s) DIV b * 10^-s` (at most 18 digits: `DIV` answers a BIGINT), ClickHouse `a / b` where
+  p + s fits the operands' storage; anything else is `unimplemented_yet`. A bound DECIMAL cast to
+  FLOAT / DOUBLE is a bare literal on ClickHouse, the nearest Float64;
+- an aggregate's `FILTER (WHERE p)` (the trailing `aggregate_filter` of its arguments) is PostgreSQL's own
+  clause; MySQL and ClickHouse get `AGG(CASE WHEN p THEN x END)` (`1` for `count(*)`), which answers NULL
+  for a group without a matching row as the engine does; an aggregate of two arguments is refused there;
 - SQL LIKE arrives as a `like_match` call (subject, pattern, mode bits: glob, case-insensitive,
   negate), so it is written as `[NOT] LIKE` / `[NOT] ILIKE` (MySQL, which has no ILIKE, gets
   `LOWER(...) LIKE LOWER(...)` for the case-insensitive form); a mode without glob (a regular
   expression) is `unimplemented_yet`;
-- built-in SQL functions (`DEFAULT_FUNCTIONS`, otterbrix `#898` / `rc-9`) are pushed down in
+- built-in SQL functions (`DEFAULT_FUNCTIONS`, otterbrix `rc-11`) are pushed down in
   `otterbrix/query_generation/sql_function_generator.cpp` through `function_spellings` and
   `dialect_specializations` (dispatched by `write_function`) where the backend dialect matches otterbrix semantics
   (NULL handling, half-away-from-zero decimal rounding, sample vs population variance, case-sensitive
@@ -117,8 +127,10 @@ Notable dialect points:
   down), and dialect mismatches (such as `round(double)`, `initcap`, hyperbolic functions on
   PostgreSQL 15, `btrim`/`ltrim`/`rtrim` on ClickHouse and 2-arg trim on MySQL, or
   `to_oct`/`to_bin`/`unistr`) fail with `unimplemented_yet` so `SELECT` stays with the engine and
-  remote DML is refused without writing. Known legacy/dialect constraints:
-  `lower`/`upper` follow backend collation on non-ASCII (engine `rc-9` folds ASCII bytes), ClickHouse
+  remote DML is refused without writing. Of the catalog functions only `pg_size_pretty` travels
+  (PostgreSQL); the others (`to_regclass`, `pg_typeof`, `pg_get_constraintdef`, `pg_table_size`, …) read
+  otterbrix's own catalog and stay with the engine. Known legacy/dialect constraints:
+  `lower`/`upper` follow backend collation on non-ASCII (the engine folds ASCII bytes), ClickHouse
   `sum`/`avg`/`min`/`max` over an empty table without `GROUP BY` return type defaults instead of
   `NULL`, and out-of-domain math arguments (`ln`, `log10`, `asin`, `acos`, `exp`, `sqrt`, `log`) on
   MySQL/ClickHouse yield `NULL`/`NaN`/`Inf` instead of raising an engine error;

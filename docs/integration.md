@@ -8,7 +8,7 @@ Framework code (Django, SQLAlchemy) and the runnable examples are in
 `CLAUDE.md`.
 
 > Status markers. **verified** — run against OtterStax by the examples of `examples/integration/`
-> (2026-11-27, a Linux image of `main` at `961fa44`) or by the external compatibility board
+> (2026-12-22, a Linux build on otterbrix rc-11) or by the external compatibility board
 > raft-board (2026-11-20, every major driver and ORM of Python, Go, Java, Node and Rust over both
 > wires). **unverified** — follows from the server's documented behaviour, not run. Report a marker
 > that is wrong.
@@ -90,8 +90,9 @@ through it, and it returns generated ids for PostgreSQL and MariaDB backends (se
 driver and ORM dialect you would use for PostgreSQL.
 
 - A driver's connect-time queries (`version()`, type lookups, `SET` of client parameters) are
-  answered; a lookup OtterStax lacks fails at connect. Known: SQLAlchemy's psycopg 3 dialect
-  (`::regtype`); its psycopg2 dialect and Django's psycopg 3 backend connect. **verified**.
+  answered; a lookup OtterStax lacks fails at connect. SQLAlchemy's psycopg 3 dialect connects, but
+  the casts it puts on parameters (`$1::INTEGER`) are a syntax error in many places; its psycopg2 dialect
+  and Django's psycopg 3 backend work. **verified**.
   The board in raft-board's README lists every driver and ORM it runs.
 - The MySQL wire returns a generated id for a MySQL backend's table only (section 10).
 
@@ -140,7 +141,7 @@ change.
 
 - **Write the models by hand.** Schema reflection and model generators read PostgreSQL catalog
   columns OtterStax does not have, and fail or answer wrongly (SQLAlchemy's `has_table` answers
-  "no" for every table). **verified**.
+  "no" for every table named by its schema). **verified**.
 - **Create tables on the backend itself** — with their keys, defaults and generated ids — with the
   backend's own tools or migration runner. Through OtterStax a `CREATE TABLE` of a backend table
   takes no keys, checks, defaults or `serial` (`NOT NULL` is fine), and any DDL of a backend table
@@ -213,7 +214,7 @@ model to one of them; relations stay within one side, and an application joins a
 | Generated ids in OtterStax's own (`local`) tables | none |
 | First use of a new backend table inside a transaction | fails once; touch it in autocommit |
 | Writes to two backends in one transaction | refused |
-| SQLAlchemy's psycopg 3 dialect | fails at connect; use psycopg2 |
+| SQLAlchemy's psycopg 3 dialect | connects, most statements fail; use psycopg2 |
 | TLS | not supported |
 | `COPY … FROM STDIN` | not supported; use `INSERT` batches |
 | `DISCARD ALL` (pgbouncer's default reset) | refused; set `server_reset_query = 'RESET ALL; DEALLOCATE ALL'` |
@@ -227,7 +228,7 @@ model to one of them; relations stay within one side, and an application joins a
 | Error | Cause | Fix |
 |-------|-------|-----|
 | `FATAL 3D000` at connect | the database is not an alias, `alias.ns` or `local` | use one of those (section 5) |
-| `no cast from oid to regtype` | SQLAlchemy's psycopg 3 dialect | its psycopg2 dialect |
+| `syntax error`, `a cast over a non-constant operand is not a constant value` | SQLAlchemy's psycopg 3 dialect | its psycopg2 dialect |
 | `a table is named connection.namespace.table` | four-part name, e.g. schema `"pg.shop.public"` | drop the database part: `pg.public` |
 | `relation "alias.ns.t" does not exist` for a table that exists | first use of a new backend table, inside a transaction | run it once in autocommit (section 7) |
 | `relation … does not exist` with a short name | the session has no place, or another one | the full three-part name |

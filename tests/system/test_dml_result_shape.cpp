@@ -313,9 +313,8 @@ TEST_CASE("constraints: CHECK on INSERT and UPDATE through a query session") {
 
         // The column CHECK is enforced: the violating INSERT is refused on the
         // simple route and on prepare + execute, and so is the violating UPDATE.
-        // A column constraint is declared under no name, and the refusal names
-        // it as it was declared — empty.
-        const std::string unnamed = "Otterbrix execution failed: CHECK constraint \"\" violated";
+        // A column constraint declared under no name takes PostgreSQL's default one.
+        const std::string unnamed = "Otterbrix execution failed: CHECK constraint \"checked_qty_check\" violated";
         require_refused(run_session_sql_payload(s, id++, "INSERT INTO cdb.checked (id, qty) VALUES (2, -1);"),
                         core::error_code_t::check_violation,
                         unnamed);
@@ -505,13 +504,14 @@ TEST_CASE("constraint DDL: REFERENCES to a table that does not exist") {
 
         // The REFERENCES target is resolved while the CREATE is planned, so a
         // parent relation that does not exist refuses the statement. An unnamed
-        // column constraint is named in the refusal by its kind.
+        // column constraint is named by PostgreSQL's default name.
         require_refused(
             run_session_sql_payload(s,
                                     id++,
                                     "CREATE TABLE cdb.orphan (id bigint, parent_id bigint REFERENCES cdb.nope (id));"),
             core::error_code_t::table_not_exists,
-            "Otterbrix execution failed: FOREIGN KEY constraint: referenced relation \"cdb.nope\" does not exist");
+            "Otterbrix execution failed: constraint \"orphan_parent_id_fkey\": referenced relation "
+            "\"cdb.nope\" does not exist");
         // The refusal left nothing behind: the table it named is not there.
         REQUIRE(run_session_sql_payload(s, id++, "SELECT id FROM cdb.orphan;").has_error());
 

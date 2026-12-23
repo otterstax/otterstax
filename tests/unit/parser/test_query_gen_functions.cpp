@@ -8,7 +8,9 @@
 
 #include <components/compute/function.hpp>
 #include <components/expressions/aggregate_expression.hpp>
+#include <components/expressions/compare_expression.hpp>
 #include <components/expressions/function_expression.hpp>
+#include <components/expressions/scalar_expression.hpp>
 #include <components/logical_plan/node_aggregate.hpp>
 #include <components/logical_plan/node_group.hpp>
 #include <components/logical_plan/param_storage.hpp>
@@ -440,7 +442,7 @@ TEST_CASE("characterization: every builtin in DEFAULT_FUNCTIONS has an explicit 
         {"justify_hours", {false, true, false}},
         {"justify_interval", {false, true, false}},
         {"overlaps", {false, true, false}},
-        // Formatting & catalog/session (14 unique names incl. rc-9 privileges)
+        // Formatting & catalog/session (14 unique names incl. privileges)
         {"format_type", {false, false, false}},
         {"to_char", {false, true, false}},
         {"to_date", {false, true, false}},
@@ -455,6 +457,38 @@ TEST_CASE("characterization: every builtin in DEFAULT_FUNCTIONS has an explicit 
         {"has_table_privilege", {false, false, false}},
         {"has_any_column_privilege", {false, false, false}},
         {"pg_get_expr", {false, false, false}},
+        // Engine catalog & state (31): they read otterbrix's own catalog, all but pg_size_pretty
+        {"pg_typeof", {false, false, false}},
+        {"regclassin", {false, false, false}},
+        {"regclassout", {false, false, false}},
+        {"regtypein", {false, false, false}},
+        {"regtypeout", {false, false, false}},
+        {"regnamespacein", {false, false, false}},
+        {"regnamespaceout", {false, false, false}},
+        {"regrolein", {false, false, false}},
+        {"regroleout", {false, false, false}},
+        {"regprocin", {false, false, false}},
+        {"regprocout", {false, false, false}},
+        {"regprocedurein", {false, false, false}},
+        {"regprocedureout", {false, false, false}},
+        {"to_regclass", {false, false, false}},
+        {"to_regtype", {false, false, false}},
+        {"to_regnamespace", {false, false, false}},
+        {"to_regrole", {false, false, false}},
+        {"to_regproc", {false, false, false}},
+        {"to_regprocedure", {false, false, false}},
+        {"pg_get_constraintdef", {false, false, false}},
+        {"pg_get_indexdef", {false, false, false}},
+        {"pg_get_viewdef", {false, false, false}},
+        {"pg_current_xact_id", {false, false, false}},
+        {"txid_current", {false, false, false}},
+        {"pg_relation_size", {false, false, false}},
+        {"pg_table_size", {false, false, false}},
+        {"pg_indexes_size", {false, false, false}},
+        {"pg_total_relation_size", {false, false, false}},
+        {"pg_stat_get_live_tuples", {false, false, false}},
+        {"pg_stat_get_dead_tuples", {false, false, false}},
+        {"pg_size_pretty", {false, true, false}},
         // Array (23)
         {"generate_series", {false, false, false}},
         {"array_append", {false, true, true}},
@@ -1034,4 +1068,147 @@ TEST_CASE("characterization: dialect rewrites and semantic guards for otterbrix 
         CHECK(gen(arr_fn, params, backend_type_t::PostgreSQL).error().type == core::error_code_t::unimplemented_yet);
         CHECK(gen(arr_fn, params, backend_type_t::ClickHouse).value() == "SELECT [1, 2] FROM `db`.`t`;");
     }
+}
+
+TEST_CASE("query gen: aggregate FILTER") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    sql_gen::generation_options_t opts;
+    opts.validated = true;
+    parameter_node_t params{resource};
+
+    // name(args...) FILTER (WHERE a > 1), without an output name
+    auto filtered = [&](std::string_view name, std::initializer_list<std::string_view> columns, bool distinct = false) {
+        auto call = make_aggregate_expression(resource, std::string{name}, components::expressions::key_t{resource});
+        for (const auto column : columns) {
+            call->append_param(col_ref(resource, column));
+        }
+        call->set_distinct(distinct);
+        auto filter = make_scalar_expression(resource, scalar_type::aggregate_filter, components::expressions::key_t{resource, "__aggfilter_0"});
+        filter->append_param(expression_ptr{make_compare_expression(resource,
+                                                                    compare_type::gt,
+                                                                    col_ref(resource, "a"),
+                                                                    add_int(resource, params, 1))});
+        call->append_param(expression_ptr{filter});
+        return expression_ptr{call};
+    };
+    auto gen = [&](const expression_ptr& expr, backend_type_t backend) {
+        return sql_gen::generate_query(make_select_expr(resource, expr),
+                                       &params.parameters(),
+                                       backend,
+                                       table_target(backend),
+                                       resource,
+                                       opts);
+    };
+
+    SECTION("count(*)") {
+        const auto expr = filtered("count", {});
+        CHECK(gen(expr, backend_type_t::PostgreSQL).value() ==
+              R"(SELECT COUNT(*) FILTER (WHERE "a" > 1) FROM "schema"."t";)");
+        CHECK(gen(expr, backend_type_t::MySQL).value() == "SELECT COUNT(CASE WHEN `a` > 1 THEN 1 END) FROM `db`.`t`;");
+        CHECK(gen(expr, backend_type_t::ClickHouse).value() ==
+              "SELECT COUNT(CASE WHEN `a` > 1 THEN 1 END) FROM `db`.`t`;");
+    }
+    SECTION("DISTINCT argument") {
+        const auto expr = filtered("count", {"b"}, true);
+        CHECK(gen(expr, backend_type_t::PostgreSQL).value() ==
+              R"(SELECT COUNT(DISTINCT "b") FILTER (WHERE "a" > 1) FROM "schema"."t";)");
+        CHECK(gen(expr, backend_type_t::MySQL).value() ==
+              "SELECT COUNT(DISTINCT CASE WHEN `a` > 1 THEN `b` END) FROM `db`.`t`;");
+    }
+    SECTION("several arguments") {
+        const auto expr = filtered("string_agg", {"a", "b"});
+        CHECK(gen(expr, backend_type_t::PostgreSQL).value() ==
+              R"(SELECT STRING_AGG("a", "b") FILTER (WHERE "a" > 1) FROM "schema"."t";)");
+        CHECK(gen(expr, backend_type_t::MySQL).error().type == core::error_code_t::unimplemented_yet);
+    }
+}
+
+TEST_CASE("query gen: DECIMAL product") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    sql_gen::generation_options_t opts;
+    opts.validated = true;
+    parameter_node_t params{resource};
+
+    // CAST(a AS DECIMAL(width, scale)) squared, typed as the engine types it
+    auto generates = [&](std::uint8_t width, std::uint8_t scale, backend_type_t backend) {
+        const auto operand = complex_logical_type::create_decimal(resource, width, scale).value();
+        const auto product =
+            complex_logical_type::create_decimal(resource,
+                                                 static_cast<std::uint8_t>(std::min(38, 2 * width)),
+                                                 static_cast<std::uint8_t>(2 * scale))
+                .value();
+        sql_gen::column_map_t columns;
+        columns["a"] = {"a", operand};
+        auto target = table_target(backend);
+        target.columns = &columns;
+        auto expr = make_scalar_expression(resource, scalar_type::multiply, components::expressions::key_t{resource, "p"});
+        expr->append_param(col_ref(resource, "a"));
+        expr->append_param(col_ref(resource, "a"));
+        expr->set_result_type(product);
+        auto sql = sql_gen::generate_query(make_select_expr(resource, expression_ptr{expr}),
+                                           &params.parameters(),
+                                           backend,
+                                           target,
+                                           resource,
+                                           opts);
+        if (sql.has_error()) {
+            CHECK(sql.error().type == core::error_code_t::unimplemented_yet);
+        }
+        return !sql.has_error();
+    };
+
+    for (const auto backend : {backend_type_t::MySQL, backend_type_t::PostgreSQL}) {
+        CHECK(generates(10, 2, backend));
+    }
+    CHECK(generates(20, 16, backend_type_t::PostgreSQL));
+    CHECK_FALSE(generates(20, 16, backend_type_t::MySQL)); // 32 fraction digits
+    CHECK(generates(20, 4, backend_type_t::ClickHouse));   // Decimal128 holds 38
+    CHECK_FALSE(generates(10, 2, backend_type_t::ClickHouse)); // Decimal64 holds 18 of 20
+}
+
+// The engine truncates a DECIMAL quotient at the operands' scale, where PostgreSQL and MySQL keep more digits.
+TEST_CASE("query gen: DECIMAL quotient") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    parameter_node_t params(resource);
+    sql_gen::generation_options_t opts;
+    opts.validated = true;
+
+    // `SELECT a / a` over DECIMAL(width, scale); empty: refused.
+    auto quotient = [&](std::uint8_t width, std::uint8_t scale, backend_type_t backend) -> std::string {
+        const auto operand = complex_logical_type::create_decimal(resource, width, scale).value();
+        sql_gen::column_map_t columns;
+        columns["a"] = {"a", operand};
+        auto target = table_target(backend);
+        target.columns = &columns;
+        auto expr = make_scalar_expression(resource, scalar_type::divide, components::expressions::key_t{resource, "q"});
+        expr->append_param(col_ref(resource, "a"));
+        expr->append_param(col_ref(resource, "a"));
+        expr->set_result_type(operand);
+        auto sql = sql_gen::generate_query(make_select_expr(resource, expression_ptr{expr}),
+                                           &params.parameters(),
+                                           backend,
+                                           target,
+                                           resource,
+                                           opts);
+        if (sql.has_error()) {
+            CHECK(sql.error().type == core::error_code_t::unimplemented_yet);
+            return {};
+        }
+        return std::string{sql.value()};
+    };
+    auto writes = [&](std::uint8_t width, std::uint8_t scale, backend_type_t backend, const std::string& text) {
+        const auto sql = quotient(width, scale, backend);
+        INFO(sql);
+        CHECK(sql.find(text) != std::string::npos);
+    };
+
+    writes(10, 2, backend_type_t::PostgreSQL, "(DIV(\"a\" * 100, \"a\") * 0.01)");
+    writes(10, 0, backend_type_t::PostgreSQL, "(DIV(\"a\", \"a\"))");
+    writes(10, 2, backend_type_t::MySQL, "((`a` * 100) DIV `a` * 0.01)");
+    writes(10, 2, backend_type_t::ClickHouse, "(`a` / `a`)");
+    CHECK(quotient(20, 2, backend_type_t::MySQL).empty());      // DIV answers a BIGINT
+    CHECK(quotient(18, 2, backend_type_t::ClickHouse).empty()); // Decimal64 holds 18 of 20
 }

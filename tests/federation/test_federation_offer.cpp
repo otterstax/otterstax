@@ -117,6 +117,31 @@ TEST_CASE("offer: a GROUP BY block is one statement and its answer is held to ot
     }
 }
 
+TEST_CASE("offer: an aggregate FILTER is the backend's") {
+    auto owned = make_stack();
+    auto& stack = *owned;
+    stack.open();
+    for (const auto& d : dialects()) {
+        INFO(d.connection);
+        stack.backend(d.connection)
+            .on_scan([](const std::string& sql,
+                        std::pmr::memory_resource* resource) -> std::optional<components::vector::data_chunk_t> {
+                if (sql.find("COUNT(") == std::string::npos) {
+                    return std::nullopt;
+                }
+                return chunk_of(resource, {column("n", logical_type::BIGINT)}, {{std::int64_t{2}}});
+            });
+        auto cursor =
+            stack.ok("SELECT count(*) FILTER (WHERE amount > 10) AS n FROM " + table_of(d, "orders") + ";");
+        CHECK(rows_of(cursor) == std::vector<std::string>{"2"});
+        const auto sql = last_read(stack, d);
+        INFO(sql);
+        CHECK(sql.find("> 10") != std::string::npos);
+        CHECK((sql.find("COUNT(*) FILTER (WHERE ") != std::string::npos) == (d.kind == backend_type_t::PostgreSQL));
+        CHECK((sql.find("COUNT(CASE WHEN ") != std::string::npos) == (d.kind != backend_type_t::PostgreSQL));
+    }
+}
+
 TEST_CASE("offer: a JOIN of two tables of one connection is one statement") {
     auto owned = make_stack();
     auto& stack = *owned;
@@ -143,7 +168,7 @@ TEST_CASE("offer: a JOIN of two tables of one connection is one statement") {
     }
 }
 
-// otterbrix rc-9's one window function. The dialects write no window, so the block stays with otterbrix and
+// otterbrix's one window function. The dialects write no window, so the block stays with otterbrix and
 // only the table's read goes to the backend: a filter or a LIMIT over the number must not travel with it.
 TEST_CASE("offer: row_number() over a connection's table is otterbrix's, the read under it the backend's") {
     auto owned = make_stack();
@@ -303,7 +328,7 @@ TEST_CASE("offer: a value of an ENUM type is pushed as its label") {
 }
 
 // otterbrix casts an UPDATE assignment whose value is not of its column's type to that type (a
-// literal is BIGINT / DOUBLE): `SET i = i + 1` over an INTEGER column narrows a BIGINT. MySQL's
+// literal is BIGINT / DECIMAL): `SET i = i + 1` over an INTEGER column narrows a BIGINT. MySQL's
 // CAST neither narrows nor range-checks, so the statement leaves the range check to the store into
 // the column, which only a strict sql_mode makes an error; ClickHouse's mutation gets accurateCast.
 TEST_CASE("offer: an UPDATE narrowing its value to the column is one statement where the store range-checks it") {

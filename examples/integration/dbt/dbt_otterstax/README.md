@@ -25,11 +25,12 @@ dispatch:
 
 dbt ≥ 1.8 ignores a package's override of a built-in materialization
 (`require_explicit_package_overrides_for_builtin_materializations`), so the project re-declares the
-two materializations in a shim file of its own:
+three materializations in a shim file of its own:
 
 ```sql
 {% materialization view, adapter='postgres' %}{{ return(dbt_otterstax.otterstax_view_materialization()) }}{% endmaterialization %}
 {% materialization table, adapter='postgres' %}{{ return(dbt_otterstax.otterstax_table_materialization()) }}{% endmaterialization %}
+{% materialization incremental, adapter='postgres' %}{{ return(dbt_otterstax.otterstax_incremental_materialization()) }}{% endmaterialization %}
 ```
 
 `examples/integration/dbt/example_project/profiles.yml` connects to the PostgreSQL wire with `dbname: local` (the session's place); a source's
@@ -60,11 +61,10 @@ Verified live on the quick-start stack: `dbt build` 15/15, twice from a clean sc
 ## Limits (engine gaps, not the package)
 
 - `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE` and `COMMENT ON` are refused by the engine; the
-  package works around the first four. A `view` body containing a sub-query is refused too: materialize the
-  sub-query as its own model.
+  package works around the first four.
 - `||`, `concat` and `md5` work (surrogate keys). Not available in models: window functions other than
-  `row_number()` with plain column keys, `now()` / `current_date`, `round` / `ceil` / `floor`, and `date - date`
-  as an integer (dbt's `datediff` / `date_spine`).
+  `row_number()` with plain column keys, ordered aggregates, `ROLLUP` / `CUBE`, `greatest` / `least`, and
+  `date - date` as an integer (dbt's `datediff` / `date_spine`).
 - Not tested: snapshots, `dbt docs generate` (it needs `pg_description` and a cross-database catalog),
   `persist_docs`, unit tests, microbatch.
 - Use `table` / `view` / `incremental` and `dbt test`; do not enable `persist_docs`.

@@ -82,12 +82,12 @@ federated query.
 
 ## Limits
 
-- **Engine statements not available:** `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE`, `COMMENT ON`,
-  and a view body containing a sub-query. The package works around the first four; for the last, materialize the
-  sub-query as its own model.
+- **Engine statements not available:** `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE` and
+  `COMMENT ON`. The package works around the first four.
 - **Not available in models:** window functions other than `row_number()` with plain column keys, ordered
-  aggregates (`percentile_cont … WITHIN GROUP`), `now()` / `current_date`, `round` / `ceil` / `floor`,
-  `date - date` as an integer (dbt's `datediff` / `date_spine`), `generate_series` with a column alias.
+  aggregates (`percentile_cont … WITHIN GROUP`), `ROLLUP` / `CUBE`, `greatest` / `least`, and `date - date`
+  as an integer (dbt's `datediff`, and `date_spine`, which uses it): it answers an interval, and over a
+  backend table it fails.
 - **Not tested:** snapshots, `dbt docs generate`, `persist_docs`, unit tests, microbatch, MetricFlow.
 - `on_schema_change` must be `ignore` (the default); a new column needs `--full-refresh`.
 - Remote tables: models write to `local`. Writing a model into a backend connection is a remote `CREATE TABLE`,

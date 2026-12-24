@@ -630,7 +630,8 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   (`f = f + 1` is `unimplemented_yet`). A fraction into an integer column stays `unimplemented_yet`
   on both (MySQL rounds a DECIMAL half away from zero, the engine to even).
 - An INSERT names only the columns the client wrote (`INSERT INTO t (id) …` is `INSERT … ("id") VALUES …`
-  on the backend): an omitted column takes the backend's DEFAULT / serial / AUTO_INCREMENT. An INSERT … SELECT
+  on the backend): an omitted column takes the backend's DEFAULT / serial / AUTO_INCREMENT. An INSERT whose
+  every value is DEFAULT names the first column (PostgreSQL / MySQL; ClickHouse refuses it). An INSERT … SELECT
   of one backend is not pushed down (its rows pass through the engine).
 - Remote DDL (`CREATE / DROP / ALTER TABLE uid.ns.t`) runs only in autocommit (otterbrix refuses it
   inside a block, `unimplemented_yet`): otterbrix's storage contract has no DDL inside a transaction. MySQL / ClickHouse DDL commits on the

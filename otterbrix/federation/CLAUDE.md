@@ -124,7 +124,9 @@ physical connections (`backend_agent_t`, one each, over `connectors/`) of every 
   message), `awaits_publish = false`. The chunk holds every column of the table; `insert_defaults_t` names
   what the statement did not write: a column it did not name is left out of the INSERT (the backend's
   DEFAULT), a `DEFAULT` cell of VALUES is the keyword on PostgreSQL / MySQL (a column DEFAULT in every row
-  of a chunk is left out of that INSERT; ClickHouse refuses any other `unimplemented_yet`). Its rows are
+  of a chunk is left out of that INSERT; ClickHouse refuses any other `unimplemented_yet`). An INSERT with
+  no column left (every value DEFAULT) names the table's first column, DEFAULT in every row, on PostgreSQL /
+  MySQL; ClickHouse refuses it `unimplemented_yet`. Its rows are
   numbered across the statement's messages, which the actor counts per session (`inserts_`). ClickHouse: a write inside a transaction block
   (`ctx.txn.command_id != 0`) is `unimplemented_yet`; a mutation (UPDATE / DELETE) that failed on a
   part is killed by the agent (`kill_failed_mutation`: `KILL MUTATION WHERE database / table /

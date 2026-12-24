@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <numeric>
 #include <sstream>
 #include <utility>
 
@@ -990,6 +991,7 @@ namespace otterstax::federation {
                 std::vector<uint64_t> default_rows;
             };
             std::vector<column_write_t> write_columns;
+            std::string_view first_column;
             for (std::size_t i = 0; i < attoids.size(); ++i) {
                 auto column = std::find_if(table->columns.begin(), table->columns.end(), [&](const auto& c) {
                     return c.attoid == attoids[i];
@@ -998,6 +1000,9 @@ namespace otterstax::federation {
                     co_return error(core::error_code_t::undefined_column,
                                     "table \"" + table->name.to_string() + "\" has no column of attoid " +
                                         std::to_string(static_cast<std::uint32_t>(attoids[i])));
+                }
+                if (i == 0) {
+                    first_column = column->remote;
                 }
                 if (std::find(defaults.omitted_columns.begin(), defaults.omitted_columns.end(), attoids[i]) !=
                     defaults.omitted_columns.end()) {
@@ -1059,6 +1064,14 @@ namespace otterstax::federation {
                     chunk_columns.push_back({column.name, column.chunk_index, column.default_rows});
                 }
                 first_row = end_row;
+                // Every value DEFAULT: no dialect takes an empty column list, so the first column is named,
+                // DEFAULT in every row (ClickHouse takes no DEFAULT cell: refused below).
+                std::vector<uint64_t> every_row;
+                if (chunk_columns.empty() && !attoids.empty() && alias_.kind != backend_type_t::ClickHouse) {
+                    every_row.resize(chunk.size());
+                    std::iota(every_row.begin(), every_row.end(), chunk_first);
+                    chunk_columns.push_back({first_column, 0, every_row});
+                }
                 if (chunk_columns.empty()) {
                     co_return error(core::error_code_t::unimplemented_yet,
                                     "INSERT into remote table \"" + table->name.to_string() +

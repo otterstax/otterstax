@@ -476,6 +476,32 @@ TEST_CASE("offer: an INSERT leaves what the statement did not write to the backe
     }
 }
 
+// Every value DEFAULT leaves no column to write, and no dialect takes an empty column list: the first
+// column is named, DEFAULT in every row. ClickHouse takes no DEFAULT cell, so there it is refused.
+TEST_CASE("offer: an INSERT of DEFAULT values only names the first column") {
+    auto owned = make_stack();
+    auto& stack = *owned;
+    stack.open();
+    for (const auto& d : dialects()) {
+        INFO(d.connection);
+        const auto& q = d.quote;
+        const std::string sql = "INSERT INTO " + table_of(d, "orders") +
+                                " VALUES (DEFAULT, DEFAULT, DEFAULT), (DEFAULT, DEFAULT, DEFAULT);";
+        if (d.kind == backend_type_t::ClickHouse) {
+            const auto refused = stack.refused(sql);
+            CHECK(refused.type == core::error_code_t::unimplemented_yet);
+            CHECK(std::string{refused.what.c_str()}.find("DEFAULT VALUES") != std::string::npos);
+            continue;
+        }
+        stack.backend(d.connection).clear();
+        stack.ok(sql);
+        const auto sent = starting_with(stack.backend(d.connection).log(), "write INSERT");
+        REQUIRE(sent.size() == 1);
+        INFO(sent.back());
+        CHECK(sent.back().find(" (" + q + "id" + q + ") VALUES (DEFAULT), (DEFAULT)") != std::string::npos);
+    }
+}
+
 // A statement's DEFAULT ordinals are statement-wide, across its write messages: the second portion
 // of one INSERT takes its ordinals from the first. (A mixed DEFAULT is refused on ClickHouse — the
 // boundary the unit test pins — so this loop covers PostgreSQL and MySQL.)

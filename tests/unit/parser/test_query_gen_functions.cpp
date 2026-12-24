@@ -351,7 +351,7 @@ TEST_CASE("characterization: every builtin in DEFAULT_FUNCTIONS has an explicit 
         {"regexp_split_to_table", {false, false, false}},
         {"string_to_array", {false, true, false}},
         {"string_to_table", {false, false, false}},
-        {"concat", {true, true, false}},
+        {"concat", {true, true, true}},
         {"concat_ws", {true, true, false}},
         {"format", {false, true, false}},
         {"textcat", {true, true, true}},
@@ -603,7 +603,7 @@ TEST_CASE("characterization: dialect rewrites and semantic guards for otterbrix 
         CHECK(gen(btrim2, params, backend_type_t::ClickHouse).error().type == core::error_code_t::unimplemented_yet);
     }
 
-    SECTION("concat skips NULLs on PG and MySQL (CONCAT_WS), refuses ClickHouse") {
+    SECTION("concat skips NULLs on every dialect: CONCAT, CONCAT_WS, wrapped ClickHouse arguments") {
         parameter_node_t params{resource};
         std::pmr::vector<param_storage> args{resource};
         args.push_back(add_text(resource, params, "a"));
@@ -612,7 +612,8 @@ TEST_CASE("characterization: dialect rewrites and semantic guards for otterbrix 
 
         CHECK(gen(fn, params, backend_type_t::PostgreSQL).value() == "SELECT CONCAT('a', 'b') FROM \"schema\".\"t\";");
         CHECK(gen(fn, params, backend_type_t::MySQL).value() == "SELECT CONCAT_WS('', 'a', 'b') FROM `db`.`t`;");
-        CHECK(gen(fn, params, backend_type_t::ClickHouse).error().type == core::error_code_t::unimplemented_yet);
+        CHECK(gen(fn, params, backend_type_t::ClickHouse).value() ==
+              "SELECT concat(ifNull(toString('a'), ''), ifNull(toString('b'), '')) FROM `db`.`t`;");
     }
 
     SECTION("md5 and bit_length ClickHouse rewrites") {

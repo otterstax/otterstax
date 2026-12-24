@@ -3487,7 +3487,8 @@ TEST_CASE("characterization: concat and md5 per dialect") {
         "SELECT concat(note, 'x') FROM mysql.bill.schema.orders;",
         {sql_is("SELECT CONCAT_WS('', `note`, 'x') AS `concat` FROM `bill`.`orders`;"),
          sql_is("SELECT CONCAT(\"note\", 'x') AS \"concat\" FROM \"schema\".\"orders\";"),
-         generate_refuses(core::error_code_t::unimplemented_yet, "concat is not supported by this backend")},
+         generate_refuses(core::error_code_t::unimplemented_yet,
+                          "ClickHouse concat is pushed down over text operands only")},
         resource);
     check_dialects(
         parser,
@@ -3715,4 +3716,37 @@ TEST_CASE("characterization: ClickHouse explicit UTC buckets are UTC-session onl
                                              resource);
     CHECK(outcome.stage == stage_t::generate_refused);
     CHECK(outcome.text.find("outside UTC") != std::string::npos);
+}
+
+
+// The engine's concat skips NULLs, ClickHouse's answers NULL for one: each argument is wrapped. Only text
+// is pushed (toString writes a number, a bool or a time its own way), and ClickHouse 23.8 refuses a
+// one-argument concat.
+TEST_CASE("characterization: ClickHouse concat is pushed over text operands only") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+    using components::types::logical_type;
+
+    const auto ch = [&](const std::string& expression, logical_type type_of_a) {
+        return time_bucket_outcome(parser,
+                                   "SELECT " + expression + " FROM mysql.bill.schema.orders;",
+                                   backend_type_t::ClickHouse,
+                                   type_of_a,
+                                   true,
+                                   resource);
+    };
+
+    const auto two = ch("concat(a, 'x')", logical_type::TEXT);
+    INFO(two.text);
+    CHECK(two.stage == stage_t::generated);
+    CHECK(two.text.find("concat(ifNull(toString(`a`), ''), ifNull(toString('x'), ''))") != std::string::npos);
+
+    const auto one = ch("concat(a)", logical_type::TEXT);
+    INFO(one.text);
+    CHECK(one.stage == stage_t::generated);
+    CHECK(one.text.find("concat(ifNull(toString(`a`), ''), '')") != std::string::npos);
+
+    CHECK(ch("concat(a, 'x')", logical_type::BIGINT).stage == stage_t::generate_refused);
+    CHECK(ch("concat(a, 1)", logical_type::TEXT).stage == stage_t::generate_refused);
 }

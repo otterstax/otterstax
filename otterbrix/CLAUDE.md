@@ -122,6 +122,7 @@ Notable dialect points:
   (NULL handling, half-away-from-zero decimal rounding, sample vs population variance, case-sensitive
   ClickHouse names, int4 bounds on PostgreSQL, non-`TIMESTAMP_TZ` operands on PostgreSQL `date_part` /
   `to_char` / `date_bin` source & origin): e.g. MySQL `concat` → `CONCAT_WS('', ...)`,
+  ClickHouse `concat` over text → `concat(ifNull(toString(a), ''), ...)`,
   `variance`/`stddev` → `VAR_SAMP`/`STDDEV_SAMP`, `trunc(x)` → `TRUNCATE(x, 0)`,
   `is_distinct_from` → `NOT (a <=> b)`; ClickHouse `md5` → `lower(hex(MD5(x)))`, `bit_length` →
   `(length(x) * 8)`, `array_prepend(e, a)` → `arrayPushFront(a, e)`, `boolean_test` → `IS NULL` /

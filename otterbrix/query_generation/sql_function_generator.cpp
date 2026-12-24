@@ -629,7 +629,24 @@ namespace {
             }
             stream << ")";
         } else {
-            ctx.fail(core::error_code_t::unimplemented_yet, "concat is not supported by this backend");
+            // ClickHouse's concat answers NULL for a NULL argument, so each one is wrapped. toString writes
+            // a number, a bool or a time its own way, so only text is pushed.
+            for (const auto& arg : args) {
+                const auto type = operand_type(arg, ctx);
+                if (!type || (type->type() != logical_type::TEXT && type->type() != logical_type::STRING_LITERAL)) {
+                    ctx.fail(core::error_code_t::unimplemented_yet,
+                             "ClickHouse concat is pushed down over text operands only");
+                    return;
+                }
+            }
+            stream << "concat(";
+            for (std::size_t i = 0; i < args.size(); ++i) {
+                stream << (i == 0 ? "ifNull(toString(" : ", ifNull(toString(");
+                write_operand(stream, args[i], ctx);
+                stream << "), '')";
+            }
+            // ClickHouse 23.8 takes no one-argument concat.
+            stream << (args.size() == 1 ? ", '')" : ")");
         }
     }
 

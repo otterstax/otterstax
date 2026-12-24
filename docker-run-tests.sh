@@ -294,7 +294,8 @@ else
     _deps_variant=release
     [ "${ENABLE_ASAN:-OFF}" = "ON" ] && _deps_variant=asan
     [ "${ENABLE_TSAN:-OFF}" = "ON" ] && _deps_variant=tsan
-    DEPS_IMAGE="$("$SCRIPT_DIR/scripts/deps-image.sh" "$_deps_variant")"
+    # A caller's DEPS_IMAGE wins (an experimental deps image, e.g. a local otterbrix package baked in).
+    DEPS_IMAGE="${DEPS_IMAGE:-$("$SCRIPT_DIR/scripts/deps-image.sh" "$_deps_variant")}"
     export DEPS_IMAGE
     echo "ℹ️  Dependency image: ${DEPS_IMAGE}"
     compose build test-client test-otterstax rustfs-init $SPARK_CLIENT_BUILD

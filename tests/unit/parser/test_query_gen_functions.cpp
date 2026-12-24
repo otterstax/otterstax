@@ -415,7 +415,7 @@ TEST_CASE("characterization: every builtin in DEFAULT_FUNCTIONS has an explicit 
         // Datetime (29 unique names)
         {"convert_tz", {false, false, false}},
         {"timezone", {false, false, false}},
-        {"date_trunc", {false, false, false}},
+        {"date_trunc", {true, true, true}},
         {"date_part", {false, true, false}},
         {"now", {false, false, false}},
         {"transaction_timestamp", {false, false, false}},

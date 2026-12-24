@@ -556,8 +556,8 @@ resolution, transactions, generated ids, types — re-runs the example and updat
 Semantic layers: `docs/semantic_layer.md` (what Cube, dbt and BI tools get, what is refused) and `docs/dbt.md`
 (stock `dbt-postgres` + the `dbt_otterstax` package, `examples/integration/dbt/CLAUDE.md`). The dbt + Cube proof
 of concept — three backends → dbt models in `local` → Cube → REST / an agent over MCP, checked against the
-backends — is `examples/semantic_layer/` (`examples/semantic_layer/CLAUDE.md`); it runs on the `otterstax:sl` image
-of the semantic-layer engine branch.
+backends — is `examples/semantic_layer/` (`examples/semantic_layer/CLAUDE.md`); it runs on an
+image built from the repository, `otterstax:local` by default.
 
 ## Directory Map
 
@@ -694,11 +694,10 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
 
 **Results and semantics**
 
-- Window functions (`OVER`, `WINDOW`) and ordered aggregates (`WITHIN GROUP`, an aggregate's
-  `ORDER BY`) are refused at transform time by the engine
-  (`components/sql/transformer/utils.cpp`, rc-7); pushdown does not apply and the engine has no
-  window operator. A cumulative / percentile metric needs a backend view or a window-free rewrite
-  until the upstream Tier A / Tier B batch (`docs/semantic_layer.md`).
+- The engine's one window function is `row_number() OVER (PARTITION BY … ORDER BY …)` with plain column keys;
+  every other `OVER`, a `WINDOW` clause and ordered aggregates (`WITHIN GROUP`, an aggregate's `ORDER BY`)
+  are refused at transform time, and none is pushed down. A cumulative / percentile metric needs a backend
+  view or a window-free rewrite (`docs/semantic_layer.md`).
 - Backend dates and times are the engine's temporal types: MySQL DATE / DATETIME / TIMESTAMP / TIME as DATE /
   TIMESTAMP / TIMESTAMPTZ / TIME, PostgreSQL's as themselves (TIMETZ, INTERVAL too), ClickHouse Date / Date32 as
   DATE and DateTime / DateTime64 as TIMESTAMPTZ (Time stays text). Every agent session reads them in one form —

@@ -11,15 +11,16 @@ ClickHouse events ──┘
 
 ## Prerequisites
 
-The stack uses the local semantic-layer engine, which is not on a public
-registry. Build the package and image once:
+The stack runs an OtterStax image built from this repository. Build it once, with
+the jobs sized to Docker's memory (root `CLAUDE.md`, "Build resources"):
 
 ```bash
-# from the repository root, with the semantic-layer engine branch checked out
-.local_data/semantic-layer/otterbrix-local/build-deps.sh
-docker build -f Dockerfile --build-arg DEPS_IMAGE=otterstax-deps:sl \
-  --build-arg BUILD_JOBS=5 -t otterstax:sl .
+# from the repository root
+docker build -f Dockerfile --build-arg DEPS_IMAGE="$(./scripts/deps-image.sh release)" \
+  --build-arg BUILD_JOBS=5 -t otterstax:local .
 ```
+
+Another image: `OTTERSTAX_IMAGE=<image> ./up.sh`.
 
 Then the stack (the first run pulls the backend, Cube and loader images unless
 `PULL_BACKENDS=0`):

@@ -37,8 +37,8 @@ cd examples/semantic_layer
 ./down.sh
 ```
 
-Cube's Playground is at <http://localhost:4000>. The stack needs the `otterstax:sl` image built from the
-semantic-layer engine branch; the build steps and the walkthrough are in `examples/semantic_layer/README.md`,
+Cube's Playground is at <http://localhost:4000>. The stack runs an OtterStax image built from this
+repository (`otterstax:local`); the build steps and the walkthrough are in `examples/semantic_layer/README.md`,
 and the notes for changing the stack in `examples/semantic_layer/CLAUDE.md`.
 
 ## Connecting

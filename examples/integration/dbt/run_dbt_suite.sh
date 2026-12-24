@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Live dbt suite for the dbt_otterstax package: real dbt-postgres against the quick-start stack
 # (127.0.0.1:8817). Start the stack first:
-#   OTTERSTAX_IMAGE=otterstax:sl docker compose -f examples/quick_start/compose.yml up -d --wait
+#   OTTERSTAX_IMAGE=otterstax:local docker compose -f examples/quick_start/compose.yml up -d --wait
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"

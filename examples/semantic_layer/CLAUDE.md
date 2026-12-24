@@ -8,7 +8,7 @@ Playground, or an agent over MCP. User-facing description: `docs/semantic_layer.
 
 | Path | Role |
 |---|---|
-| `examples/semantic_layer/up.sh` | quick-start backends + OtterStax (`OTTERSTAX_IMAGE`, default `otterstax:sl`), Cube, the MariaDB date seed, the ClickHouse loader, an OtterStax restart, `dbt deps`, reset of `local.dbt`, `dbt build --full-refresh`, `dbt build`; then the late-event round: `late` adds one event on the last loaded day and one on the next day, `dbt build --select fct_daily_events` (incremental), `examples/semantic_layer/check.sh`; then `late` with `LATE_ACTION=clean` removes them, `fct_daily_events` is rebuilt with `--full-refresh` and checked again, so the stack ends on exactly 20M events. `PULL_BACKENDS=0` skips the image pulls |
+| `examples/semantic_layer/up.sh` | quick-start backends + OtterStax (`OTTERSTAX_IMAGE`, default `otterstax:local`), Cube, the MariaDB date seed, the ClickHouse loader, an OtterStax restart, `dbt deps`, reset of `local.dbt`, `dbt build --full-refresh`, `dbt build`; then the late-event round: `late` adds one event on the last loaded day and one on the next day, `dbt build --select fct_daily_events` (incremental), `examples/semantic_layer/check.sh`; then `late` with `LATE_ACTION=clean` removes them, `fct_daily_events` is rebuilt with `--full-refresh` and checked again, so the stack ends on exactly 20M events. `PULL_BACKENDS=0` skips the image pulls |
 | `examples/semantic_layer/check.sh` | runs `examples/semantic_layer/dbt/check.py` in the dbt container: Cube's answers vs the backends queried directly — totals, rollups, and every time bucket (the mart per day; the live cube per day / week / month against ClickHouse's own UTC buckets) — and `system.query_log`: the statement OtterStax sent answered one row per bucket |
 | `examples/semantic_layer/down.sh` | stops this compose file and the quick start |
 | `examples/semantic_layer/compose.yml` | `cube` (the pinned Cube image, dev mode, port 4000), `seed`, `loader`, `late` (the late-event rows: `LATE_ACTION=insert` / `clean`), `dbt`; joins the quick start's network |
@@ -64,7 +64,7 @@ Agent over MCP (Claude Code):
 - Time buckets over the live ClickHouse table are pushed for day / week / month / quarter / year / hour and
   `::date` only in a UTC session (Cube's default). ClickHouse returns a timestamp with a zone, so outside UTC the
   bucket stays in the engine.
-- Requires the `otterstax:sl` image (the semantic-layer engine branch, built locally — README "Prerequisites").
+- Requires an OtterStax image of this repository, `otterstax:local` by default (README "Prerequisites").
 
 ## When the server changes
 

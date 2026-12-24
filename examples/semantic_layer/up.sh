@@ -3,7 +3,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 QUICK_START="$(cd "$HERE/../quick_start" && pwd)"
-export OTTERSTAX_IMAGE="${OTTERSTAX_IMAGE:-otterstax:sl}"
+export OTTERSTAX_IMAGE="${OTTERSTAX_IMAGE:-otterstax:local}"
 
 if ! docker image ls --format '{{.Repository}}:{{.Tag}}' | grep -qx "$OTTERSTAX_IMAGE"; then
     echo "missing image $OTTERSTAX_IMAGE; build it first (see the README)" >&2

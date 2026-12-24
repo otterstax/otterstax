@@ -35,7 +35,7 @@ now: the package no longer wraps tests.
 ## Running
 
 ```bash
-OTTERSTAX_IMAGE=otterstax:sl docker compose -f examples/quick_start/compose.yml up -d --wait
+OTTERSTAX_IMAGE=otterstax:local docker compose -f examples/quick_start/compose.yml up -d --wait
 ./examples/integration/dbt/run_dbt_suite.sh
 ```
 

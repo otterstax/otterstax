@@ -348,6 +348,11 @@ def run_tests(host, port):
                 ("bit_agg", "bit_and(n), bit_or(n), bit_xor(n)"),
                 ("covar_corr_regr", "covar_pop(d, d), corr(d, d), regr_count(d, d)"),
                 ("any_value_fallback", "any_value(s)"),
+                ("same_output_name", "count(*), count(DISTINCT n), count(flag)"),
+                ("filter_count", "count(*) FILTER (WHERE n > 0), count(DISTINCT flag) FILTER (WHERE n > 0)"),
+                ("filter_null_condition", "count(*) FILTER (WHERE flag), sum(n) FILTER (WHERE flag)"),
+                ("filter_avg", "avg(d) FILTER (WHERE n > 0), avg(dec_val) FILTER (WHERE n > 0)"),
+                ("filter_no_match", "count(*) FILTER (WHERE n > 99), sum(n) FILTER (WHERE n > 99), min(s) FILTER (WHERE n > 99)"),
             ]:
                 check_differential(cur, label, expr, all_tables, ordered=False)
 
@@ -389,6 +394,57 @@ def run_tests(host, port):
                 ("overlaps_dates", "id, (dt, ts) OVERLAPS (dt, ts)"),
             ]:
                 check_differential(cur, label, expr, all_tables)
+
+            # FILTER per group: a group without a matching row answers NULL (count 0)
+            grouped = (
+                "SELECT flag, count(*) FILTER (WHERE n > 6), sum(n) FILTER (WHERE n > 6), max(d) FILTER (WHERE n > 6) "
+                "FROM {} GROUP BY flag ORDER BY flag;"
+            )
+            expected = fetch_all(cur, grouped.format(LOCAL_TABLE))
+            for dialect, table in all_tables.items():
+                got = fetch_all(cur, grouped.format(table))
+                if not rows_equal(expected, got):
+                    raise AssertionError(f"[filter_grouped] {dialect}: expected {expected}, got {got}")
+            print("  OK: filter_grouped")
+            check_explain_contains(
+                cur, "PG FILTER pushed", f"SELECT count(*) FILTER (WHERE n > 0) FROM {PG_TABLE};", "COUNT(*) FILTER (WHERE ", True
+            )
+            for dialect, table in (("MySQL", MY_TABLE), ("CH", CH_TABLE)):
+                check_explain_contains(
+                    cur, f"{dialect} FILTER rewritten to CASE", f"SELECT sum(n) FILTER (WHERE n > 0) FROM {table};", "SUM(CASE WHEN ", True
+                )
+
+            # DECIMAL products are exact, s1 + s2 fraction digits
+            for label, expr in [
+                ("decimal_product", "id, dec_val * dec_val"),
+                ("decimal_product_int", "id, dec_val * 3"),
+                ("decimal_product_bigint", "id, dec_val * n"),
+            ]:
+                check_differential(cur, label, expr, all_tables)
+
+            # A DECIMAL quotient is truncated at the operands' scale; a plain fraction is a DECIMAL
+            for label, expr in [
+                ("decimal_quotient", "id, dec_val / 3.0"),
+                ("decimal_quotient_int", "id, n / 3.0"),
+                ("decimal_mod", "id, dec_val % 0.7"),
+                ("double_vs_fraction", "id, d * 0.30000000000000004, d > 2.4"),
+            ]:
+                check_differential(cur, label, expr, all_tables)
+            check_differential(cur, "decimal_quotient_sum", "sum(dec_val / 0.7)", all_tables, ordered=False)
+
+            # Catalog functions read otterbrix's catalog, so only pg_size_pretty may travel
+            for label, expr in [
+                ("pg_size_pretty", "id, pg_size_pretty(n * 1000000)"),
+                ("pg_typeof_fallback", "id, pg_typeof(n)"),
+                ("to_regclass_fallback", "id, to_regclass('no_such_relation')"),
+            ]:
+                check_differential(cur, label, expr, all_tables)
+            check_explain_contains(
+                cur, "PG pg_size_pretty pushed", f"SELECT id, pg_size_pretty(n) FROM {PG_TABLE};", "PG_SIZE_PRETTY(", True
+            )
+            check_explain_contains(
+                cur, "MySQL pg_size_pretty fallback", f"SELECT id, pg_size_pretty(n) FROM {MY_TABLE};", "PG_SIZE_PRETTY(", False
+            )
 
             # DECIMAL round/trunc: half away from zero on pg/mysql, trunc toward zero;
             # ClickHouse refuses round (ties to even) and takes only trunc

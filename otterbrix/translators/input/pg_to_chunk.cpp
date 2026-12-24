@@ -212,6 +212,28 @@ namespace tsl {
             return parse_outcome::parsed;
         }
 
+        // INTERVAL: as set_temporal; the engine's parser says which of the two refusals it is.
+        parse_outcome set_interval(data_chunk_t& chunk,
+                                   PGresult* result,
+                                   int row_index,
+                                   int column_index,
+                                   const types::complex_logical_type&) {
+            if (PQgetisnull(result, row_index, column_index)) {
+                chunk.data[column_index].set_null(row_index, true);
+                return parse_outcome::parsed;
+            }
+            const std::string_view text{PQgetvalue(result, row_index, column_index)};
+            auto value = core::date::parse_interval(chunk.resource(), text);
+            if (value.has_error()) {
+                return value.error().type == core::error_code_t::numeric_value_out_of_range ||
+                               text.find("infinity") != std::string_view::npos
+                           ? parse_outcome::out_of_range
+                           : parse_outcome::malformed;
+            }
+            chunk.data[column_index].set_value(row_index, std::move(value.value()));
+            return parse_outcome::parsed;
+        }
+
         parse_outcome set_bytea(data_chunk_t& chunk,
                        PGresult* result,
                        int row_index,
@@ -381,7 +403,7 @@ namespace tsl {
                     return {set_temporal<core::date::timestamptz_t, &core::date::parse_timestamptz>,
                             {types::logical_type::TIMESTAMP_TZ, column_name}};
                 case pg_oid::INTERVALOID:
-                    return {set_temporal<core::date::interval_t, &core::date::parse_interval>,
+                    return {set_interval,
                             {types::logical_type::INTERVAL, column_name}};
 
                 case pg_oid::BYTEAOID:

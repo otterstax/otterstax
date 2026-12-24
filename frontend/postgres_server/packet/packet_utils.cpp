@@ -350,8 +350,15 @@ namespace frontend::postgres {
                 return temporal(core::date::parse_timestamp(text));
             case field_type::TIMESTAMPTZ:
                 return temporal(core::date::parse_timestamptz(text, zone));
-            case field_type::INTERVAL:
-                return temporal(core::date::parse_interval(text));
+            case field_type::INTERVAL: {
+                auto value = core::date::parse_interval(resource, text);
+                if (value.has_error()) {
+                    return value.error().type == core::error_code_t::numeric_value_out_of_range
+                               ? value.error()
+                               : bad_literal(resource, text);
+                }
+                return components::vector::make_scalar(resource, value.value());
+            }
             case field_type::BOOL: {
                 const auto value = parse_pg_bool(text);
                 if (!value) {

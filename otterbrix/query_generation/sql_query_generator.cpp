@@ -431,18 +431,12 @@ namespace {
         }
     }
 
-    // A DECIMAL's exact text (the unscaled integer and the scale of its type):
-    // PostgreSQL and MySQL read a decimal literal as an exact numeric; ClickHouse
-    // reads it as Float64, so there it is the Decimal its type names. NaN and the
-    // infinities have no literal on MySQL / ClickHouse and are refused everywhere.
-    void write_decimal_literal(std::stringstream& stream,
-                               const components::vector::vector_t& leaf,
-                               std::uint64_t index,
-                               gen_ctx_t& ctx) {
+    // The exact text of a DECIMAL cell; empty, the generation failed, when it has none.
+    std::string decimal_text(const components::vector::vector_t& leaf, std::uint64_t index, gen_ctx_t& ctx) {
         const auto* extension = leaf.type().extension_as<decimal_logical_type_extension>();
         if (extension == nullptr) {
             ctx.fail(core::error_code_t::invalid_parameter, "a DECIMAL value without its width and scale");
-            return;
+            return {};
         }
         std::string text;
         switch (leaf.type().to_physical_type()) {
@@ -460,13 +454,29 @@ namespace {
                 break;
             default:
                 ctx.fail(core::error_code_t::invalid_parameter, "a DECIMAL value without an integer storage");
-                return;
+                return {};
         }
         if (text.empty() || !(std::isdigit(static_cast<unsigned char>(text.back())))) {
             ctx.fail(core::error_code_t::unimplemented_yet, "a non-finite DECIMAL value has no SQL literal");
+            return {};
+        }
+        return text;
+    }
+
+    // A DECIMAL's exact text (the unscaled integer and the scale of its type):
+    // PostgreSQL and MySQL read a decimal literal as an exact numeric; ClickHouse
+    // reads it as Float64, so there it is the Decimal its type names. NaN and the
+    // infinities have no literal on MySQL / ClickHouse and are refused everywhere.
+    void write_decimal_literal(std::stringstream& stream,
+                               const components::vector::vector_t& leaf,
+                               std::uint64_t index,
+                               gen_ctx_t& ctx) {
+        const auto text = decimal_text(leaf, index, ctx);
+        if (text.empty()) {
             return;
         }
         if (ctx.backend == backend_type_t::ClickHouse) {
+            const auto* extension = leaf.type().extension_as<decimal_logical_type_extension>();
             stream << "toDecimal128('" << text << "', " << static_cast<int>(extension->scale()) << ")";
             return;
         }
@@ -1092,12 +1102,70 @@ namespace sql_gen::detail {
     // write_whitelisted_call below is what resolves a plan's function name into
     // that spelling. A call with no argument is the parameterless COUNT(*): the
     // star is the argument the backend needs.
+    // An aggregate's FILTER (WHERE p), the trailing aggregate_filter of its arguments. PostgreSQL has the
+    // clause. MySQL has none, and ClickHouse's folds a group without a matching row to the type's default
+    // where the engine answers NULL, so there the argument is `CASE WHEN p THEN x END` (`1` for `count(*)`):
+    // every aggregate skips its NULLs, and ClickHouse's answers NULL over a Nullable argument without values.
+    void write_filtered_call(std::stringstream& stream,
+                             std::string_view function,
+                             const std::pmr::vector<param_storage>& args,
+                             bool distinct,
+                             bool star,
+                             const scalar_expression_t& filter,
+                             gen_ctx_t& ctx) {
+        const auto count = function_argument_count(args);
+        if (filter.params().size() != 1 || !is_expr(filter.params().front()) || !as_expr(filter.params().front()) ||
+            (count == 0 && !star)) {
+            ctx.fail(core::error_code_t::invalid_parameter, "an aggregate FILTER without its condition or argument");
+            return;
+        }
+        const auto& condition = *as_expr(filter.params().front());
+        if (ctx.backend == backend_type_t::PostgreSQL) {
+            const std::pmr::vector<param_storage> own(args.begin(),
+                                                      args.begin() + static_cast<std::ptrdiff_t>(count),
+                                                      args.get_allocator());
+            write_call(stream, function, own, distinct, star, ctx);
+            stream << " FILTER (WHERE ";
+            write_predicate(stream, condition, ctx);
+            stream << ")";
+            return;
+        }
+        if (count > 1) {
+            ctx.fail(core::error_code_t::unimplemented_yet,
+                     "FILTER of an aggregate of several arguments is not supported by this backend: ",
+                     std::string{function});
+            return;
+        }
+        if (ctx.backend == backend_type_t::ClickHouse && count == 1) {
+            const auto type = operand_type(args.front(), ctx);
+            if (type && type->is_nested()) {
+                // An Array / Tuple / Map cannot be Nullable: the CASE has no NULL to answer.
+                ctx.fail(core::error_code_t::unimplemented_yet,
+                         "FILTER of an aggregate over a nested type is not supported on ClickHouse");
+                return;
+            }
+        }
+        stream << function << (distinct ? "(DISTINCT CASE WHEN " : "(CASE WHEN ");
+        write_predicate(stream, condition, ctx);
+        stream << " THEN ";
+        if (count == 0) {
+            stream << "1";
+        } else {
+            write_operand(stream, args.front(), ctx);
+        }
+        stream << " END)";
+    }
+
     void write_call(std::stringstream& stream,
                     std::string_view function,
                     const std::pmr::vector<param_storage>& args,
                     bool distinct,
                     bool star,
                     gen_ctx_t& ctx) {
+        if (const auto* filter = aggregate_filter_of(args)) {
+            write_filtered_call(stream, function, args, distinct, star, *filter, ctx);
+            return;
+        }
         stream << function;
         stream << "(";
         if (distinct) {
@@ -1238,7 +1306,8 @@ namespace {
     }
 
     void write_aggregate(std::stringstream& stream, const aggregate_expression_t& expr, gen_ctx_t& ctx) {
-        if (ctx.options.validated && expr.function_name() == "avg" && expr.params().size() == 1) {
+        if (ctx.options.validated && expr.function_name() == "avg" &&
+            function_argument_count(expr.params()) == 1) {
             const auto argument = operand_type(expr.params().front(), ctx);
             const auto* decimal = argument && argument->type() == logical_type::DECIMAL
                                       ? argument->extension_as<decimal_logical_type_extension>()
@@ -1875,6 +1944,24 @@ namespace {
         write_operand(stream, operand, ctx);
     }
 
+    // A bound DECIMAL under a CAST to FLOAT / DOUBLE on ClickHouse, as a bare literal: it is read there as
+    // the nearest Float64, as the engine casts it, where a Decimal past 2^53 divided by its scale is not
+    // the nearest one. False: the operand is no such value, nothing is written.
+    bool write_decimal_as_float(std::stringstream& stream, const param_storage& operand, gen_ctx_t& ctx) {
+        const auto parameter = parameter_of(operand);
+        const auto* bound =
+            parameter && ctx.parameters != nullptr ? bound_value(*parameter, ctx) : nullptr;
+        if (bound == nullptr || bound->is_null(0)) {
+            return false;
+        }
+        const auto cell = locate(*bound, 0);
+        if (cell.leaf->type().type() != logical_type::DECIMAL) {
+            return false;
+        }
+        stream << decimal_text(*cell.leaf, cell.index, ctx);
+        return true;
+    }
+
     void write_cast(std::stringstream& stream, const cast_expression_t& expr, gen_ctx_t& ctx) {
         if (expr.kind() == components::casts::cast_kind::try_cast) {
             // TRY_CAST yields NULL instead of failing; PostgreSQL and MySQL have
@@ -1900,7 +1987,10 @@ namespace {
                     return;
                 }
                 stream << "CAST(";
-                write_operand(stream, expr.child(), ctx);
+                if (ctx.backend != backend_type_t::ClickHouse || target.type() != logical_type::DOUBLE ||
+                    !write_decimal_as_float(stream, expr.child(), ctx)) {
+                    write_operand(stream, expr.child(), ctx);
+                }
                 stream << " AS " << spelling << ")";
                 return;
             }
@@ -1941,8 +2031,58 @@ namespace {
     // zero stays the backend's: an error on PostgreSQL and ClickHouse (as in the
     // engine), NULL on MySQL. Over the parser's tree (a statement the client
     // wrote for that backend, not validated) the division is written as written.
+    // Over DECIMALs the engine truncates the quotient toward zero at the operands' common scale s
+    // (apply_operator.cpp, decimal_scaled_rows). ClickHouse's Decimal division is that one, in the operands'
+    // storage; PostgreSQL and MySQL keep more fraction digits, so there it is an integer division of the
+    // dividend times 10^s, scaled back by an exact product. MySQL's DIV answers a BIGINT.
+    void write_decimal_divide(std::stringstream& stream, const scalar_expression_t& expr, gen_ctx_t& ctx) {
+        const auto& params = expr.params();
+        const auto* quotient = expr.result_type().extension_as<decimal_logical_type_extension>();
+        if (quotient == nullptr || !check_arity(params.size(), 2, ctx)) {
+            ctx.fail(core::error_code_t::unimplemented_yet, "a DECIMAL division without its width and scale");
+            return;
+        }
+        const int width = quotient->width();
+        const int scale = quotient->scale();
+        if (ctx.backend == backend_type_t::ClickHouse) {
+            const int digits = width <= 9 ? 9 : width <= 18 ? 18 : width <= 38 ? 38 : 76;
+            if (width + scale > digits) {
+                ctx.fail(core::error_code_t::unimplemented_yet,
+                         "ClickHouse computes this DECIMAL division in fewer digits than the engine");
+                return;
+            }
+            write_infix(stream, params, " / ", ctx);
+            return;
+        }
+        const bool mysql = ctx.backend == backend_type_t::MySQL;
+        if (mysql && (width > 18 || scale > mysql_max_decimal_scale)) {
+            ctx.fail(core::error_code_t::unimplemented_yet,
+                     "MySQL truncates a DECIMAL quotient of at most 18 digits as the engine does");
+            return;
+        }
+        const std::string zeros(static_cast<std::size_t>(scale), '0');
+        stream << (mysql ? "((" : "(DIV(");
+        write_operand(stream, params[0], ctx);
+        if (scale > 0) {
+            stream << " * 1" << zeros;
+        }
+        stream << (mysql ? ") DIV " : ", ");
+        write_operand(stream, params[1], ctx);
+        if (!mysql) {
+            stream << ")";
+        }
+        if (scale > 0) {
+            stream << " * 0." << zeros.substr(1) << "1";
+        }
+        stream << ")";
+    }
+
     void write_divide(std::stringstream& stream, const scalar_expression_t& expr, gen_ctx_t& ctx) {
         const auto& params = expr.params();
+        if (ctx.options.validated && expr.result_type().type() == logical_type::DECIMAL) {
+            write_decimal_divide(stream, expr, ctx);
+            return;
+        }
         if (!ctx.options.validated || !is_integer(expr.result_type().type()) ||
             ctx.backend == backend_type_t::PostgreSQL) {
             write_infix(stream, params, " / ", ctx);
@@ -1958,6 +2098,43 @@ namespace {
     // Operators that are PostgreSQL spellings (`#` xor, `~` not, `&`, `|`, the
     // shifts) are mapped per dialect: MySQL reads `^` as XOR, ClickHouse has no
     // bitwise operators at all — only functions.
+    // The engine's product of DECIMAL(p1, s1) and DECIMAL(p2, s2) is the exact DECIMAL(p1 + p2, s1 + s2)
+    // (at most 38 digits). PostgreSQL's is exact too. MySQL rounds past 30 fraction digits. ClickHouse
+    // computes in the wider operand's storage — 9, 18, 38 or 76 digits — and fails on a product past it.
+    bool check_decimal_product(const scalar_expression_t& expr, gen_ctx_t& ctx) {
+        if (!ctx.options.validated || expr.result_type().type() != logical_type::DECIMAL) {
+            return true;
+        }
+        const auto* product = expr.result_type().extension_as<decimal_logical_type_extension>();
+        if (product == nullptr) {
+            return true;
+        }
+        if (ctx.backend == backend_type_t::MySQL && product->scale() > mysql_max_decimal_scale) {
+            ctx.fail(core::error_code_t::unimplemented_yet,
+                     "MySQL keeps at most 30 fraction digits of a DECIMAL product");
+            return false;
+        }
+        if (ctx.backend == backend_type_t::ClickHouse) {
+            int digits = 0;
+            for (const auto& operand : expr.params()) {
+                const auto type = operand_type(operand, ctx);
+                const auto* decimal = type && type->type() == logical_type::DECIMAL
+                                          ? type->extension_as<decimal_logical_type_extension>()
+                                          : nullptr;
+                if (decimal != nullptr) {
+                    const int width = decimal->width();
+                    digits = std::max(digits, width <= 9 ? 9 : width <= 18 ? 18 : width <= 38 ? 38 : 76);
+                }
+            }
+            if (product->width() > digits) {
+                ctx.fail(core::error_code_t::unimplemented_yet,
+                         "ClickHouse computes this DECIMAL product in fewer digits than the engine");
+                return false;
+            }
+        }
+        return true;
+    }
+
     void write_scalar(std::stringstream& stream, const scalar_expression_t& expr, gen_ctx_t& ctx) {
         const bool pg = ctx.backend == backend_type_t::PostgreSQL;
         const bool ch = ctx.backend == backend_type_t::ClickHouse;
@@ -1992,7 +2169,9 @@ namespace {
                 write_infix(stream, params, " - ", ctx);
                 return;
             case scalar_type::multiply:
-                write_infix(stream, params, " * ", ctx);
+                if (check_decimal_product(expr, ctx)) {
+                    write_infix(stream, params, " * ", ctx);
+                }
                 return;
             case scalar_type::divide:
                 write_divide(stream, expr, ctx);
@@ -2264,7 +2443,8 @@ namespace {
     // One output column of a pushed-down SELECT, with its alias. A bare column
     // reference already IS its own output name, and a star is neither named nor
     // aliasable.
-    void write_projection(std::stringstream& stream, const expression_i& expr, gen_ctx_t& ctx) {
+    // `named`: whether an expression takes its output name (false: the name is another output's).
+    void write_projection(std::stringstream& stream, const expression_i& expr, bool named, gen_ctx_t& ctx) {
         if (ctx.failed()) {
             return;
         }
@@ -2287,9 +2467,15 @@ namespace {
             return;
         }
         write_expr(stream, expr, ctx);
-        if (!expr.key().is_null()) {
+        if (named && !expr.key().is_null()) {
             stream << " AS ";
-            write_key(stream, expr.key(), ctx.backend);
+            if (expr.key().storage().size() == 1) {
+                // An unaliased product is named `*`: a name here, not the star.
+                const auto& name = expr.key().storage().front();
+                quote_ident(stream, std::string_view{name.data(), name.size()}, ctx.backend);
+            } else {
+                write_key(stream, expr.key(), ctx.backend);
+            }
         }
     }
 
@@ -3054,6 +3240,9 @@ namespace {
             relational_names = relational_output_names(*group);
             output_names = &relational_names;
         }
+        // ClickHouse refuses two expressions under one name (`count(*), count(DISTINCT x)`, both `count`):
+        // the first keeps it. The answer is read by position.
+        std::pmr::unordered_set<std::pmr::string> written_names{ctx.scratch};
         std::size_t output = 0;
         auto next_field = [&stream, &output]() {
             if (output != 0) {
@@ -3124,7 +3313,12 @@ namespace {
                     write_expr(stream, *expr, ctx);
                     name_field();
                 } else {
-                    write_projection(stream, *expr, ctx);
+                    bool named = true;
+                    if (backend == backend_type_t::ClickHouse && !expr->key().is_null()) {
+                        const auto name = expr->key().as_string();
+                        named = written_names.emplace(name.data(), name.size()).second;
+                    }
+                    write_projection(stream, *expr, named, ctx);
                     ++output;
                 }
             }
@@ -3568,6 +3762,20 @@ namespace {
         const bool integers =
             is_integer(source->type()) && is_integer(target.type()) && integral_bytes(target.type()) <= 8;
         const bool to_float = source->type() == logical_type::DOUBLE && target.type() == logical_type::FLOAT;
+        // Every DECIMAL is in FLOAT's range (at most 38 digits on either side of the point): no strict
+        // store is needed. ClickHouse takes a bound one only.
+        if (source->type() == logical_type::DECIMAL && target.type() == logical_type::FLOAT) {
+            if (ctx.backend == backend_type_t::MySQL) {
+                write_operand(stream, cast.child(), ctx);
+                return true;
+            }
+            std::stringstream literal;
+            if (!write_decimal_as_float(literal, cast.child(), ctx)) {
+                return false;
+            }
+            stream << "CAST(" << literal.str() << " AS Float32)";
+            return true;
+        }
         if (!integers && !to_float) {
             return false;
         }

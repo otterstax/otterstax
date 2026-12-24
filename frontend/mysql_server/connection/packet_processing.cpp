@@ -567,20 +567,20 @@ namespace frontend::mysql {
             where += database_condition(name);
         }
         auto columns = co_await run_catalog_query(
-            "SELECT a.attname, a.attnotnull, a.attoid, c.oid FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c "
+            "SELECT a.attname, a.attnotnull, a.attnum, c.oid FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c "
             "ON a.attrelid = c.oid JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid JOIN pg_catalog.pg_database "
             "d ON n.nspdatabase = d.oid WHERE " + where + " AND NOT a.attisdropped ORDER BY a.attnum;");
         if (answer_catalog_failure(columns)) {
             co_return std::nullopt;
         }
-        std::vector<std::pair<uint32_t, std::string>> attoids;
+        std::vector<std::pair<int32_t, std::string>> attnums;
         uint32_t table_oid = 0;
         for (const auto& chunk : columns.value().chunks) {
             for (uint64_t row = 0; row < chunk.size(); ++row) {
                 create_table_column_t column;
                 column.name = std::string{chunk.data[0].get_value<std::string_view>(row)};
                 column.not_null = chunk.data[1].get_value<bool>(row);
-                attoids.emplace_back(chunk.data[2].get_value<uint32_t>(row), column.name);
+                attnums.emplace_back(chunk.data[2].get_value<int32_t>(row), column.name);
                 table_oid = chunk.data[3].get_value<uint32_t>(row);
                 table.columns.push_back(std::move(column));
             }
@@ -612,33 +612,23 @@ namespace frontend::mysql {
                 table.columns[i].type = schema_type.child_types()[i];
             }
         }
-        // The PRIMARY KEY's columns: pg_constraint's conkey, the attoids of its columns in key order.
+        // The PRIMARY KEY's columns: pg_constraint's conkey, the attnums of its columns in key order.
         auto key = co_await run_catalog_query("SELECT conkey FROM pg_catalog.pg_constraint WHERE conrelid = " +
                                               std::to_string(table_oid) + " AND contype = 'p';");
         if (!key.has_error()) {
-            const auto name_of = [&](uint32_t attoid) {
-                for (const auto& [oid, column] : attoids) {
-                    if (oid == attoid) {
+            const auto name_of = [&](int32_t attnum) {
+                for (const auto& [number, column] : attnums) {
+                    if (number == attnum) {
                         table.primary_key.push_back(column);
                     }
                 }
             };
             for (const auto& chunk : key.value().chunks) {
-                if (chunk.size() == 0 || chunk.column_count() != 1) {
+                if (chunk.size() == 0 || chunk.column_count() != 1 || chunk.data[0].is_null(0)) {
                     continue;
                 }
-                const auto& cell = chunk.data[0];
-                if (cell.type().type() == types::logical_type::TEXT) {
-                    std::string_view text = cell.get_value<std::string_view>(0);
-                    while (!text.empty()) {
-                        const auto comma = text.find(',');
-                        name_of(static_cast<uint32_t>(std::stoul(std::string{text.substr(0, comma)})));
-                        text = comma == std::string_view::npos ? std::string_view{} : text.substr(comma + 1);
-                    }
-                } else {
-                    for (const auto& attoid : cell.get_value<std::vector<uint32_t>>(0)) {
-                        name_of(attoid);
-                    }
+                for (const auto& attnum : chunk.data[0].get_value<std::vector<int32_t>>(0)) {
+                    name_of(attnum);
                 }
             }
         }

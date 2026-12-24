@@ -901,6 +901,21 @@ namespace {
         write_call(stream, pg_name, args, false, false, ctx);
     }
 
+    // Immutable, unlike the engine's other pg_* functions, which read otterbrix's own catalog and stay with it.
+    // PostgreSQL has it for bigint and numeric, so an integer literal alone names neither.
+    void write_size_pretty(std::stringstream& stream, const function_expression_t& call, gen_ctx_t& ctx) {
+        if (ctx.backend != backend_type_t::PostgreSQL) {
+            ctx.fail(core::error_code_t::unimplemented_yet, "pg_size_pretty is not supported by this backend");
+            return;
+        }
+        if (!check_arity(call.args().size(), 1, ctx)) {
+            return;
+        }
+        stream << "PG_SIZE_PRETTY(CAST(";
+        write_operand(stream, call.args().front(), ctx);
+        stream << " AS bigint))";
+    }
+
     struct dialect_specialization_t {
         std::string_view engine_name;
         void (*emit)(std::stringstream&, const function_expression_t&, gen_ctx_t&);
@@ -949,6 +964,8 @@ namespace {
                                                  {"to_char", &write_pg_non_tz_temporal},
                                                  {"date_bin", &write_pg_non_tz_temporal},
                                                  {"overlaps", &write_overlaps},
+                                                 // Formatting
+                                                 {components::compute::pg_size_pretty_name, &write_size_pretty},
                                                  // Array specializations
                                                  {"array_prepend", &write_array_prepend},
                                                  {"array_length", &write_pg_array_int4_fn},

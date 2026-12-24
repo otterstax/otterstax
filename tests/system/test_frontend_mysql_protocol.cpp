@@ -1345,6 +1345,13 @@ TEST_CASE("mysql protocol over the wire: SHOW CREATE TABLE and DATABASE() for in
                               ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin");
     CHECK(err_code(query(f.client, "SHOW CREATE TABLE wp.nowhere")) ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NO_SUCH_TABLE));
+    // The key's own column order, over a column dropped before them.
+    query_ok(f.client, "CREATE TABLE wp.k2 (gone bigint, a bigint, b bigint, PRIMARY KEY (b, a))");
+    query_ok(f.client, "ALTER TABLE wp.k2 DROP COLUMN gone");
+    const auto reordered = query_rows(f.client, "SHOW CREATE TABLE wp.k2");
+    REQUIRE(reordered.rows.size() == 1);
+    CHECK(reordered.rows[0][1].value().find("PRIMARY KEY (`b`,`a`)") != std::string::npos);
+    query_ok(f.client, "DROP TABLE wp.k2");
     query_ok(f.client, "USE local.wp");
     CHECK(query_rows(f.client, "SHOW CREATE TABLE k").rows.size() == 1); // a short name: the place's
     auto columns = query_rows(f.client,

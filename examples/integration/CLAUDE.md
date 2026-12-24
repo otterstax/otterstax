@@ -5,7 +5,7 @@ The general approach — wires, names, the place, schema ownership, transactions
 `docs/integration.md`; this file is the code and what each framework does with it. Section numbers
 below (§) are that guide's.
 
-Verified on 2026-11-27 against a Linux image of `main` at `961fa44`, with Django 6.1, SQLAlchemy 2.1,
+Verified on 2026-12-22 against a Linux build on otterbrix rc-11, with Django 6.1, SQLAlchemy 2.1,
 psycopg2 2.9, psycopg 3.3 — by `examples/integration/python_orm/` below.
 
 ## SQLAlchemy 2
@@ -15,7 +15,7 @@ from sqlalchemy import create_engine, select, Integer, String, Numeric, ForeignK
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, Session
 
 engine = create_engine(
-    "postgresql+psycopg2://app:secret@otterstax:8817/local",   # psycopg2: psycopg 3 fails at connect
+    "postgresql+psycopg2://app:secret@otterstax:8817/local",   # psycopg2: psycopg 3's parameter casts are refused
     pool_pre_ping=True,
 )
 autocommit = engine.execution_options(isolation_level="AUTOCOMMIT")   # DDL, first use of a new table
@@ -47,9 +47,9 @@ with autocommit.connect() as c:                         # DDL of a backend table
 
 | Works | Does not |
 |-------|----------|
-| `s.get()`, `select()` with WHERE / ORDER BY / LIMIT, GROUP BY, JOINs over 3 and 4 backends, relationships lazy-loaded across backends | `postgresql+psycopg` (psycopg 3): `no cast from oid to regtype` at connect |
-| `add()` + `commit()` with the backend's id (`RETURNING`), `flush()`, update + delete in one unit of work, `rollback()` | `inspect().has_table()`: **`False` for every table**, no error — `checkfirst` decides wrongly |
-| a transaction that reads two backends and writes one | `inspect().get_table_names()` (`pg_class.relpersistence`), `get_columns()` / `autoload_with` (`pg_attribute.atthasdef`) |
+| `s.get()`, `select()` with WHERE / ORDER BY / LIMIT, GROUP BY, JOINs over 3 and 4 backends, relationships lazy-loaded across backends | `postgresql+psycopg` (psycopg 3): connects, but its parameter casts (`LIMIT $1::INTEGER`, a cast in VALUES) are a `syntax error` in most statements |
+| `add()` + `commit()` with the backend's id (`RETURNING`), `flush()`, update + delete in one unit of work, `rollback()` | `inspect().has_table(schema="pg.public")`: **`False` for every table**, no error — `checkfirst` decides wrongly. In a place (database `pg`) without a schema it answers right |
+| a transaction that reads two backends and writes one | `inspect().get_columns()` / `autoload_with` (`pg_attribute.atthasdef`), `get_pk_constraint()` (`conindid`), `get_schema_names()` (`like_escape`); `get_table_names()` answers the place's tables, none with `local` |
 | plain `CREATE` / `DROP TABLE` of a backend table through `autocommit` | `metadata.create_all()` of a backend table: `PRIMARY KEY`, `SERIAL` refused; through `engine` also refused for running in a transaction |
 
 - `ForeignKey` / `relationship()` across backends: the ORM's JOIN paths work; nothing enforces it.
@@ -123,7 +123,7 @@ class Invoice(models.Model):
 | Works | Does not |
 |-------|----------|
 | `get`, `filter` / slicing, `values().annotate()`, `select_related` across 3 backends, GROUP BY through relations | `migrate --database otterstax`: Django creates `django_migrations` on the target whatever the router says |
-| `create()` with the backend's `AutoField` id, `update()`, `delete()` | `inspectdb --database otterstax`: every table fails (`pg_constraint.conkey[1]`) |
+| `create()` with the backend's `AutoField` id, `update()`, `delete()` | `inspectdb --database otterstax`: every table fails (`ARRAY(SELECT ...) is supported only as a comparison operand`) |
 | `transaction.atomic(using="otterstax")`, rollback, nested savepoints, read MariaDB + write PostgreSQL in one `atomic()` | relations between a `default` model and an OtterStax model (two databases): query one side, then `filter(x__in=ids)` |
 | `introspection.table_names()`: the place's tables — none with `NAME = "local"`, the connection's with `NAME = "pg"` | writing two backends in one `atomic()` (§9) |
 
@@ -170,7 +170,7 @@ cd django_app
 ../.venv/bin/python manage.py otx_check                   # --trace prints tracebacks
 ```
 
-The 2026-11-27 run: SQLAlchemy 13 OK, 3 REFUSED, 3 FAIL (the three reflection calls); Django 14 OK,
+The 2026-12-22 run: SQLAlchemy 14 OK, 3 REFUSED, 2 FAIL (`has_table`, `get_columns`); Django 14 OK,
 1 REFUSED. The same on a freshly started server. A server image built before #58 (2026-11) fails
 every step: no three-part names, no `version()`.
 

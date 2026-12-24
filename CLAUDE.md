@@ -518,7 +518,7 @@ COPY (SELECT * FROM eg.regions) TO 's3://bucket/out/regions.csv' WITH (s3_alias 
 - Details: `otterbrix/CLAUDE.md` (translators), `otterbrix/parser/grammar_extention/CLAUDE.md`
   (grammar), `connectors/CLAUDE.md` (s3 / file).
 
-**Mixed integer JOIN keys.** Equal `INT` and `BIGINT` keys match on rc-9. Verified paths include
+**Mixed integer JOIN keys.** Equal `INT` and `BIGINT` keys match. Verified paths include
 local tables, MariaDB `INT` joined to local `BIGINT`, and Parquet-loaded `BIGINT` joined to either
 a local `INT` or a MariaDB `INT`.
 
@@ -541,7 +541,7 @@ language), with the framework code (Django, SQLAlchemy) and the runnable example
 - clients connect over the PostgreSQL wire, the database name is the session's place (`local`
   reaches every connection), and an ORM's schema slot takes `alias.namespace`
   (`catalog::split_dotted_names`);
-- the backends own their schemas: no reflection (pg_catalog lacks the columns ORMs read), a remote
+- the backends own their schemas: no column reflection (pg_catalog lacks columns ORMs read), a remote
   `CREATE TABLE` without keys / defaults / `serial` and only in autocommit, no generated ids in `local`
   tables — so a framework's own tables (migrations, auth) live in an ordinary database beside
   OtterStax;
@@ -611,7 +611,7 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   RETURNING: sent to PostgreSQL and MySQL — the backend answers what it has (MariaDB INSERT / DELETE
   … RETURNING, MariaDB 13's UPDATE … RETURNING too; MySQL's and an older MariaDB's UPDATE … RETURNING are the server's
   own refusal); ClickHouse refused.
-- otterbrix casts an UPDATE value to its column's type, and a literal is BIGINT / DOUBLE: `SET i = i + 1`
+- otterbrix casts an UPDATE value to its column's type, and a literal is BIGINT / DECIMAL (DOUBLE with an exponent): `SET i = i + 1`
   (INTEGER), `SET f = 2.5` (FLOAT) narrow, range-checked. MySQL / ClickHouse have no such CAST, so the
   backend's store does the check (otterbrix does not mark the assignment's cast): MySQL writes the value uncast, which only a
   session under `STRICT_TRANS_TABLES` / `STRICT_ALL_TABLES` refuses out of range (ER 1264) — a session
@@ -714,8 +714,8 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   and an ARRAY sub-query in the SELECT list are `unimplemented_yet` (`ARRAY(SELECT ...) is supported only
   as a comparison operand`), a bare `ARRAY(SELECT …)` predicate is `sql_parse_error`
   (`unsupported subquery expression in this context`), `x IN ARRAY(SELECT …)` without parentheses is a
-  grammar error (tag rc-9:
-  `components/sql/transformer/impl/transfrom_common.cpp:677-683`, 1248-1256, `components/sql/parser/gram.y:14264`, 15309-15317).
+  grammar error (tag rc-11:
+  `components/sql/transformer/impl/transfrom_common.cpp:680-686`, 1251-1259, `components/sql/parser/gram.y:14264`, 15309-15317).
   No test pins the refusals.
 
 **Upgrading a data directory**
@@ -765,8 +765,8 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
 
 ## Critical Dependency Versions (`conanfile.py`)
 
-- otterbrix `1.0.0b2-rc-9#ae7ef4361fbcfc73b8f91a5927c38078` from `conan.otterbrix.com` (source: the
-  GitHub tag `1.0.0b2-rc-9`). The remote
+- otterbrix `1.0.0b2-rc-11#a5bb319ee12678d4467db4e765c60032` from `conan.otterbrix.com` (source: the
+  GitHub tag `1.0.0b2-rc-11`). The remote
   holds only a Linux x86_64 gcc 13 Release static binary; OtterStax links it shared (`otterbrix/*:shared=True`,
   `conanfile.py`), so `conan install … --build missing` builds it from the remote recipe against the abseil / re2 /
   boost overrides of `conanfile.py` (its own pins, abseil 20260107.1 / re2 20240702, cannot be taken: that

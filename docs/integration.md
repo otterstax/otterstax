@@ -262,7 +262,7 @@ the stock adapter. Setup, what works and the limits: [dbt.md](dbt.md).
 
 | Works with the package | Refused by the engine |
 |---|---|
-| connect, relation cache, `view`, `table` (cross-backend joins), `incremental` append / delete+insert / merge, `dbt test`, `dbt seed`, `\|\|` / `concat` / `md5` | `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE`, `COMMENT ON` (the package works around them), a view body with a sub-query; `dbt docs generate` is not tested |
+| connect, relation cache, `view`, `table` (cross-backend joins), `incremental` append / delete+insert / merge, `dbt test`, `dbt seed`, `\|\|` / `concat` / `md5` | `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE`, `COMMENT ON` (the package works around them); `dbt docs generate` is not tested |
 
 `examples/integration/dbt/run_dbt_suite.sh` runs the example project against the quick-start stack
 (`dbt build` twice, the failing-test negative check, `--full-refresh`). The dbt + Cube proof of concept

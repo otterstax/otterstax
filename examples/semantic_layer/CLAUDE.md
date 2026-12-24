@@ -44,9 +44,8 @@ Agent over MCP (Claude Code):
 - **The late-event round runs after the incremental build and cleans up after itself:** `late` deletes earlier late
   rows synchronously (`mutations_sync = 2`) before it reads the last day, and the stack ends with them removed and
   `fct_daily_events` rebuilt. An incremental model cannot see a row deleted from a day it no longer reprocesses.
-- **Models use only what OtterStax runs:** no window functions beyond `row_number()` with plain keys, no
-  `now()` / `current_date`, no `date_spine` / `datediff`, no `round` (cast to `numeric(p, s)` instead), no view
-  body with a sub-query (make it a model). `docs/dbt.md`, "Limits".
+- **Models use only what OtterStax runs:** no window functions beyond `row_number()` with plain keys, and no
+  `date - date` as a number (so no `datediff` / `date_spine`). `docs/dbt.md`, "Limits".
 - **Money is exact:** MariaDB's `amount` is DOUBLE; `stg_orders` casts it to `numeric(12,2)`.
 - **One live cube on a backend table** (`events`) shows pushdown; the rest read the dbt marts in `local.dbt`.
 - **`examples/semantic_layer/up.sh` is re-runnable:** it resets `local.dbt` every run, and the loader skips the 20M-row reload when the
@@ -69,5 +68,5 @@ Agent over MCP (Claude Code):
 ## When the server changes
 
 A change to what a tool sees — SQL support, pushdown, catalog, types — re-runs `examples/semantic_layer/up.sh` (it ends with
-`examples/semantic_layer/check.sh`). When OtterStax gains a feature a model avoids today (e.g. `round`, time-bucket pushdown), update the
+`examples/semantic_layer/check.sh`). When OtterStax gains a feature a model avoids today (e.g. a window function or `CREATE TABLE AS`), update the
 model and the "Invariants" list here, `docs/dbt.md` and `docs/semantic_layer.md` in the same change.

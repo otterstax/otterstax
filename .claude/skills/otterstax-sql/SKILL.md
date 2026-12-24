@@ -266,7 +266,7 @@ Apply these to turn a `⚠️`/`❌` into a `✅`:
    semantics. An expression the dialect cannot express, such as a struct field
    access, can run over a scan when the engine supports that expression.
    String concatenation (`||`), `concat(...)` and `md5(...)` are pushed per dialect
-   (`concat` on ClickHouse is computed by the engine), so `dbt_utils` surrogate keys and
+   (`concat` on ClickHouse only over text arguments), so `dbt_utils` surrogate keys and
    snapshots can use them. A comparison over an aggregate in the SELECT list
    (`count(*) != 0 AS x`) is supported. Writes do not fall back (DML rows above).
 4. **Prefer `WHERE`-side struct access on remote columns**; for projecting remote

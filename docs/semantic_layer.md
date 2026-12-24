@@ -87,11 +87,10 @@ answers one aggregate statement returning the four channel groups, not the table
   (`percentile_cont(…) WITHIN GROUP (ORDER BY …)`, `sum(x ORDER BY y)`) are refused. A cumulative or
   percentile metric needs a backend view that computes it (query the view through OtterStax) or a
   window-free rewrite.
-- **Functions:** `round` / `ceil` / `floor`, `greatest` / `least`, `trim`, `to_char`, `stddev` / `variance`,
-  `string_agg`, `array_agg`, `bool_and` / `bool_or`, `now()` / `current_date`; `date - date` answers an
-  interval, not a number of days.
-- **Grouping:** `ROLLUP` / `CUBE` / `GROUPING SETS`, `WITH RECURSIVE`.
-- **Tables from queries:** `CREATE TABLE AS` (Cube pre-aggregations), a view body with a sub-query.
+- **Functions:** `greatest` / `least`. `date - date` answers an interval, not a number of days, and over a
+  backend table the statement fails (`the backend's type has no cast to the declared one`).
+- **Grouping:** `ROLLUP` / `CUBE` / `GROUPING SETS`.
+- **Tables from queries:** `CREATE TABLE AS` (Cube pre-aggregations).
 - **Keys:** primary / foreign keys of backend tables are not visible (`pg_constraint` is empty).
 - **Time buckets** (`date_trunc`, `::date`) are pushed for day / week / month / quarter / year / hour on a single
   backend table when the session's time zone is UTC. Outside UTC, only Cube's form, an explicit
@@ -110,5 +109,5 @@ answers one aggregate statement returning the four channel groups, not the table
 - **UTC.** Pushed expressions that depend on a time zone run on the backend in UTC; run tool sessions
   in UTC.
 - **A new data source** is a `config.yaml` edit and a restart; there is no runtime add/remove API.
-- **Not yet:** `EXPLAIN` with pushdown attribution, `statement_timeout` enforcement, pooler resets
+- **Not yet:** `statement_timeout` enforcement, pooler resets
   other than `RESET ALL` / `DEALLOCATE ALL`, row-level security, TLS, authentication.

@@ -7,11 +7,11 @@ version: 1.0.0
 # Cube over OtterStax
 
 `examples/semantic_layer/` is MariaDB, PostgreSQL and ClickHouse behind OtterStax, dbt marts in `local.dbt`, and Cube
-on top. Details: its `README.md` and `CLAUDE.md`.
+on top. Details: `examples/semantic_layer/README.md` and `examples/semantic_layer/CLAUDE.md`.
 
 ## Run it
 
-From the repository root. `up.sh` needs the image `otterstax:local` (build command in the example's README) and
+From the repository root. `examples/semantic_layer/up.sh` needs the image `otterstax:local` (build command in the example's README) and
 publishes ports 8817, 4000, 3310–3317 and 19094:
 
 ```bash
@@ -61,14 +61,14 @@ Member names: `curl -s http://localhost:4000/cubejs-api/v1/meta`. The Playground
    decimals: `{ name: average_order_value, type: number, sql: "1.0 * {revenue} / NULLIF({orders}, 0)" }`
 2. `docker compose -f examples/semantic_layer/compose.yml restart cube`
 3. Add a check to `examples/semantic_layer/dbt/check.py` that computes the same value on the backends, then run
-   `check.sh`. Every number the demo shows is checked; never loosen a comparison to make it pass. Add the member to
+   `examples/semantic_layer/check.sh`. Every number the demo shows is checked; never loosen a comparison to make it pass. Add the member to
    the table above.
 
 ## Problems
 
 | Symptom | Cause and fix |
 |---|---|
-| MCP `CONNECTION_CLOSED` | registered against a checkout without the script (`claude mcp get cube-otterstax` shows the path): `claude mcp remove cube-otterstax -s local`, add again from a checkout that has it, reconnect with `/mcp` |
-| tool call: connection refused | the stack is down: `up.sh` |
-| `up.sh`: `missing image otterstax:local` | build it (README, "Prerequisites") |
+| MCP `CONNECTION_CLOSED` | registered against a checkout without the script (`claude mcp get cube-otterstax` shows the path): `claude mcp remove cube-otterstax -s local`, add again from a checkout that has it, reconnect with the /mcp command |
+| tool call: connection refused | the stack is down: `examples/semantic_layer/up.sh` |
+| `examples/semantic_layer/up.sh`: `missing image otterstax:local` | build it (README, "Prerequisites") |
 | a backend column is missing in Cube | OtterStax reads the catalog at startup: restart `qs-otterstax` |

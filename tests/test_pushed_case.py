@@ -91,7 +91,7 @@ class PushedCaseTest:
         started = time.time() - 1
         got = self.rows(f"SELECT COUNT(*) FILTER (WHERE status = 'paid') FROM {REMOTE}")
         self.assert_equal(int(got[0][0]), sum(1 for r in ROWS if r[1] == "paid"))
-        # COUNT(…) FILTER lowers to COUNT(CASE WHEN …): a narrower needle than the previous test's SUM(CASE …),
+        # ClickHouse gets COUNT(…) FILTER as COUNT(CASE WHEN …): a narrower needle than the previous test's SUM(CASE …),
         # so its statement (within the same second) is not counted again.
         self.assert_equal(len(self.statements_since(started, "COUNT(CASE WHEN")), 1)
         print("  FILTER pushed as CASE ✓")

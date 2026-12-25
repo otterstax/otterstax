@@ -3441,7 +3441,7 @@ TEST_CASE("characterization: simple CASE arrives as equality conditions per dial
         resource);
 }
 
-TEST_CASE("characterization: an aggregate FILTER is written as CASE per dialect") {
+TEST_CASE("characterization: an aggregate FILTER is PostgreSQL's own clause, CASE elsewhere") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     auto* resource = &arena;
     GreenplumParser parser(resource);
@@ -3450,7 +3450,7 @@ TEST_CASE("characterization: an aggregate FILTER is written as CASE per dialect"
         parser,
         "SELECT COUNT(*) FILTER (WHERE price > 10) AS n FROM mysql.bill.schema.orders;",
         {sql_is("SELECT COUNT(CASE WHEN `price` > 10 THEN 1 END) AS `n` FROM `bill`.`orders`;"),
-         sql_is("SELECT COUNT(CASE WHEN \"price\" > 10 THEN 1 END) AS \"n\" FROM \"schema\".\"orders\";"),
+         sql_is("SELECT COUNT(*) FILTER (WHERE \"price\" > 10) AS \"n\" FROM \"schema\".\"orders\";"),
          sql_is("SELECT COUNT(CASE WHEN `price` > 10 THEN 1 END) AS `n` FROM `bill`.`orders`;")},
         resource);
 }

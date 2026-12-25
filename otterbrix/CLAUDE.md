@@ -85,8 +85,7 @@ there, is not checked).
 cast, and a comparison used as a value. There is no separate UPDATE-SET tree: an assignment IS its
 value expression, named by the column it assigns. What no dialect spells comes back as
 `unimplemented_yet`, a malformed plan as `invalid_parameter`, each message naming the clause.
-CASE (searched or simple — the transformer lowers a simple CASE to `operand = value` conditions —,
-and an aggregate's `FILTER (WHERE p)`, lowered to `CASE WHEN p THEN arg END`) is written as
+CASE (searched or simple — the transformer lowers a simple CASE to `operand = value` conditions) is written as
 `CASE WHEN … THEN … [ELSE …] END`; a condition or result the dialect cannot say refuses the whole
 CASE, so the block stays with otterbrix.
 Notable dialect points:

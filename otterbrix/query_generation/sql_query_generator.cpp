@@ -2336,7 +2336,7 @@ namespace {
 
     // CASE WHEN c1 THEN r1 [WHEN c2 THEN r2 …] [ELSE d] END, from the transformer's params
     // [c1, r1, c2, r2, …, d?] (odd count: an ELSE). Every CASE arrives searched: a simple CASE is lowered
-    // to `operand = value` conditions and an aggregate's FILTER (WHERE p) to CASE WHEN p THEN arg END.
+    // to `operand = value` conditions (an aggregate's FILTER is not a CASE here: write_filtered_call).
     // Every dialect spells it the same; a condition or result the dialect cannot say refuses the whole
     // CASE, so the block stays with otterbrix.
     void write_case(std::stringstream& stream, const std::pmr::vector<param_storage>& params, gen_ctx_t& ctx) {

@@ -696,9 +696,9 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
 **Results and semantics**
 
 - The engine's one window function is `row_number() OVER (PARTITION BY … ORDER BY …)` with plain column keys;
-  every other `OVER`, a `WINDOW` clause and ordered aggregates (`WITHIN GROUP`, an aggregate's `ORDER BY`)
-  are refused at transform time, and none is pushed down. A cumulative / percentile metric needs a backend
-  view or a window-free rewrite (`docs/semantic_layer.md`).
+  every other `OVER`, a `WINDOW` clause and `WITHIN GROUP` are refused, and no window is pushed down. A
+  cumulative / percentile metric needs a backend view or a window-free rewrite (`docs/semantic_layer.md`).
+  An aggregate's `ORDER BY` runs, one ordering per `SELECT`.
 - Backend dates and times are the engine's temporal types: MySQL DATE / DATETIME / TIMESTAMP / TIME as DATE /
   TIMESTAMP / TIMESTAMPTZ / TIME, PostgreSQL's as themselves (TIMETZ, INTERVAL too), ClickHouse Date / Date32 as
   DATE and DateTime / DateTime64 as TIMESTAMPTZ (Time stays text). Every agent session reads them in one form —

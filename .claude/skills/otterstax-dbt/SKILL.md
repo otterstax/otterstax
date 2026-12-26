@@ -52,7 +52,8 @@ OTTERSTAX_IMAGE=otterstax:local docker compose -f examples/quick_start/compose.y
 |---|---|
 | `ALTER TABLE ... RENAME TO ..__dbt_backup is not implemented` | overrides file missing (step 3) |
 | `window function OVER is not supported yet` | only `row_number()` with plain column keys runs, not next to `SELECT *` or `GROUP BY`; aggregate and join, or use a backend view |
-| `aggregate ORDER BY / WITHIN GROUP is not supported yet` | no ordered aggregates |
+| `WITHIN GROUP is not supported yet` | no `percentile_cont`; use a backend view |
+| `aggregates with different ORDER BY in one SELECT` | one aggregate `ORDER BY` per `SELECT`; split into CTEs and join |
 | `unrecognized function 'greatest'` (or `least`) | write a `CASE` |
 | `the backend's type has no cast to the declared one` | `date - date` over a backend table (also through a CTE or a view); use the days expression below. `datediff` and `date_spine` do not work |
 
@@ -64,7 +65,8 @@ cast((extract(epoch from date '2026-12-31') - extract(epoch from min(created_at)
 
 `extract(day from (a - b))` is not a substitute: it fails over a PostgreSQL table.
 
-A ratio of money and a count is cut to the money's decimals (280.74 for 280.74062): write `1.0 * sum(revenue) / sum(orders)`.
+A ratio of money and a count is cut to the money's decimals (280.74 for 280.74062): write `1e0 * sum(revenue) / sum(orders)`
+(`1.0` is a DECIMAL and keeps only one digit more).
 
 Also refused: `CREATE TABLE AS`, `MERGE`, `TRUNCATE`, `COMMENT ON`, `ROLLUP` / `CUBE`. `on_schema_change` must stay `ignore`: after
 adding a column, run `--full-refresh`. Snapshots, `dbt docs generate` and unit tests are not tested.

@@ -106,7 +106,7 @@ class PushedCaseTest:
     def test_decimal_float_case_is_one_statement(self):
         """Decimal and Float branches are written with the common type the validator gives them (no NO_COMMON_TYPE)."""
         started = time.time() - 1
-        got = self.rows(f"SELECT SUM(CASE WHEN status = 'paid' THEN price ELSE 0.0 END) FROM {REMOTE}")
+        got = self.rows(f"SELECT SUM(CASE WHEN status = 'paid' THEN price ELSE 0e0 END) FROM {REMOTE}")
         paid = sum(price for _, status, _, _, price in ROWS if status == "paid")
         self.assert_equal(round(float(got[0][0]), 2), round(paid, 2))
         # The common type the validator gives the branches: the push writes CAST(price AS Nullable(Float64)).

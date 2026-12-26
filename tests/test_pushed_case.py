@@ -10,6 +10,7 @@ Results equal the same metric computed by the engine (a CASE the dialect cannot 
 import argparse
 import sys
 import time
+import uuid
 
 import clickhouse_driver
 import psycopg2
@@ -18,7 +19,8 @@ import config
 
 CLICKHOUSE = dict(host=config.CH_DOCKER_HOST, port=config.CH_PORT, user="chuser", password="chpassword",
                   database=config.CH_DATABASE)
-TABLE = "pc_orders"
+# A name of this run's own: the query log still holds an earlier run's statements.
+TABLE = f"pc_orders_{uuid.uuid4().hex[:8]}"
 REMOTE = f"{config.CH_ALIAS}.{config.CH_DATABASE}.{TABLE}"
 ROWS = [(i, "paid" if i % 3 else "refunded", i % 7, float(i % 97), round((i % 97) / 100.0, 2))
         for i in range(1, 1001)]
@@ -40,12 +42,14 @@ class PushedCaseTest:
             return [tuple(r) for r in cur.fetchall()]
 
     def statements_since(self, started, needle):
-        """The ClickHouse statements since `started` whose text holds `needle`: (query, result_rows)."""
+        """This table's ClickHouse statements since `started` whose text holds `needle`: (query, result_rows).
+        The log is the whole server's: without the table name an earlier test's CASE is counted too."""
         self.ch.execute("SYSTEM FLUSH LOGS")
         return self.ch.execute(
             "SELECT query, result_rows FROM system.query_log WHERE type = 'QueryFinish' "
-            "AND event_time >= toDateTime(%(t)s) AND query ILIKE %(n)s AND query NOT ILIKE '%%system.query_log%%'",
-            {"t": int(started), "n": f"%{needle}%"})
+            "AND event_time >= toDateTime(%(t)s) AND query ILIKE %(n)s AND query LIKE %(table)s "
+            "AND query NOT ILIKE '%%system.query_log%%'",
+            {"t": int(started), "n": f"%{needle}%", "table": f"%`{TABLE}`%"})
 
     def setup(self):
         self.ch = clickhouse_driver.Client(**CLICKHOUSE)

@@ -84,9 +84,9 @@ federated query.
 
 - **Engine statements not available:** `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE` and
   `COMMENT ON`. The package works around the first four.
-- **Not available in models:** window functions other than `row_number()` with plain column keys, ordered
-  aggregates (`percentile_cont … WITHIN GROUP`), `ROLLUP` / `CUBE`, `greatest` / `least`, and `date - date`
-  as an integer (dbt's `datediff`, and `date_spine`, which uses it): it answers an interval, and over a
+- **Not available in models:** window functions other than `row_number()` with plain column keys,
+  `percentile_cont … WITHIN GROUP`, two different aggregate `ORDER BY`s in one `SELECT`, `ROLLUP` / `CUBE`,
+  `greatest` / `least`, and `date - date` as an integer (dbt's `datediff`, and `date_spine`, which uses it): it answers an interval, and over a
   backend table it fails.
 - **Not tested:** snapshots, `dbt docs generate`, `persist_docs`, unit tests, microbatch, MetricFlow.
 - `on_schema_change` must be `ignore` (the default); a new column needs `--full-refresh`.

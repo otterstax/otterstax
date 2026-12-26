@@ -63,8 +63,8 @@ Verified live on the quick-start stack: `dbt build` 15/15, twice from a clean sc
 - `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE` and `COMMENT ON` are refused by the engine; the
   package works around the first four.
 - `||`, `concat` and `md5` work (surrogate keys). Not available in models: window functions other than
-  `row_number()` with plain column keys, ordered aggregates, `ROLLUP` / `CUBE`, `greatest` / `least`, and
-  `date - date` as an integer (dbt's `datediff` / `date_spine`).
+  `row_number()` with plain column keys, `percentile_cont … WITHIN GROUP`, two different aggregate `ORDER BY`s
+  in one `SELECT`, `ROLLUP` / `CUBE`, `greatest` / `least`, and `date - date` as an integer (dbt's `datediff` / `date_spine`).
 - Not tested: snapshots, `dbt docs generate` (it needs `pg_description` and a cross-database catalog),
   `persist_docs`, unit tests, microbatch.
 - Use `table` / `view` / `incremental` and `dbt test`; do not enable `persist_docs`.

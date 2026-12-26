@@ -83,10 +83,11 @@ answers one aggregate statement returning the four channel groups, not the table
 
 - **Window functions.** `row_number() OVER (PARTITION BY … ORDER BY …)` runs in OtterStax with plain column
   keys; it is refused next to `SELECT *`, an aggregate, a computed key, a frame clause or `FILTER`. Every other
-  window function (`rank()`, `sum(x) OVER (…)`), a `WINDOW` clause, and ordered aggregates
-  (`percentile_cont(…) WITHIN GROUP (ORDER BY …)`, `sum(x ORDER BY y)`) are refused. A cumulative or
-  percentile metric needs a backend view that computes it (query the view through OtterStax) or a
-  window-free rewrite.
+  window function (`rank()`, `sum(x) OVER (…)`) and a `WINDOW` clause are refused. A cumulative metric
+  needs a backend view that computes it (query the view through OtterStax) or a window-free rewrite.
+- **Ordered aggregates.** `percentile_cont(…) WITHIN GROUP (ORDER BY …)` is refused: a percentile metric needs
+  a backend view. An `ORDER BY` inside an aggregate (`string_agg(x, ',' ORDER BY y)`) runs, with one ordering
+  per `SELECT`; `array_agg(x ORDER BY y)` over a PostgreSQL table fails.
 - **Functions:** `greatest` / `least`. `date - date` answers an interval, not a number of days, and over a
   backend table the statement fails (`the backend's type has no cast to the declared one`).
 - **Grouping:** `ROLLUP` / `CUBE` / `GROUPING SETS`.

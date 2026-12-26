@@ -57,8 +57,8 @@ Member names: `curl -s http://localhost:4000/cubejs-api/v1/meta`. The Playground
 ## Add a cube or measure
 
 1. Edit `examples/semantic_layer/cube/model/cubes/semantic_layer.yml`. A ratio of two measures is a `number`
-   measure, not `avg` (which would average the mart's rows), and needs `1.0 *` or OtterStax cuts it to the money's
-   decimals: `{ name: average_order_value, type: number, sql: "1.0 * {revenue} / NULLIF({orders}, 0)" }`
+   measure, not `avg` (which would average the mart's rows), and needs `1e0 *` or OtterStax cuts it to the money's
+   decimals (`1.0` is a DECIMAL and is not enough): `{ name: average_order_value, type: number, sql: "1e0 * {revenue} / NULLIF({orders}, 0)" }`
 2. `docker compose -f examples/semantic_layer/compose.yml restart cube`
 3. Add a check to `examples/semantic_layer/dbt/check.py` that computes the same value on the backends, then run
    `examples/semantic_layer/check.sh`. Every number the demo shows is checked; never loosen a comparison to make it pass. Add the member to

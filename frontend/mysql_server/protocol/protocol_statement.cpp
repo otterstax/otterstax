@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cctype>
 #include <charconv>
 #include <limits>
 
@@ -311,6 +312,112 @@ namespace frontend::mysql {
                    name == "character_set_results";
         }
 
+        // Variables drivers set at connect that the server answers for itself (system_variable). A value
+        // that states what the server already does is accepted and never reaches the engine (which has
+        // none of them); any other is refused, naming what the server does.
+        bool is_tolerated_variable(std::string_view name) {
+            return name == "sql_mode" || name == "sql_auto_is_null" ||
+                   name == "foreign_key_checks" || name == "unique_checks" || name == "net_read_timeout" ||
+                   name == "net_write_timeout" || name == "innodb_lock_wait_timeout";
+        }
+
+        // The sql_mode words the server honours as they are. Each is here because a server behaviour makes it
+        // true; a mode that cannot be justified that way is refused (an allowlist, so a new MySQL mode cannot
+        // silently be accepted):
+        // - STRICT_TRANS_TABLES / STRICT_ALL_TABLES: the engine refuses a value it cannot store
+        //   (strict_store writes, root CLAUDE.md "Sessions and drivers").
+        // - TRADITIONAL: MySQL's alias for the strict set (STRICT_TRANS_TABLES, STRICT_ALL_TABLES and the
+        //   no-zero-date / division-by-zero modes below).
+        // - NO_ENGINE_SUBSTITUTION: every table is the engine's; no storage engine is chosen or substituted.
+        // - NO_ZERO_DATE / NO_ZERO_IN_DATE: the agent sessions refuse a zero date (root CLAUDE.md, "Results and
+        //   semantics").
+        // - ERROR_FOR_DIVISION_BY_ZERO: MySQL's strict handling already refuses the statements the engine
+        //   cannot store; division by zero stays the backend's own documented semantics.
+        // - ONLY_FULL_GROUP_BY: the engine refuses a select-list item that is neither grouped nor aggregated.
+        std::optional<protocol_refusal_t> sql_mode_refusal(const std::string& written) {
+            constexpr std::array<std::string_view, 8> allowed{"STRICT_TRANS_TABLES",
+                                                              "STRICT_ALL_TABLES",
+                                                              "TRADITIONAL",
+                                                              "NO_ENGINE_SUBSTITUTION",
+                                                              "NO_ZERO_DATE",
+                                                              "NO_ZERO_IN_DATE",
+                                                              "ERROR_FOR_DIVISION_BY_ZERO",
+                                                              "ONLY_FULL_GROUP_BY"};
+            bool strict = false;
+            std::string mode;
+            for (std::size_t at = 0; at <= written.size(); ++at) {
+                if (at < written.size() && written[at] != ',') {
+                    if (written[at] != ' ') {
+                        mode += static_cast<char>(std::toupper(static_cast<unsigned char>(written[at])));
+                    }
+                    continue;
+                }
+                if (mode == "STRICT_TRANS_TABLES" || mode == "STRICT_ALL_TABLES" || mode == "TRADITIONAL") {
+                    strict = true;
+                }
+                if (std::find(allowed.begin(), allowed.end(), mode) == allowed.end() && !mode.empty()) {
+                    return protocol_refusal_t{mysql_error::ER_NOT_SUPPORTED_YET,
+                                              "SET sql_mode: " + mode +
+                                                  " is not supported (the server reads MySQL's default lexical "
+                                                  "rules and runs STRICT_TRANS_TABLES)"};
+                }
+                mode.clear();
+            }
+            if (!strict) {
+                return protocol_refusal_t{mysql_error::ER_NOT_SUPPORTED_YET,
+                                          "SET sql_mode = '" + written +
+                                              "': the server runs STRICT_TRANS_TABLES (a value it cannot store is "
+                                              "refused); keep STRICT_TRANS_TABLES or STRICT_ALL_TABLES"};
+            }
+            return std::nullopt;
+        }
+
+        // std::nullopt when `setting` (a tolerated variable) states what the server does; otherwise its
+        // refusal.
+        std::optional<protocol_refusal_t> tolerated_variable_refusal(const setting_t& setting) {
+            if (!setting.value) {
+                return std::nullopt; // DEFAULT: the server's own value
+            }
+            if (setting.name == "sql_mode") {
+                return sql_mode_refusal(*setting.value);
+            }
+            const std::string value = to_lower(*setting.value);
+            const auto refuse = [&](std::string_view does) {
+                return protocol_refusal_t{mysql_error::ER_NOT_SUPPORTED_YET,
+                                          "SET " + setting.name + " = " + *setting.value + ": " + std::string{does}};
+            };
+            if (setting.name == "sql_auto_is_null") {
+                if (value == "0" || value == "off" || value == "false") {
+                    return std::nullopt;
+                }
+                return refuse("the server has no sql_auto_is_null");
+            }
+            if (setting.name == "foreign_key_checks" || setting.name == "unique_checks") {
+                if (value == "1" || value == "on" || value == "true") {
+                    return std::nullopt;
+                }
+                return refuse("the engine always checks its constraints");
+            }
+            // A timeout is accepted only at the value the server reports: it applies no timeout, and a
+            // different number would be a setting it does not honour.
+            if (setting.name == "net_read_timeout" || setting.name == "net_write_timeout" ||
+                setting.name == "innodb_lock_wait_timeout") {
+                const std::string_view server_value = setting.name == "net_read_timeout"   ? "30"
+                                                      : setting.name == "net_write_timeout" ? "60"
+                                                                                            : "50";
+                if (value == server_value) {
+                    return std::nullopt;
+                }
+                if (!value.empty() && value.find_first_not_of("0123456789") != std::string::npos) {
+                    return protocol_refusal_t{mysql_error::ER_WRONG_TYPE_FOR_VAR,
+                                              "Incorrect argument type to variable '" + setting.name + "'"};
+                }
+                return refuse("the server applies no such timeout; its value is " + std::string{server_value});
+            }
+            return protocol_refusal_t{mysql_error::ER_WRONG_TYPE_FOR_VAR,
+                                      "Incorrect argument type to variable '" + setting.name + "'"};
+        }
+
         // GLOBAL / PERSIST / PERSIST_ONLY, RESET PERSIST: a setting of the whole
         // server, which a client does not change (the engine's ALTER SYSTEM
         // would reach every other client's sessions, across restarts). The
@@ -354,6 +461,45 @@ namespace frontend::mysql {
                     return std::nullopt;
                 }
                 return set_variables_t{{}, charset_refusal("character set", *charset, std::nullopt)};
+            }
+            // SET [SESSION | LOCAL] TRANSACTION ISOLATION LEVEL <level>: the engine reads a repeatable-read
+            // snapshot; a level at or below it is accepted and dropped (a stronger one would be a lie), SERIALIZABLE
+            // is refused.
+            {
+                const auto mark = c.mark();
+                std::string_view scope;
+                if (c.peek_word("session") || c.peek_word("local")) {
+                    scope = c.peek()->value;
+                    c.word(scope);
+                }
+                if (scope.empty() || scope == "session") {
+                    if (c.word("transaction") && c.word("isolation") && c.word("level")) {
+                        std::string level;
+                        if (c.word("read")) {
+                            if (c.word("uncommitted")) {
+                                level = "READ UNCOMMITTED";
+                            } else if (c.word("committed")) {
+                                level = "READ COMMITTED";
+                            }
+                        } else if (c.word("repeatable")) {
+                            if (c.word("read")) {
+                                level = "REPEATABLE READ";
+                            }
+                        } else if (c.word("serializable")) {
+                            level = "SERIALIZABLE";
+                        }
+                        if (!level.empty() && c.at_statement_end()) {
+                            if (level == "SERIALIZABLE") {
+                                return set_variables_t{{},
+                                                       protocol_refusal_t{mysql_error::ER_NOT_SUPPORTED_YET,
+                                                                          "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE: the "
+                                                                          "server gives REPEATABLE READ"}};
+                            }
+                            return set_variables_t{};
+                        }
+                    }
+                }
+                c.rewind(mark);
             }
             // The assignments.
             constexpr std::array<std::string_view, 5> scopes{"global", "session", "local", "persist", "persist_only"};
@@ -420,6 +566,29 @@ namespace frontend::mysql {
                 // engine takes a SET value as a string constant only.
                 std::optional<std::string> literal;
                 bool is_default = false;
+                // sql_mode = CONCAT(@@sql_mode, '<literal>'[, …]): the server's mode plus the literals, evaluated
+                // here (the engine has no CONCAT), then checked by the allowlist like any written mode.
+                if (name->value == "sql_mode" && value.size() >= 7 && value[0]->kind == token_kind::word &&
+                    value[0]->value == "concat" && value[1]->kind == token_kind::punct && value[1]->value == "(" &&
+                    value[2]->kind == token_kind::at_at && value[3]->kind == token_kind::word &&
+                    value[3]->value == "sql_mode" && value[4]->kind == token_kind::punct && value[4]->value == "," &&
+                    value.back()->kind == token_kind::punct && value.back()->value == ")") {
+                    std::string mode{"STRICT_TRANS_TABLES"};
+                    bool ok = true;
+                    for (std::size_t at = 5; at + 1 < value.size(); ++at) {
+                        if (value[at]->kind == token_kind::punct && value[at]->value == ",") {
+                            continue;
+                        }
+                        if (value[at]->kind != token_kind::string) {
+                            ok = false;
+                            break;
+                        }
+                        mode += value[at]->value;
+                    }
+                    if (ok) {
+                        literal = std::move(mode);
+                    }
+                }
                 if (value.size() == 1 && value[0]->kind == token_kind::word) {
                     is_default = value[0]->value == "default";
                     literal = value[0]->value;
@@ -454,6 +623,41 @@ namespace frontend::mysql {
                 }
             }
             std::erase_if(set.settings, [](const setting_t& setting) { return is_charset_variable(setting.name); });
+            // SQL_SELECT_LIMIT is the connection's cap on a top-level SELECT result: the frontend's. The last
+            // assignment wins; DEFAULT / the maximum is no cap.
+            for (const auto& setting : set.settings) {
+                if (setting.name != "sql_select_limit") {
+                    continue;
+                }
+                if (!setting.value) {
+                    set.sql_select_limit = std::optional<uint64_t>{};
+                    continue;
+                }
+                const std::string& text = *setting.value;
+                const auto digits = std::string_view{text};
+                if (digits.empty() || digits.find_first_not_of("0123456789") != std::string_view::npos) {
+                    if (!set.refusal) {
+                        set.refusal = protocol_refusal_t{mysql_error::ER_WRONG_TYPE_FOR_VAR,
+                                                         "Incorrect argument type to variable 'sql_select_limit'"};
+                    }
+                    continue;
+                }
+                const auto first_digit = digits.find_first_not_of('0');
+                if (first_digit == std::string_view::npos) {
+                    set.sql_select_limit = std::optional<uint64_t>{uint64_t{0}};
+                    continue;
+                }
+                const auto significant = digits.substr(first_digit);
+                uint64_t value = 0;
+                const auto [end, ec] =
+                    std::from_chars(significant.data(), significant.data() + significant.size(), value);
+                if (ec != std::errc{} || end != significant.data() + significant.size()) {
+                    set.sql_select_limit = std::optional<uint64_t>{}; // above UINT64_MAX: no cap
+                } else {
+                    set.sql_select_limit = std::optional<uint64_t>{value};
+                }
+            }
+            std::erase_if(set.settings, [](const setting_t& setting) { return setting.name == "sql_select_limit"; });
             // wait_timeout is the connection's idle timeout: the frontend's. The last assignment wins.
             for (const auto& setting : set.settings) {
                 if (setting.name != "wait_timeout") {
@@ -482,6 +686,14 @@ namespace frontend::mysql {
                 }
                 set.wait_timeout = seconds;
             }
+            // Driver housekeeping the server answers for itself (is_tolerated_variable): checked here, never
+            // the engine's. A value that is not what the server does refuses the whole statement.
+            for (const auto& setting : set.settings) {
+                if (!set.refusal && is_tolerated_variable(setting.name)) {
+                    set.refusal = tolerated_variable_refusal(setting);
+                }
+            }
+            std::erase_if(set.settings, [](const setting_t& setting) { return is_tolerated_variable(setting.name); });
             std::erase_if(set.settings, [](const setting_t& setting) { return setting.name == "wait_timeout"; });
             return set;
         }
@@ -715,9 +927,23 @@ namespace frontend::mysql {
             if (name == "max_allowed_packet") {
                 return int64_t{MAX_ALLOWED_PACKET};
             }
-            // The server applies no write timeout; MySQL's default is reported.
+            // The server applies no network or lock timeout; MySQL's defaults are reported.
             if (name == "net_write_timeout") {
                 return int64_t{60};
+            }
+            if (name == "net_read_timeout") {
+                return int64_t{30};
+            }
+            if (name == "innodb_lock_wait_timeout") {
+                return int64_t{50};
+            }
+            // The engine always checks its constraints.
+            if (name == "foreign_key_checks" || name == "unique_checks") {
+                return int64_t{1};
+            }
+            if (name == "sql_select_limit") {
+                return context.sql_select_limit ? std::to_string(*context.sql_select_limit)
+                                                : std::string{"18446744073709551615"};
             }
             if (name == "performance_schema") {
                 return int64_t{0};
@@ -762,7 +988,7 @@ namespace frontend::mysql {
         }
 
         // Every variable system_variable answers, by name: SHOW VARIABLES.
-        constexpr std::array<std::string_view, 33> variable_names{"auto_increment_increment",
+        constexpr std::array<std::string_view, 38> variable_names{"auto_increment_increment",
                                                                   "auto_increment_offset",
                                                                   "autocommit",
                                                                   "character_set_client",
@@ -776,21 +1002,26 @@ namespace frontend::mysql {
                                                                   "collation_server",
                                                                   "default_storage_engine",
                                                                   "default_tmp_storage_engine",
+                                                                  "foreign_key_checks",
+                                                                  "innodb_lock_wait_timeout",
                                                                   "init_connect",
                                                                   "interactive_timeout",
                                                                   "license",
                                                                   "lower_case_table_names",
                                                                   "max_allowed_packet",
+                                                                  "net_read_timeout",
                                                                   "net_write_timeout",
                                                                   "performance_schema",
                                                                   "sql_auto_is_null",
                                                                   "sql_mode",
+                                                                  "sql_select_limit",
                                                                   "system_time_zone",
                                                                   "time_zone",
                                                                   "transaction_isolation",
                                                                   "transaction_read_only",
                                                                   "tx_isolation",
                                                                   "tx_read_only",
+                                                                  "unique_checks",
                                                                   "version",
                                                                   "version_comment",
                                                                   "wait_timeout",

@@ -95,6 +95,17 @@ namespace sql_gen {
 // the contract) answers a discovery of the backend, the session's registration of a table a
 // statement missed.
 namespace otterstax::federation {
+    // UTC-equivalence for the pushdown's zone checks: the session zone has offset
+    // zero at both 2025 solstices. A zone with a different historical offset but
+    // the same 2025 offsets is accepted (there is no zone-name accessor yet).
+    inline bool session_is_utc(const components::execution_context_t& ctx) {
+        using namespace core::date;
+        const auto offset = [&](int64_t days) {
+            return ctx.session_tz.offset_at(timestamptz_t{microseconds{days * 86400LL * 1000000LL}}).count();
+        };
+        return offset(9486) == 0 && offset(9303) == 0; // 2025-12-21 and 2025-06-21
+    }
+
     using components::catalog::oid_t;
 
     // A connection of config.yaml as the actor serves it.
@@ -580,12 +591,14 @@ namespace otterstax::federation {
                     std::unique_ptr<components::logical_plan::detached_block_t> block,
                     const components::vector::storage_parameters& parameters,
                     std::vector<whole_read_t>* whole_reads);
-        // The statement of a take with `parameters` (placeholders: every parameter `?`); `needs`
-        // (optional): what it asks of the session that runs it.
+        // The statement of a take with `parameters` (placeholders: every parameter `?`) for a session
+        // whose zone is UTC or not (session_is_utc); `needs` (optional): what it asks of the session
+        // that runs it.
         core::result_wrapper_t<std::string> take_sql(const take_t& take,
                                                      const components::vector::storage_parameters* parameters,
                                                      bool placeholders,
                                                      bool returning,
+                                                     bool session_utc,
                                                      sql_gen::statement_needs_t* needs = nullptr) const;
 
         std::pmr::memory_resource* resource_;

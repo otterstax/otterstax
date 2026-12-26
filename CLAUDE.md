@@ -107,6 +107,7 @@ aliases:
 | template | `config.yaml` (repo root) | copy / mount / `--config` |
 | demo | `examples/demo/config.yaml` | mounted by `examples/demo/compose.yml`; `examples/demo/config_local.yaml` is the local server's (`examples/demo/up.sh --local`) |
 | quick start | `examples/quick_start/config.yaml` | mounted by `examples/quick_start/compose.yml` |
+| semantic layer PoC (dbt + Cube) | the quick start's (`examples/quick_start/config.yaml`) | `examples/semantic_layer/up.sh` starts the quick start, then `examples/semantic_layer/compose.yml` |
 | integration tests | `tests/scripts/config.yaml` | baked by `Dockerfile.test` |
 | root manual stack | `scripts/database/config.yaml` | mounted by `compose.yml` |
 | benchmarks | `benchmark/config.yaml` | mounted by `benchmark/compose_benchmark.yml` |
@@ -552,6 +553,12 @@ A change to what a client driver sees — the wire frontends, pg_catalog and the
 resolution, transactions, generated ids, types — re-runs the example and updates both documents
 (`examples/integration/CLAUDE.md`, "When the server changes").
 
+Semantic layers: `docs/semantic_layer.md` (what Cube, dbt and BI tools get, what is refused) and `docs/dbt.md`
+(stock `dbt-postgres` + the `dbt_otterstax` package, `examples/integration/dbt/CLAUDE.md`). The dbt + Cube proof
+of concept — three backends → dbt models in `local` → Cube → REST / an agent over MCP, checked against the
+backends — is `examples/semantic_layer/` (`examples/semantic_layer/CLAUDE.md`); it runs on an
+image built from the repository, `otterstax:local` by default.
+
 ## Directory Map
 
 | Directory | CMake target | Role |
@@ -572,7 +579,7 @@ resolution, transactions, generated ids, types — re-runs the example and updat
 | `cmake/` | — | conan hooks |
 | `scripts/` | — | repository scripts: `scripts/format.sh` (the formatter, over `scripts/tools/code-fromat.py`), the root manual stack's `scripts/database/config.yaml` and `scripts/database/healthcheck.sh`, and `scripts/tools/doc_refs_check.py`, which checks that every path the documentation quotes is a tracked file or directory (CI runs `python3 scripts/tools/doc_refs_check.py .` from the repo root; exit 1 on an unresolved one) |
 | `tests/` | the 12 binaries above | Catch2 suites + the python integration suite and PySpark client matrix. `tests/CLAUDE.md` |
-| `benchmark/`, `examples/` | — | benchmark harness (`benchmark/CLAUDE.md`), demo and quick start stacks, `examples/integration/` (framework integration code and the runnable Django / SQLAlchemy example, `examples/integration/CLAUDE.md`) |
+| `benchmark/`, `examples/` | — | benchmark harness (`benchmark/CLAUDE.md`), demo and quick start stacks, `examples/integration/` (framework integration code and the runnable Django / SQLAlchemy example, `examples/integration/CLAUDE.md`; the dbt package, `examples/integration/dbt/CLAUDE.md`), `examples/semantic_layer/` (the dbt + Cube proof of concept, `examples/semantic_layer/CLAUDE.md`) |
 
 **Backend vs connection.** In OtterStax's code `connection_*` is a configured entry of
 `connections:` (an alias), and `backend_*` is the physical target and its pool. otterbrix's
@@ -623,7 +630,8 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   (`f = f + 1` is `unimplemented_yet`). A fraction into an integer column stays `unimplemented_yet`
   on both (MySQL rounds a DECIMAL half away from zero, the engine to even).
 - An INSERT names only the columns the client wrote (`INSERT INTO t (id) …` is `INSERT … ("id") VALUES …`
-  on the backend): an omitted column takes the backend's DEFAULT / serial / AUTO_INCREMENT. An INSERT … SELECT
+  on the backend): an omitted column takes the backend's DEFAULT / serial / AUTO_INCREMENT. An INSERT whose
+  every value is DEFAULT names the first column (PostgreSQL / MySQL; ClickHouse refuses it). An INSERT … SELECT
   of one backend is not pushed down (its rows pass through the engine).
 - Remote DDL (`CREATE / DROP / ALTER TABLE uid.ns.t`) runs only in autocommit (otterbrix refuses it
   inside a block, `unimplemented_yet`): otterbrix's storage contract has no DDL inside a transaction. MySQL / ClickHouse DDL commits on the
@@ -687,6 +695,10 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
 
 **Results and semantics**
 
+- The engine's one window function is `row_number() OVER (PARTITION BY … ORDER BY …)` with plain column keys;
+  every other `OVER`, a `WINDOW` clause and `WITHIN GROUP` are refused, and no window is pushed down. A
+  cumulative / percentile metric needs a backend view or a window-free rewrite (`docs/semantic_layer.md`).
+  An aggregate's `ORDER BY` runs, one ordering per `SELECT`.
 - Backend dates and times are the engine's temporal types: MySQL DATE / DATETIME / TIMESTAMP / TIME as DATE /
   TIMESTAMP / TIMESTAMPTZ / TIME, PostgreSQL's as themselves (TIMETZ, INTERVAL too), ClickHouse Date / Date32 as
   DATE and DateTime / DateTime64 as TIMESTAMPTZ (Time stays text). Every agent session reads them in one form —
@@ -727,8 +739,10 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
 
 **Sessions and drivers**
 
-- MySQL `SET` of an unsupported engine setting is refused (`1149`), for example Connector/J's
-  `SQL_SELECT_LIMIT` or Rails' `sql_mode`. The PostgreSQL frontend answers `SHOW` for its client
+- MySQL `SET` of an unsupported engine setting is refused (`1149`), for example a variable no driver
+  sends at connect; driver housekeeping (`sql_mode`, `SQL_SELECT_LIMIT`, isolation levels) is the
+  frontend's (`frontend/CLAUDE.md`), including Rails' `SET @@SESSION.sql_mode = CONCAT(@@sql_mode,
+  ',STRICT_ALL_TABLES')`, evaluated in the frontend. The PostgreSQL frontend answers `SHOW` for its client
   parameters, fixed protocol parameters and server facts, including `SHOW DateStyle` and
   `SHOW server_version`. It passes other `SHOW` requests to the engine, which
   answers `SHOW TimeZone`, `SHOW search_path` and `SHOW autocommit`.

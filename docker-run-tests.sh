@@ -258,6 +258,11 @@ fi
 if [ "${ENABLE_ASAN:-OFF}" = "ON" ]; then
     export ENABLE_ASAN ASAN_DEPS=true
 fi
+# TSAN_DEPS=true rebuilds the atomics-using packages (otterbrix, actor-zeta, librdkafka, gRPC, abseil,
+# protobuf, re2) with -fsanitize=thread; like ASAN_DEPS it always goes with its variant.
+if [ "${ENABLE_TSAN:-OFF}" = "ON" ]; then
+    export ENABLE_TSAN TSAN_DEPS=true
+fi
 
 # CI path: the Spark client matrix image (Dockerfile.spark-test) is pre-built
 # by the workflow and its tag passed in SPARK_CLIENT_IMAGE.
@@ -265,6 +270,17 @@ SPARK_CLIENT_BUILD="test-spark-client"
 if [ -n "${SPARK_CLIENT_IMAGE}" ]; then
     echo "ℹ️  SPARK_CLIENT_IMAGE=${SPARK_CLIENT_IMAGE} set; skipping test-spark-client build"
     SPARK_CLIENT_BUILD=""
+fi
+
+# A sanitizer run needs its own instrumented dependency image: a caller's DEPS_IMAGE that is not of that
+# variant would silently build the test image over uninstrumented dependencies.
+if [ "${ENABLE_ASAN:-OFF}" = "ON" ] && [ -n "${DEPS_IMAGE:-}" ] && [[ "${DEPS_IMAGE}" != *-asan* ]]; then
+    echo "❌ ENABLE_ASAN=ON but DEPS_IMAGE=${DEPS_IMAGE} is not an ASAN dependency image (-asan)" >&2
+    exit 1
+fi
+if [ "${ENABLE_TSAN:-OFF}" = "ON" ] && [ -n "${DEPS_IMAGE:-}" ] && [[ "${DEPS_IMAGE}" != *-tsan* ]]; then
+    echo "❌ ENABLE_TSAN=ON but DEPS_IMAGE=${DEPS_IMAGE} is not a TSAN dependency image (-tsan)" >&2
+    exit 1
 fi
 
 if [ -n "${IMAGE_TAG}" ]; then
@@ -277,7 +293,9 @@ else
     # or built here once when the registry has none for this platform.
     _deps_variant=release
     [ "${ENABLE_ASAN:-OFF}" = "ON" ] && _deps_variant=asan
-    DEPS_IMAGE="$("$SCRIPT_DIR/scripts/deps-image.sh" "$_deps_variant")"
+    [ "${ENABLE_TSAN:-OFF}" = "ON" ] && _deps_variant=tsan
+    # A caller's DEPS_IMAGE wins (an experimental deps image, e.g. a local otterbrix package baked in).
+    DEPS_IMAGE="${DEPS_IMAGE:-$("$SCRIPT_DIR/scripts/deps-image.sh" "$_deps_variant")}"
     export DEPS_IMAGE
     echo "ℹ️  Dependency image: ${DEPS_IMAGE}"
     compose build test-client test-otterstax rustfs-init $SPARK_CLIENT_BUILD
@@ -527,6 +545,7 @@ if $TRACY_SEP; then
         "FlightSQL Client (GetTables, BEGIN refused):test_flightsql_client_tables_and_transactions.py"
         "Remote DML (pushed whole or refused, backend transactions):test_remote_row_dml.py"
         "Pushed JOINs (ClickHouse Bool, shared names, DISTINCT ON):test_pushed_joins.py"
+        "Pushed CASE (filtered metrics):test_pushed_case.py"
         "Cross-backend Queries (MySQL wire):test_cross_backend_queries_mysql.py"
         "Cross-backend Queries (PostgreSQL wire):test_cross_backend_queries_pg.py"
         "Concurrency:test_concurrency.py"
@@ -547,6 +566,10 @@ if $TRACY_SEP; then
         "Kafka Continuous STREAM (PostgreSQL wire):test_kafka_stream.py"
         "Kafka STREAM Exactly-Once (PostgreSQL wire):test_kafka_exactly_once.py"
         "Kafka STREAM Write / INSERT VALUES (PostgreSQL wire):test_kafka_stream_write.py"
+        "Semantic-layer connect (PostgreSQL wire):test_semantic_layer_connect.py"
+        "information_schema (both wires):test_information_schema.py"
+        "dbt SQL shapes (pinned):test_dbt_sql_shapes.py"
+        "Metabase catalog replay:test_metabase_replay.py"
     )
 
     SEP_PASSED=0

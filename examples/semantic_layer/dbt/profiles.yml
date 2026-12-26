@@ -1,0 +1,12 @@
+semantic_layer:
+  target: otx
+  outputs:
+    otx:
+      type: postgres
+      host: qs-otterstax
+      port: 8817
+      user: sl
+      password: sl
+      dbname: local
+      schema: dbt
+      threads: 1

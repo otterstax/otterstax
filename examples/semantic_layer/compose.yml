@@ -1,0 +1,122 @@
+name: semantic_layer
+
+# The three backends and OtterStax are the quick-start stack; up.sh brings that
+# stack up first and this file adds Cube, the dbt runner and the ClickHouse
+# event loader on the same network.
+networks:
+  quickstart:
+    external: true
+    name: quick_start_quickstart_net
+
+services:
+  cube:
+    image: cubejs/cube:v1.3.0
+    container_name: sl-cube
+    environment:
+      CUBEJS_DB_TYPE: postgres
+      CUBEJS_DB_HOST: qs-otterstax
+      CUBEJS_DB_PORT: "8817"
+      CUBEJS_DB_NAME: local
+      CUBEJS_DB_USER: sl
+      CUBEJS_DB_PASS: sl
+      CUBEJS_DEV_MODE: "true"
+      CUBEJS_API_SECRET: sl-secret
+      TZ: UTC
+    volumes:
+      - ./cube/model:/cube/conf/model:ro
+    ports:
+      - "4000:4000"
+    networks: [quickstart]
+
+  seed:
+    image: mariadb:latest
+    container_name: sl-seed
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mariadb --host qs-mariadb --user demo --password=demo ops -e "
+          ALTER TABLE orders DROP COLUMN IF EXISTS created_at;
+          DROP TABLE IF EXISTS sl_orders;
+          CREATE TABLE sl_orders (
+            order_id VARCHAR(8) NOT NULL PRIMARY KEY,
+            customer_id VARCHAR(8) NOT NULL,
+            product_id VARCHAR(8) NOT NULL,
+            amount DOUBLE NOT NULL,
+            status VARCHAR(16) NOT NULL,
+            created_at DATETIME NOT NULL
+          );
+          INSERT INTO sl_orders (order_id, customer_id, product_id, amount, status, created_at)
+          SELECT order_id, customer_id, product_id, amount, status,
+            TIMESTAMP('2026-01-01 00:00:00') +
+              INTERVAL (CAST(SUBSTRING(order_id, 2) AS UNSIGNED) % 180) DAY
+          FROM orders;"
+    networks: [quickstart]
+
+  loader:
+    image: clickhouse/clickhouse-server:23.8
+    container_name: sl-loader
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        ch() { clickhouse-client --host qs-clickhouse --user demo --password demo --query "$$1"; }
+        have="$$(ch "SELECT count() FROM analytics.events" 2>/dev/null || true)"
+        page="$$(ch "SELECT count() FROM system.columns WHERE database='analytics' AND table='events' AND name='page'" 2>/dev/null || true)"
+        if [ -n "$$have" ] && [ "$$have" -ge 20000000 ] && [ "$$page" = "1" ]; then
+          echo "analytics.events already holds 20M rows; skipping reload"
+          exit 0
+        fi
+        clickhouse-client --multiquery --host qs-clickhouse --user demo --password demo --query "
+          DROP TABLE IF EXISTS analytics.events;
+          CREATE TABLE analytics.events (
+            event_ts DateTime,
+            customer_id String,
+            channel LowCardinality(String),
+            page LowCardinality(String),
+            value UInt32
+          ) ENGINE = MergeTree ORDER BY event_ts;
+          INSERT INTO analytics.events
+          SELECT
+            toDateTime('2026-01-01 00:00:00') + (number % (90 * 86400)),
+            concat('C', leftPad(toString(number % 5000), 5, '0')),
+            ['web', 'mobile', 'email', 'social'][(number % 4) + 1],
+            ['/home', '/search', '/product', '/cart'][(number % 4) + 1],
+            toUInt32(number % 100)
+          FROM numbers(20000000);"
+    networks: [quickstart]
+
+  late:
+    image: clickhouse/clickhouse-server:23.8
+    container_name: sl-late
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        # LATE_ACTION=insert (default): remove earlier late rows, then add one event on the
+        # last loaded day and one on the next day. LATE_ACTION=clean: only remove them.
+        # The delete is synchronous, so the days below are read from the loaded data alone.
+        ch() { clickhouse-client --host qs-clickhouse --user demo --password demo --mutations_sync 2 --query "$$1"; }
+        ch "ALTER TABLE analytics.events DELETE WHERE customer_id = 'LATE-CHECK'"
+        left="$$(ch "SELECT count() FROM analytics.events WHERE customer_id = 'LATE-CHECK'")"
+        [ "$$left" = "0" ] || { echo "late rows still present: $$left" >&2; exit 1; }
+        if [ "$${LATE_ACTION:-insert}" = "clean" ]; then
+          echo "late rows removed"
+          exit 0
+        fi
+        last="$$(ch "SELECT max(toDate(event_ts, 'UTC')) FROM analytics.events")"
+        next="$$(ch "SELECT max(toDate(event_ts, 'UTC')) + 1 FROM analytics.events")"
+        ch "INSERT INTO analytics.events VALUES (toDateTime('$$last 12:00:00', 'UTC'), 'LATE-CHECK', 'web', '/late', 1), (toDateTime('$$next 12:00:00', 'UTC'), 'LATE-CHECK', 'web', '/late', 2)"
+        echo "late rows added on $$last and $$next"
+    networks: [quickstart]
+
+  dbt:
+    build:
+      context: .
+      dockerfile: Dockerfile.dbt
+    container_name: sl-dbt
+    working_dir: /dbt
+    volumes:
+      - ./dbt:/dbt
+      - ../integration/dbt/dbt_otterstax:/dbt_otterstax:ro
+      - ./data:/data:ro
+    environment:
+      DBT_PROFILES_DIR: /dbt
+    networks: [quickstart]

@@ -25,6 +25,7 @@
 #include <components/sql/parser/parser.h>
 #include <components/sql/transformer/utils.hpp>
 #include <components/types/types.hpp>
+#include <array>
 #include <iostream>
 #include <optional>
 
@@ -41,6 +42,9 @@ namespace frontend::postgres {
                             connection_close_sink& close_sink,
                             size_t slot,
                             connection_timeouts_t timeouts);
+
+        // A text that holds no statement (PostgreSQL's empty query: no token, or only `;`).
+        static bool is_empty_statement(std::string_view sql);
 
         // idle_session_timeout's current value (0: none).
         std::chrono::milliseconds idle_timeout() const override;
@@ -61,6 +65,9 @@ namespace frontend::postgres {
             // it (its text, its described schema) for every execution until the
             // statement is closed.
             otterstax::session::statement_id_t stmt_session;
+            // A text that holds no statement (empty, blanks, comments only, `;`): PostgreSQL's
+            // EmptyQueryResponse, never the engine's parse.
+            bool empty_statement{false};
             // Prepared again under a fresh id by a portal whose statement is
             // gone (portal_entry).
             std::pmr::string sql;
@@ -82,7 +89,7 @@ namespace frontend::postgres {
             // DEALLOCATE, a protocol SET or a SHOW of a client parameter: kept
             // by the frontend alone.
             bool frontend_only() const noexcept {
-                return deallocate.has_value() || protocol_setting.has_value() || show.has_value();
+                return empty_statement || deallocate.has_value() || protocol_setting.has_value() || show.has_value();
             }
         };
 
@@ -221,6 +228,8 @@ namespace frontend::postgres {
         // (client_setting_t): a value extra_float_digits does not take is 22023
         // (inside a block it fails it). False after the error.
         [[nodiscard]] bool set_client_parameter(const protocol_setting_t& setting);
+        // A SET / RESET of a tolerated parameter; false after its refusal (22023) was sent.
+        [[nodiscard]] bool set_tolerated_parameter(const protocol_setting_t& setting);
         // ReadyForQuery with the block's status, behind a ParameterStatus for
         // every reported parameter (application_name, client_encoding,
         // TimeZone, search_path) whose value is not the one last reported —
@@ -376,6 +385,9 @@ namespace frontend::postgres {
         client_setting_t<int> extra_float_digits_{default_extra_float_digits, default_extra_float_digits};
         // idle_session_timeout in ms: the server's idle timeout (default_idle_timeout()) to begin with, 0 never.
         client_setting_t<std::int64_t> idle_session_timeout_{};
+        // The tolerated parameters, by index in tolerated_parameters(), kept as the client parameters
+        // are; their `reset` is the table's value or the StartupMessage's (apply_startup_settings).
+        std::array<client_setting_t<std::string>, tolerated_parameter_count> tolerated_{};
         // The engine settings PostgreSQL reports, followed as the engine keeps
         // them (follow_parameters): `reset` the engine's default
         // (read_default_settings), the startup's SET its session value.

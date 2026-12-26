@@ -174,6 +174,13 @@ The 2026-12-22 run: SQLAlchemy 14 OK, 3 REFUSED, 2 FAIL (`has_table`, `get_colum
 1 REFUSED. The same on a freshly started server. A server image built before #58 (2026-11) fails
 every step: no three-part names, no `version()`.
 
+## dbt — `examples/integration/dbt/`
+
+The `dbt_otterstax` package (stock `dbt-postgres` on OtterStax), its example project and the live suite
+`examples/integration/dbt/run_dbt_suite.sh`. Details, the reason for each override and the invariants:
+`examples/integration/dbt/CLAUDE.md`; user guide: `docs/dbt.md`. The dbt + Cube proof of concept built on it:
+`examples/semantic_layer/CLAUDE.md`.
+
 ## Invariants — keep them when editing
 
 - **The quick start's seed tables stay read-only.** An example writes only its own tables

@@ -96,6 +96,34 @@ namespace frontend::postgres {
     // that holds it whole ("8h", "90s", "1500ms").
     [[nodiscard]] std::string show_milliseconds(std::int64_t ms);
 
+    // A written int GUC of unit ms named `name`, read as parse_idle_session_timeout reads idle_session_timeout
+    // (the same units, range and words, the name in its refusal).
+    [[nodiscard]] std::variant<std::int64_t, std::string> parse_milliseconds_parameter(std::string_view name,
+                                                                                       std::string_view written);
+
+    // Parameters PostgreSQL has and OtterStax accepts without acting on them — drivers and poolers set
+    // them at connect (node-postgres sends statement_timeout in its StartupMessage, PgJDBC in `options`):
+    // kept per connection as the client parameters are (SET / RESET / SHOW, a block, a savepoint, the
+    // StartupMessage), never sent to the engine and never reported. A `milliseconds` one is read as an int
+    // GUC of unit ms and shown in its largest whole unit; any other is kept as written. statement_timeout
+    // is kept, not enforced: no statement is cancelled by it.
+    struct tolerated_parameter_t {
+        std::string_view name;
+        std::string_view reset_value; // PostgreSQL 18's default, as its SHOW writes it
+        bool milliseconds;
+    };
+    inline constexpr std::size_t tolerated_parameter_count = 3;
+    // The one table; a parameter is named by its index in it.
+    [[nodiscard]] std::span<const tolerated_parameter_t> tolerated_parameters() noexcept;
+    // The index of the tolerated parameter named `name` (any case).
+    [[nodiscard]] std::optional<std::size_t> find_tolerated_parameter(std::string_view name) noexcept;
+    // What SHOW answers for `written` (`ok`), or the refusal's message (22023) in PostgreSQL's words.
+    struct tolerated_value_t {
+        bool ok;
+        std::string text;
+    };
+    [[nodiscard]] tolerated_value_t tolerated_value(const tolerated_parameter_t& parameter, std::string_view written);
+
     // A written client_encoding as PostgreSQL's check_client_encoding keeps it
     // when it names UTF8 or SQL_ASCII (pg_valid_client_encoding's spellings:
     // clean_encoding_name drops case and every non-alphanumeric character):
@@ -207,6 +235,8 @@ namespace frontend::postgres {
     struct protocol_setting_t {
         const protocol_parameter_t* parameter{nullptr};
         std::optional<client_parameter_t> client;
+        // A tolerated parameter (its index in tolerated_parameters()).
+        std::optional<std::size_t> tolerated;
         std::optional<std::string> value;
         // The name as the parser read it (unquoted: lower case), for the
         // refusals' words.
@@ -252,6 +282,7 @@ namespace frontend::postgres {
         std::string_view name;
         std::optional<client_parameter_t> client;
         std::string_view value; // when not a client parameter
+        std::optional<std::size_t> tolerated; // a tolerated parameter: the connection's value
     };
     // SHOW <name> of a parameter the frontend answers, read off the raw parse
     // tree (a VariableShowStmt, one statement). Only a text whose first keyword

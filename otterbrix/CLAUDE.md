@@ -81,10 +81,13 @@ there, is not checked).
 
 **Expressions.** One pair of recursive writers covers every clause: `write_operand` for a
 `param_storage` operand (key / bound parameter / nested expression) and `write_expr` dispatching on
-`expression_i::group()` — scalar (arithmetic, unary minus, bitwise, coalesce), aggregate, function,
+`expression_i::group()` — scalar (arithmetic, unary minus, bitwise, coalesce, CASE), aggregate, function,
 cast, and a comparison used as a value. There is no separate UPDATE-SET tree: an assignment IS its
 value expression, named by the column it assigns. What no dialect spells comes back as
 `unimplemented_yet`, a malformed plan as `invalid_parameter`, each message naming the clause.
+CASE (searched or simple — the transformer lowers a simple CASE to `operand = value` conditions) is written as
+`CASE WHEN … THEN … [ELSE …] END`; a condition or result the dialect cannot say refuses the whole
+CASE, so the block stays with otterbrix.
 Notable dialect points:
 
 - the SELECT list is read off `node_group_t` (the transformer moves every projected expression
@@ -118,6 +121,7 @@ Notable dialect points:
   (NULL handling, half-away-from-zero decimal rounding, sample vs population variance, case-sensitive
   ClickHouse names, int4 bounds on PostgreSQL, non-`TIMESTAMP_TZ` operands on PostgreSQL `date_part` /
   `to_char` / `date_bin` source & origin): e.g. MySQL `concat` → `CONCAT_WS('', ...)`,
+  ClickHouse `concat` over text → `concat(ifNull(toString(a), ''), ...)`,
   `variance`/`stddev` → `VAR_SAMP`/`STDDEV_SAMP`, `trunc(x)` → `TRUNCATE(x, 0)`,
   `is_distinct_from` → `NOT (a <=> b)`; ClickHouse `md5` → `lower(hex(MD5(x)))`, `bit_length` →
   `(length(x) * 8)`, `array_prepend(e, a)` → `arrayPushFront(a, e)`, `boolean_test` → `IS NULL` /

@@ -217,11 +217,26 @@ model to one of them; relations stay within one side, and an application joins a
 | SQLAlchemy's psycopg 3 dialect | connects, most statements fail; use psycopg2 |
 | TLS | not supported |
 | `COPY … FROM STDIN` | not supported; use `INSERT` batches |
-| `DISCARD ALL` (pgbouncer's default reset) | refused; set `server_reset_query = 'RESET ALL; DEALLOCATE ALL'` |
+| `DISCARD ALL` (pgbouncer's default reset) | refused; set `server_reset_query = RESET ALL` or `DEALLOCATE ALL` — one statement (note below) |
 | `SHOW <setting>` other than client parameters | refused |
 | `SET GLOBAL`, `ALTER SYSTEM`, `ALTER ROLE … SET` | refused |
 | Query cancel | answers, but the statement runs to its end |
 | MySQL wire: generated id of a non-MySQL table | 0 |
+
+**Note — a pooler's reset query must be one statement.** OtterStax takes one statement per Query message and
+refuses a text holding two (`0A000` `multiple statements in one query are not supported`). pgbouncer sends
+`server_reset_query` as a single Query, so the combined `RESET ALL; DEALLOCATE ALL` an earlier version of this
+guide suggested is refused whole. Pick the one statement your pool needs:
+
+- `server_reset_query = RESET ALL` — client parameters (`application_name`, `client_encoding`, …) go back to the
+  connection's startup values; engine settings (`TimeZone`, `search_path`) go back to the **engine's** default, not
+  the startup's. `search_path` — the session's place, which the startup `database` set — becomes empty, so a short
+  name (`t`, `s.t`) fails until the client sets a place again; a full name (`alias.ns.t`, `local.ns.t`) is
+  unaffected. Prepared statements stay. Use it when clients change settings and write full names.
+- `server_reset_query = DEALLOCATE ALL` — drops the prepared statements; every setting, the place included, stays.
+  Use it when clients prepare statements and rely on the place.
+
+In pgbouncer's transaction pooling the reset query runs only with `server_reset_query_always = 1`.
 
 ## 13. Troubleshooting
 
@@ -238,8 +253,23 @@ model to one of them; relations stay within one side, and an application joins a
 | `transaction already wrote to connection …` | two backends written in one transaction | one backend per transaction |
 | `connection "<alias>" is unreachable` | backend down; retried after 10 s | check the backend |
 
-## 14. Examples
+## 14. dbt
 
-[`examples/integration/`](../examples/integration/CLAUDE.md): Django and SQLAlchemy code following
-this guide, and `examples/integration/python_orm/`, a runnable SQLAlchemy script and Django app over the quick start's
-four backends that reports each step `OK`, `FAIL` or `REFUSED`.
+A dbt project connects over the PostgreSQL wire with `dbname: local`; a source's `database` is a
+connection alias and its `schema` a namespace. Stock dbt-postgres fails before the first model
+(`pg_tables`, `CREATE TABLE AS`, `ALTER … RENAME`, `TRUNCATE`), so use the `dbt_otterstax` package with
+the stock adapter. Setup, what works and the limits: [dbt.md](dbt.md).
+
+| Works with the package | Refused by the engine |
+|---|---|
+| connect, relation cache, `view`, `table` (cross-backend joins), `incremental` append / delete+insert / merge, `dbt test`, `dbt seed`, `\|\|` / `concat` / `md5` | `CREATE TABLE AS`, `ALTER … RENAME`, `MERGE`, `TRUNCATE`, `COMMENT ON` (the package works around them); `dbt docs generate` is not tested |
+
+`examples/integration/dbt/run_dbt_suite.sh` runs the example project against the quick-start stack
+(`dbt build` twice, the failing-test negative check, `--full-refresh`). The dbt + Cube proof of concept
+is `examples/semantic_layer/` ([semantic_layer.md](semantic_layer.md)).
+
+## 15. Examples
+
+[`examples/integration/`](../examples/integration/CLAUDE.md): Django, SQLAlchemy and dbt code
+following this guide, and `examples/integration/python_orm/`, a runnable SQLAlchemy script and Django
+app over the quick start's four backends that reports each step `OK`, `FAIL` or `REFUSED`.

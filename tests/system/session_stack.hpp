@@ -4,7 +4,7 @@
 // The test stack, built from the modules the server is built from, in the
 // server's order:
 //
-//   runtime_t → remote_backends_t (opened: connections of the test's
+//   runtime_t → backend_manager_t (opened: connections of the test's
 //   `connections:`, discovered) → engine_t (a real engine in a temp dir, opened
 //   with the connection actors' addresses) → the s3 connector, file manager, S3
 //   orchestrator and Kafka manager (s3 aliases registered, the remote tables
@@ -22,8 +22,7 @@
 
 #pragma once
 
-#include "backends/backends.hpp"
-#include "backends/remote_backends.hpp"
+#include "backends/backend_manager.hpp"
 #include "config/connections/connection_config.hpp"
 #include "connectors/file/manager.hpp"
 #include "connectors/s3/manager.hpp"
@@ -128,7 +127,7 @@ namespace otterstax::test {
 
     // A runtime, the remote backends and the engine on it, over `data_dir`, in
     // the server's order (the connection actor is spawned before the engine opens
-    // with its address for every connection, remote_backends_t::primitives()). `fresh` wipes the
+    // with its address for every connection, backend_manager_t::primitives()). `fresh` wipes the
     // directory first and removes it once the engine is gone (its final
     // CHECKPOINT writes there); a restart test opens a second one over the same
     // directory after destroying the first, with `fresh` off.
@@ -144,8 +143,8 @@ namespace otterstax::test {
             std::filesystem::create_directories(data_dir_);
             initialize_all_loggers(data_dir_);
             runtime_ = std::make_unique<runtime::runtime_t>(test_runtime_config());
-            remote_ = std::make_unique<backends::remote_backends_t>(runtime_->resource(),
-                                                                    backends::remote_backends_options_t{
+            remote_ = std::make_unique<backends::backend_manager_t>(runtime_->resource(),
+                                                                    backends::backend_manager_options_t{
                                                                         .connectors = remote.connectors,
                                                                         .runtime = runtime_.get(),
                                                                     });
@@ -182,7 +181,7 @@ namespace otterstax::test {
         const std::string& data_dir() const noexcept { return data_dir_; }
         runtime::runtime_t& runtime() { return *runtime_; }
         runtime::engine_t& engine() { return *engine_; }
-        backends::remote_backends_t& remote() { return *remote_; }
+        backends::backend_manager_t& remote() { return *remote_; }
         actor_zeta::address_t dispatcher() const { return engine_->dispatcher_address(); }
         std::pmr::memory_resource* resource() const { return engine_->resource(); }
         // The engine session of the test's own direct statements.
@@ -216,7 +215,7 @@ namespace otterstax::test {
         components::session::session_id_t session_;
         bool remove_on_exit_;
         std::unique_ptr<runtime::runtime_t> runtime_;
-        std::unique_ptr<backends::remote_backends_t> remote_;
+        std::unique_ptr<backends::backend_manager_t> remote_;
         std::unique_ptr<runtime::engine_t> engine_;
     };
 
@@ -340,7 +339,7 @@ namespace otterstax::test {
         actor_zeta::address_t file_address() const { return file_->address(); }
         actor_zeta::address_t kafka_address() const { return kafka_->address(); }
         const otterstax::kafka::kafka_object_names_t& kafka_objects() const { return kafka_->object_names(); }
-        backends::remote_backends_t& remote() { return engine_->remote(); }
+        backends::backend_manager_t& remote() { return engine_->remote(); }
         otterstax::session::session_factory_t& sessions() { return *sessions_; }
 
     private:

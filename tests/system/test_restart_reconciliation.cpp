@@ -37,6 +37,7 @@
 #include <utility>
 #include <vector>
 
+using components::vector::data_chunk_t;
 using otterstax::test::run_session_sql_payload;
 using otterstax::test::session_stack;
 

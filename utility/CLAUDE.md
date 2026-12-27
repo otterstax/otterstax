@@ -39,8 +39,8 @@ ran (io_context torn down or never run) — so `future.get()` never throws
 `broken_promise`. The try/catch around the `co_await` in
 `detail::marshal_outcome` is the driver boundary: an exception raised on the io
 thread becomes an `io_error` value there. `spawn_marshaled`'s first argument
-is whatever `co_spawn` takes — an execution context or an executor: the backend
-agent passes its own `io_context` (`otterbrix/federation/backend_agent.cpp`), the
+is whatever `co_spawn` takes — an execution context or an executor: each backend
+session passes its own `io_context` (`backends/mysql/session.cpp`, `backends/postgresql/session.cpp`, `backends/clickhouse/session.cpp`), the
 MySQL connector's `connectWithTimeout` its connection's strand executor, so the
 coroutine and every completion handler the awaited `async_connect` derives from it
 (the `cancel_after` deadline timer's included) run serialized on that strand.
@@ -69,7 +69,7 @@ in that coroutine's frame.
 `core::result_wrapper_t<uint16_t>`; digits only, 1..65535, otherwise
 `invalid_parameter`. Used by the config reader
 (`config/connections/connection_config_reader.cpp`) and by
-`remote_backends_t::open` when it builds the connectors' params.
+`backend_manager_t::open` when it builds the connectors' params.
 
 ### `utility/session.hpp`
 

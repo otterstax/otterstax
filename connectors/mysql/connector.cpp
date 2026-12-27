@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <tuple>
 
 namespace bm = boost::mysql;
 namespace asio = boost::asio;
@@ -288,6 +289,269 @@ namespace mysql {
 
     bool Connector::isClosed() const noexcept { return status_ == Status::Closed; }
     std::string Connector::alias() const noexcept { return alias_; }
+
+    asio::awaitable<core::error_t>
+    Connector::streamQuery(std::string_view query, bool in_transaction, stream_callbacks_t callbacks) {
+        auto outcome = co_await asio::co_spawn(strand_,
+                                               streamOnStrand_(std::string{query}, in_transaction, callbacks),
+                                               asio::use_awaitable);
+        co_return std::move(*outcome);
+    }
+
+    asio::awaitable<std::optional<core::error_t>>
+    Connector::streamOnStrand_(std::string query, bool in_transaction, stream_callbacks_t callbacks) {
+        last_timed_out_ = false;
+        if (status_ != Status::Connected) {
+            std::string err = "[Stream query] Connector with alias: " + alias_ + " is not connected";
+            log_->error(err);
+            co_return connection_error(err);
+        }
+        const bool bounded = statement_timeout_.count() > 0;
+        const auto deadline = std::chrono::steady_clock::now() + statement_timeout_;
+        auto remaining = [&]() -> std::chrono::milliseconds {
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            return left.count() > 0 ? left : std::chrono::milliseconds{0};
+        };
+        auto handle_timeout = [&]() -> core::error_t {
+            last_timed_out_ = true;
+            cancel_on_server_best_effort();
+            reset_connection_on_strand();
+            std::string err = "[Stream query] Alias: " + alias_ + " statement timed out after " +
+                              std::to_string(statement_timeout_.count()) + " ms";
+            log_->error(err);
+            return connection_error(err);
+        };
+        auto cancellable = [this](boost::system::error_code& ec) {
+            return asio::bind_cancellation_slot(cancel_->signal.slot(),
+                                                asio::redirect_error(asio::use_awaitable, ec));
+        };
+        auto check_op = [&](const boost::system::error_code& ec,
+                            const bm::diagnostics& diag) -> std::optional<core::error_t> {
+            if (cancel_->requested.load(std::memory_order_acquire)) {
+                reset_connection_on_strand();
+                return cancelled_error();
+            }
+            if (!ec) {
+                return std::nullopt;
+            }
+            if (bounded && (ec == asio::error::operation_aborted || remaining().count() == 0)) {
+                return handle_timeout();
+            }
+            auto err = query_error(ec, diag, query);
+            if (err.type == core::error_code_t::io_error) {
+                reset_connection_on_strand();
+            }
+            return err;
+        };
+        auto abort_for_force_reset = [&](core::error_t err) -> core::error_t {
+            last_timed_out_ = true;
+            cancel_on_server_best_effort();
+            reset_connection_on_strand();
+            return err;
+        };
+
+        if (cancel_->requested.load(std::memory_order_acquire)) {
+            co_return cancelled_error();
+        }
+        log_->debug("Alias: {} stream query: {}", alias_, query);
+
+        boost::system::error_code ec;
+        bm::diagnostics diag;
+        bm::statement statement;
+        if (bounded) {
+            const auto left = remaining();
+            if (left.count() == 0) {
+                co_return handle_timeout();
+            }
+            statement = co_await conn_.async_prepare_statement(query, diag, asio::cancel_after(left, cancellable(ec)));
+        } else {
+            statement = co_await conn_.async_prepare_statement(query, diag, cancellable(ec));
+        }
+        if (auto failed = check_op(ec, diag)) {
+            co_return std::move(*failed);
+        }
+
+        bm::execution_state exec_state;
+        // Close prepared statement on a complete Connected connection; otherwise reset so no statement leaks.
+        auto close_or_reset_stmt = [&]() -> asio::awaitable<void> {
+            if (status_ != Status::Connected) {
+                co_return;
+            }
+            if (!exec_state.complete() || cancel_->requested.load(std::memory_order_acquire)) {
+                reset_connection_on_strand();
+                co_return;
+            }
+            boost::system::error_code close_ec;
+            bm::diagnostics close_diag;
+            if (bounded) {
+                const auto left = remaining();
+                if (left.count() == 0) {
+                    reset_connection_on_strand();
+                    co_return;
+                }
+                co_await conn_.async_close_statement(statement,
+                                                     close_diag,
+                                                     asio::cancel_after(left, cancellable(close_ec)));
+            } else {
+                co_await conn_.async_close_statement(statement, close_diag, cancellable(close_ec));
+            }
+            if (close_ec || cancel_->requested.load(std::memory_order_acquire)) {
+                reset_connection_on_strand();
+            }
+        };
+
+        if (bounded) {
+            const auto left = remaining();
+            if (left.count() == 0) {
+                co_return handle_timeout();
+            }
+            co_await conn_.async_start_execution(statement.bind(),
+                                                 exec_state,
+                                                 diag,
+                                                 asio::cancel_after(left, cancellable(ec)));
+        } else {
+            co_await conn_.async_start_execution(statement.bind(), exec_state, diag, cancellable(ec));
+        }
+        if (auto failed = check_op(ec, diag)) {
+            co_await close_or_reset_stmt();
+            co_return std::move(*failed);
+        }
+
+        bool draining = false;
+        core::error_t handler_err = core::error_t::no_error();
+
+        auto meta_verdict = callbacks.on_meta(exec_state.meta());
+        if (meta_verdict.force_reset) {
+            co_return abort_for_force_reset(std::move(meta_verdict.error));
+        }
+        if (meta_verdict.error.contains_error()) {
+            handler_err = std::move(meta_verdict.error);
+            if (!in_transaction) {
+                co_await close_or_reset_stmt();
+                co_return handler_err;
+            }
+            draining = true;
+        } else if (callbacks.is_cancelled()) {
+            if (!in_transaction) {
+                reset_connection_on_strand();
+                co_return core::error_t::no_error();
+            }
+            draining = true;
+        }
+
+        while (exec_state.should_read_rows()) {
+            if (cancel_->requested.load(std::memory_order_acquire)) {
+                reset_connection_on_strand();
+                co_return cancelled_error();
+            }
+            if (!draining && callbacks.is_cancelled()) {
+                if (!in_transaction) {
+                    reset_connection_on_strand();
+                    co_return core::error_t::no_error();
+                }
+                draining = true;
+            }
+            bm::rows_view batch;
+            if (bounded) {
+                const auto left = remaining();
+                if (left.count() == 0) {
+                    co_return handle_timeout();
+                }
+                batch =
+                    co_await conn_.async_read_some_rows(exec_state, diag, asio::cancel_after(left, cancellable(ec)));
+            } else {
+                batch = co_await conn_.async_read_some_rows(exec_state, diag, cancellable(ec));
+            }
+            if (auto failed = check_op(ec, diag)) {
+                co_await close_or_reset_stmt();
+                co_return std::move(*failed);
+            }
+            if (!draining && !batch.empty()) {
+                auto row_verdict = callbacks.on_rows(batch);
+                if (row_verdict.force_reset) {
+                    co_return abort_for_force_reset(std::move(row_verdict.error));
+                }
+                if (callbacks.is_cancelled()) {
+                    if (!in_transaction) {
+                        reset_connection_on_strand();
+                        co_return core::error_t::no_error();
+                    }
+                    draining = true;
+                } else if (row_verdict.error.contains_error()) {
+                    handler_err = std::move(row_verdict.error);
+                    if (!in_transaction) {
+                        reset_connection_on_strand();
+                        co_return handler_err;
+                    }
+                    draining = true;
+                }
+            }
+        }
+
+        if (!in_transaction && !exec_state.complete() && callbacks.is_cancelled()) {
+            reset_connection_on_strand();
+            co_return core::error_t::no_error();
+        }
+        // Drain any remaining resultsets so the connection remains usable for the next statement.
+        while (exec_state.should_read_head()) {
+            if (bounded) {
+                const auto left = remaining();
+                if (left.count() == 0) {
+                    co_return handle_timeout();
+                }
+                co_await conn_.async_read_resultset_head(exec_state, diag, asio::cancel_after(left, cancellable(ec)));
+            } else {
+                co_await conn_.async_read_resultset_head(exec_state, diag, cancellable(ec));
+            }
+            if (auto failed = check_op(ec, diag)) {
+                co_await close_or_reset_stmt();
+                co_return std::move(*failed);
+            }
+            while (exec_state.should_read_rows()) {
+                if (bounded) {
+                    const auto left = remaining();
+                    if (left.count() == 0) {
+                        co_return handle_timeout();
+                    }
+                    std::ignore = co_await conn_.async_read_some_rows(exec_state,
+                                                                      diag,
+                                                                      asio::cancel_after(left, cancellable(ec)));
+                } else {
+                    std::ignore = co_await conn_.async_read_some_rows(exec_state, diag, cancellable(ec));
+                }
+                if (auto failed = check_op(ec, diag)) {
+                    co_await close_or_reset_stmt();
+                    co_return std::move(*failed);
+                }
+            }
+        }
+
+        if (bounded) {
+            const auto left = remaining();
+            if (left.count() == 0) {
+                if (handler_err.contains_error()) {
+                    reset_connection_on_strand();
+                    co_return handler_err;
+                }
+                co_return handle_timeout();
+            }
+            co_await conn_.async_close_statement(statement, diag, asio::cancel_after(left, cancellable(ec)));
+        } else {
+            co_await conn_.async_close_statement(statement, diag, cancellable(ec));
+        }
+        if (auto failed = check_op(ec, diag)) {
+            if (status_ == Status::Connected) {
+                reset_connection_on_strand();
+            }
+            if (handler_err.contains_error()) {
+                co_return handler_err;
+            }
+            co_return std::move(*failed);
+        }
+        co_return handler_err;
+    }
+
     std::unique_ptr<IConnector> make_mysql_connector(std::pmr::memory_resource* resource,
                                                      asio::io_context& io_ctx,
                                                      bm::connect_params params,

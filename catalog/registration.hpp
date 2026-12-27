@@ -3,8 +3,9 @@
 
 #pragma once
 
+#include "backends/common/backend_actor.hpp"
 #include "otterbrix/backend_type.hpp"
-#include "otterbrix/federation/alias_actor.hpp"
+#include "otterbrix/federation/metadata.hpp"
 
 #include <components/base/collection_full_name.hpp>
 #include <components/cursor/cursor.hpp>
@@ -46,7 +47,7 @@ namespace otterstax::catalog {
         std::string schema;   // PostgreSQL's `schema:`; empty: every user schema
         std::string table;    // config.yaml's `table:`; empty: every table of the database (schema)
         // The connection actor: its registration staging, its discovery (discover).
-        federation::alias_actor_t* actor{nullptr};
+        backends::backend_actor_t* actor{nullptr};
     };
 
     // The connection's one engine database, the name the engine's current_database() answers in its

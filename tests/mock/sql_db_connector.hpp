@@ -181,12 +181,12 @@ namespace mysql {
         data_chunk_t get_chunk(std::string_view query = {}) {
             // The columns the SELECT list names, in its order (mock_projection).
             const auto projection = mock_projection(query, '`');
-            std::pmr::vector<types::complex_logical_type> fields(config_.resource);
+            std::pmr::vector<components::types::complex_logical_type> fields(config_.resource);
             for (auto c : projection) {
                 if (c == 0) {
-                    fields.emplace_back(types::logical_type::INTEGER, "id");
+                    fields.emplace_back(components::types::logical_type::INTEGER, "id");
                 } else {
-                    fields.emplace_back(types::logical_type::TEXT, "name");
+                    fields.emplace_back(components::types::logical_type::TEXT, "name");
                 }
             }
             if (config_.return_empty) {

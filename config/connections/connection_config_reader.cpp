@@ -119,7 +119,9 @@ namespace config {
                                                                 "checkout_timeout_ms",
                                                                 "connect_timeout_ms",
                                                                 "statement_timeout_ms",
-                                                                "connect_backoff_ms"};
+                                                                "connect_backoff_ms",
+                                                                "fetch_mode",
+                                                                "window_size"};
         const std::initializer_list<std::string_view> alias_keys{"alias", "backend", "schema", "table"};
 
         // Returns an error naming the first empty required field, or nullopt. `fields`
@@ -228,6 +230,22 @@ namespace config {
                                  std::pmr::string{(where + ": " + what).c_str(), resource});
         }
 
+        core::result_wrapper_t<FetchMode> parse_fetch_mode(const YAML::Node& node,
+                                                           const std::string& where,
+                                                           std::pmr::memory_resource* resource) {
+            auto value = yaml_scalar<std::string>(node, where, resource);
+            if (value.has_error()) {
+                return value.error();
+            }
+            if (value.value() == "buffer") {
+                return FetchMode::Buffer;
+            }
+            if (value.value() == "stream") {
+                return FetchMode::Stream;
+            }
+            return invalid_entry(where, "must be \"buffer\" or \"stream\" (got \"" + value.value() + "\")", resource);
+        }
+
         core::result_wrapper_t<BackendPoolConfig> parse_pool_block(const YAML::Node& pool_node,
                                                                    const std::string& where,
                                                                    std::pmr::memory_resource* resource) {
@@ -282,6 +300,16 @@ namespace config {
             auto backoff_ms = read_int("connect_backoff_ms", default_connect_backoff_ms);
             if (backoff_ms.has_error()) return backoff_ms.error();
             pool.connect_backoff_ms = backoff_ms.value();
+
+            if (pool_node["fetch_mode"]) {
+                auto mode = parse_fetch_mode(pool_node["fetch_mode"], where + ".fetch_mode", resource);
+                if (mode.has_error()) return mode.error();
+                pool.fetch_mode = mode.value();
+            }
+
+            auto window_size = read_int("window_size", default_window_size);
+            if (window_size.has_error()) return window_size.error();
+            pool.window_size = window_size.value();
 
             return pool;
         }
@@ -801,6 +829,9 @@ namespace config {
         }
         if (p.connect_backoff_ms < 0) {
             return "pool.connect_backoff_ms must be >= 0 (got " + std::to_string(p.connect_backoff_ms) + ")";
+        }
+        if (p.window_size < 1) {
+            return "pool.window_size must be an integer >= 1 (got " + std::to_string(p.window_size) + ")";
         }
         return std::nullopt;
     }

@@ -2,7 +2,7 @@
 // Copyright 2025-2026  OtterStax
 //
 // Fake backend servers behind the session stack: the connector factories of
-// remote_backends_t (connector_factories_t) build the fake connectors of
+// backend_manager_t (connector_factories_t) build the fake connectors of
 // tests/mock/fake_backend.hpp over the fake server of the connection's alias,
 // so a test configures a MySQL / PostgreSQL connection in `connections:` as
 // usual, the startup discovers the server's canned tables through the agents
@@ -20,7 +20,7 @@
 
 #pragma once
 
-#include "backends/remote_backends.hpp"
+#include "backends/backend_manager.hpp"
 #include "session_stack.hpp"
 
 #include "../mock/fake_backend.hpp"

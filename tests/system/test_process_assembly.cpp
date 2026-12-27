@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025-2026  OtterStax
 //
-// The process assembly of main.cpp — runtime_t → remote_backends_t → engine_t
+// The process assembly of main.cpp — runtime_t → backend_manager_t → engine_t
 // → the s3 connector, file manager, S3 orchestrator and Kafka manager → the
 // session factory → the servers — built from the real parts, and its shutdown
 // order: servers (stopped, their sessions closed) → session factory (sessions
@@ -15,8 +15,7 @@
 #include "../mock/mock_config.hpp"
 #include "../mock/sql_db_connector.hpp"
 
-#include "backends/backends.hpp"
-#include "backends/remote_backends.hpp"
+#include "backends/backend_manager.hpp"
 #include "connectors/file/manager.hpp"
 #include "connectors/s3/manager.hpp"
 #include "frontend/common/protocol_config.hpp"
@@ -218,7 +217,7 @@ namespace {
     // remote tables are registered.
     std::unique_ptr<otterstax::session::session_factory_t> open_sessions(otterstax::runtime::runtime_t& runtime,
                                                                          otterstax::runtime::engine_t& engine,
-                                                                         otterstax::backends::remote_backends_t& remote,
+                                                                         otterstax::backends::backend_manager_t& remote,
                                                                          const alias_actors_t& actors) {
         REQUIRE_FALSE(otterstax::backends::register_remote_tables(runtime.resource(), engine, remote).contains_error());
         auto services = otterstax::session::make_session_services(runtime.resource(),
@@ -236,7 +235,7 @@ namespace {
 
     std::unique_ptr<otterstax::runtime::engine_t> open_engine(otterstax::runtime::runtime_t& runtime,
                                                               const std::string& dir,
-                                                              const otterstax::backends::remote_backends_t& remote) {
+                                                              const otterstax::backends::backend_manager_t& remote) {
         config::EngineConfig engine_config;
         engine_config.data_dir = dir;
         auto opened = otterstax::runtime::engine_t::open(runtime, engine_config, remote.primitives());
@@ -247,13 +246,13 @@ namespace {
 
     // The remote backends, opened before the engine: `connections` over
     // `connectors` (no connection by default).
-    std::unique_ptr<otterstax::backends::remote_backends_t>
+    std::unique_ptr<otterstax::backends::backend_manager_t>
     open_remote(otterstax::runtime::runtime_t& runtime,
                 const config::ConnectionsConfig& connections = {},
                 otterstax::backends::connector_factories_t connectors = otterstax::test::mock_connectors()) {
-        auto remote = std::make_unique<otterstax::backends::remote_backends_t>(
+        auto remote = std::make_unique<otterstax::backends::backend_manager_t>(
             runtime.resource(),
-            otterstax::backends::remote_backends_options_t{.connectors = connectors, .runtime = &runtime});
+            otterstax::backends::backend_manager_options_t{.connectors = connectors, .runtime = &runtime});
         auto err = remote->open(connections, config::ConnectionRetryConfig{});
         INFO(err.what.c_str());
         REQUIRE_FALSE(err.contains_error());
@@ -289,9 +288,9 @@ TEST_CASE("process modules: a malformed descriptor aborts the remote open before
                                                                   .port = port,
                                                                   .database = "db",
                                                                   .pool_size = pool_size});
-        otterstax::backends::remote_backends_t remote(
+        otterstax::backends::backend_manager_t remote(
             runtime.resource(),
-            otterstax::backends::remote_backends_options_t{.connectors = otterstax::test::mock_connectors(),
+            otterstax::backends::backend_manager_options_t{.connectors = otterstax::test::mock_connectors(),
                                                            .runtime = &runtime});
         auto err = remote.open(connections, config::ConnectionRetryConfig{});
         REQUIRE(err.contains_error());

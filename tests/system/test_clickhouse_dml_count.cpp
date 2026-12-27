@@ -11,7 +11,7 @@
 // INSERT / DELETE on a remote ClickHouse table answer those counts.
 
 #include "agent_driver.hpp"
-#include "backends/remote_backends.hpp"
+#include "backends/backend_manager.hpp"
 #include "session_stack.hpp"
 #include "types/explain_text.hpp"
 
@@ -143,7 +143,7 @@ namespace {
             : agent(factory, kUid) {}
 
         // The count of the write (ClickHouse generates no id).
-        core::result_wrapper_t<std::uint64_t> write(fed::write_kind_t kind, std::string sql) {
+        core::result_wrapper_t<std::uint64_t> write(otterstax::backends::write_kind_t kind, std::string sql) {
             auto written = agent.write(std::move(sql), kind);
             if (written.has_error()) {
                 return written.error();
@@ -155,7 +155,7 @@ namespace {
 
 TEST_CASE("ClickHouse agent write: an INSERT reports the server's written rows as its affected count") {
     ch_backends backends(&counting_factory<3>);
-    auto written = backends.write(fed::write_kind_t::insert, "INSERT INTO `ev`.`orders` (`id`) VALUES (1);");
+    auto written = backends.write(otterstax::backends::write_kind_t::insert, "INSERT INTO `ev`.`orders` (`id`) VALUES (1);");
     INFO((written.has_error() ? written.error().what.c_str() : "ok"));
     REQUIRE_FALSE(written.has_error());
     REQUIRE(written.value() == 3);
@@ -164,7 +164,7 @@ TEST_CASE("ClickHouse agent write: an INSERT reports the server's written rows a
 TEST_CASE("ClickHouse agent write: an INSERT writing more than one vector window keeps the whole count") {
     constexpr uint64_t rows = DEFAULT_VECTOR_CAPACITY * 2 + 452;
     ch_backends backends(&counting_factory<rows>);
-    auto written = backends.write(fed::write_kind_t::insert, "INSERT INTO `ev`.`orders` (`id`) VALUES (1);");
+    auto written = backends.write(otterstax::backends::write_kind_t::insert, "INSERT INTO `ev`.`orders` (`id`) VALUES (1);");
     REQUIRE_FALSE(written.has_error());
     REQUIRE(written.value() == rows);
 }
@@ -173,10 +173,10 @@ TEST_CASE("ClickHouse agent write: a mutation reports 0 rows even when the serve
     // A mutation rewrites whole parts: whatever written_rows the server ever
     // attributes to it is a part size, not the number of matched rows.
     ch_backends backends(&counting_factory<5>);
-    auto deleted = backends.write(fed::write_kind_t::delete_, "DELETE FROM `ev`.`orders` WHERE 1;");
+    auto deleted = backends.write(otterstax::backends::write_kind_t::delete_, "DELETE FROM `ev`.`orders` WHERE 1;");
     REQUIRE_FALSE(deleted.has_error());
     REQUIRE(deleted.value() == 0);
-    auto updated = backends.write(fed::write_kind_t::update, "ALTER TABLE `ev`.`orders` UPDATE `id` = 2 WHERE 1;");
+    auto updated = backends.write(otterstax::backends::write_kind_t::update, "ALTER TABLE `ev`.`orders` UPDATE `id` = 2 WHERE 1;");
     REQUIRE_FALSE(updated.has_error());
     REQUIRE(updated.value() == 0);
 }

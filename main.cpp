@@ -14,8 +14,7 @@
 #include <boost/program_options.hpp>
 #include <spdlog/spdlog.h>
 
-#include "backends/backends.hpp"
-#include "backends/remote_backends.hpp"
+#include "backends/backend_manager.hpp"
 #include "config/config.hpp"
 #include "connectors/file/manager.hpp"
 #include "connectors/s3/manager.hpp"
@@ -43,7 +42,7 @@ namespace po = boost::program_options;
 //
 //   subsystem_finalizer_t — Arrow's FinalizeS3, after everything else is gone
 //   runtime_t         — the memory resource and every thread pool (service.runtime)
-//   remote_backends_t — the MySQL / PostgreSQL / ClickHouse connections: a backend
+//   backend_manager_t — the MySQL / PostgreSQL / ClickHouse connections: a backend
 //                       actor per connection over its agents (one physical
 //                       connection each, on the runtime's backends pool), the
 //                       startup discovery, complete before the engine opens; it
@@ -51,7 +50,7 @@ namespace po = boost::program_options;
 //                       the connection's actor
 //   engine_t          — the embedded otterbrix engine on the runtime's engine pools
 //                       (service.engine), opened with every connection's backend
-//                       address (remote_backends_t::primitives()); destroying it
+//                       address (backend_manager_t::primitives()); destroying it
 //                       is its final CHECKPOINT
 //   s3 connector, file manager, S3 orchestrator, Kafka manager — the actors a
 //                       query session sends to besides the engine; spawned after
@@ -153,9 +152,9 @@ int main(int argc, char* argv[]) {
     // descriptor the backend cannot accept, or an actor that cannot start, is
     // an error and the server does not start.
     OTX_MESSAGE_L("startup: remote backends");
-    auto remote = std::make_unique<otterstax::backends::remote_backends_t>(
+    auto remote = std::make_unique<otterstax::backends::backend_manager_t>(
         runtime.resource(),
-        otterstax::backends::remote_backends_options_t{.runtime = &runtime});
+        otterstax::backends::backend_manager_options_t{.runtime = &runtime});
     if (auto opened = remote->open(server_config.connections, server_config.connection_retry);
         opened.contains_error()) {
         log->error("Failed to open the remote connections: {}", opened.what.c_str());

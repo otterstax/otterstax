@@ -2,7 +2,7 @@
 // Copyright 2025-2026  OtterStax
 //
 // Schema discovery runs on a backend agent of the connection
-// (remote_backends_t::open at startup, the connection's actor — its discover
+// (backend_manager_t::open at startup, the connection's actor — its discover
 // message — for the session's registration of a table a statement missed). What
 // is pinned here: the metadata queries that enrich a table's schema —
 // PostgreSQL ENUM labels, ClickHouse named types — are part of the discovery,
@@ -12,7 +12,7 @@
 // first, which is what a read of it converts with.
 
 #include "agent_driver.hpp"
-#include "backends/remote_backends.hpp"
+#include "backends/backend_manager.hpp"
 #include "session_stack.hpp"
 #include "test_helpers.hpp"
 
@@ -33,6 +33,8 @@
 #include <memory_resource>
 #include <mutex>
 #include <string>
+
+using components::vector::data_chunk_t;
 #include <string_view>
 #include <thread>
 #include <tuple>
@@ -204,12 +206,12 @@ namespace {
         std::pmr::memory_resource* resource;
         // The backends pool the statements run on; outlives the backends.
         otterstax::runtime::runtime_t runtime{otterstax::test::test_runtime_config()};
-        otterstax::backends::remote_backends_t remote;
+        otterstax::backends::backend_manager_t remote;
 
         explicit ch_stack(std::pmr::memory_resource* res)
             : resource(res)
             , remote(res,
-                     otterstax::backends::remote_backends_options_t{
+                     otterstax::backends::backend_manager_options_t{
                          .connectors = otterstax::backends::connector_factories_t{.clickhouse = &ch_recording_factory},
                          .runtime = &runtime}) {
             g_ch_type_variant.store(0);
@@ -228,9 +230,7 @@ namespace {
         core::result_wrapper_t<otterstax::federation::discovered_tables_t> discover(const qualified_name_t& scope) {
             auto* actor = remote.actor(scope.connection.t);
             REQUIRE(actor != nullptr);
-            auto [needs_sched, future] =
-                actor_zeta::send(actor, &otterstax::federation::alias_actor_t::discover, scope);
-            static_cast<void>(needs_sched);
+            auto future = actor->send_discover(scope);
             REQUIRE(otterstax::test::poll_until_ready(future, std::chrono::seconds(30)));
             return std::move(future).take_ready();
         }
@@ -249,9 +249,9 @@ namespace {
 TEST_CASE("PostgreSQL discovery: a failed ENUM query leaves the connection undiscovered") {
     std::pmr::synchronized_pool_resource arena(std::pmr::new_delete_resource());
     otterstax::runtime::runtime_t runtime(otterstax::test::test_runtime_config());
-    otterstax::backends::remote_backends_t remote(
+    otterstax::backends::backend_manager_t remote(
         &arena,
-        otterstax::backends::remote_backends_options_t{
+        otterstax::backends::backend_manager_options_t{
             .connectors = otterstax::backends::connector_factories_t{.postgres = &pg_enum_failing_factory},
             .runtime = &runtime});
     config::ConnectionsConfig connections;
@@ -434,9 +434,9 @@ TEST_CASE("ClickHouse discovery: a table name in two databases of one connection
 TEST_CASE("MySQL discovery: a configured table is the only table the startup discovery records") {
     std::pmr::synchronized_pool_resource arena(std::pmr::new_delete_resource());
     otterstax::runtime::runtime_t runtime(otterstax::test::test_runtime_config());
-    otterstax::backends::remote_backends_t remote(
+    otterstax::backends::backend_manager_t remote(
         &arena,
-        otterstax::backends::remote_backends_options_t{
+        otterstax::backends::backend_manager_options_t{
             .connectors = otterstax::backends::connector_factories_t{.mysql = &mysql_mock_connector_factory},
             .runtime = &runtime});
 
@@ -534,10 +534,12 @@ TEST_CASE("MySQL discovery: a server under NO_BACKSLASH_ESCAPES is left out and 
     REQUIRE(refused);
     CHECK(refused->is_error());
 
-    // The connect itself answers the refusal, code and text: the session an
-    // agent over the same connector opens is checked before it serves.
+    // The connect itself answers the refusal, code and text: the session opened
+    // over the same connector is checked before it serves.
     std::pmr::synchronized_pool_resource resource{std::pmr::new_delete_resource()};
-    auto agent = actor_zeta::spawn<otterstax::federation::backend_agent_t>(&resource, "nbe");
+    components::casts::cast_registry_t casts{&resource};
+    components::casts::register_default_casts(casts);
+    auto agent = actor_zeta::spawn<otterstax::backends::mysql::mysql_session_t>(&resource, "nbe", &casts);
     agent->attach(sql_mode_mysql_factory(&resource, agent->io(), boost::mysql::connect_params{}, "nbe"));
     auto refusal = agent->connect();
     INFO(refusal.what.c_str());

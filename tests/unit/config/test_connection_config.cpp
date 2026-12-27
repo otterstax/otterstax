@@ -1338,6 +1338,95 @@ TEST_CASE("parse_connections: legacy format rejects new pool knobs and translate
     CHECK(parsed.value().backends[0].pool.max_size == 5);
     CHECK(parsed.value().backends[0].pool.effective_min_size() == 5);
     CHECK(parsed.value().backends[0].pool.statement_timeout_ms == config::default_statement_timeout_ms);
+    CHECK(parsed.value().backends[0].pool.fetch_mode == config::FetchMode::Buffer);
+    CHECK(parsed.value().backends[0].pool.window_size == config::default_window_size);
     CHECK(parsed.value().aliases[0].backend == parsed.value().backends[0].name);
     CHECK(parsed.value().aliases[1].backend == parsed.value().backends[0].name);
+}
+
+TEST_CASE("parse_backends_and_aliases: fetch_mode and window_size defaults, valid values, and validation") {
+    SECTION("omitted fetch_mode and window_size use defaults") {
+        const auto doc = YAML::Load("backends:\n"
+                                    "  postgresql:\n"
+                                    "    - { name: pg_default, host: h, username: u, database: d }\n");
+        const auto parsed = config::parse_backends_and_aliases(doc["backends"], doc["aliases"], resource());
+        REQUIRE_FALSE(parsed.has_error());
+        REQUIRE(parsed.value().backends.size() == 1);
+        CHECK(parsed.value().backends[0].pool.fetch_mode == config::FetchMode::Buffer);
+        CHECK(parsed.value().backends[0].pool.window_size == config::default_window_size);
+        CHECK(parsed.value().backends[0].pool.window_size == 4);
+    }
+
+    SECTION("valid buffer, stream, and custom window_size values") {
+        const auto doc = YAML::Load("backends:\n"
+                                    "  postgresql:\n"
+                                    "    - name: pg_buf\n"
+                                    "      host: h\n"
+                                    "      username: u\n"
+                                    "      database: d\n"
+                                    "      pool: { fetch_mode: buffer, window_size: 1 }\n"
+                                    "    - name: pg_stream\n"
+                                    "      host: h\n"
+                                    "      username: u\n"
+                                    "      database: d\n"
+                                    "      pool: { fetch_mode: stream, window_size: 8 }\n");
+        const auto parsed = config::parse_backends_and_aliases(doc["backends"], doc["aliases"], resource());
+        REQUIRE_FALSE(parsed.has_error());
+        REQUIRE(parsed.value().backends.size() == 2);
+        CHECK(parsed.value().backends[0].pool.fetch_mode == config::FetchMode::Buffer);
+        CHECK(parsed.value().backends[0].pool.window_size == 1);
+        CHECK(parsed.value().backends[1].pool.fetch_mode == config::FetchMode::Stream);
+        CHECK(parsed.value().backends[1].pool.window_size == 8);
+    }
+
+    SECTION("invalid fetch_mode values are rejected naming backend and field") {
+        for (const char* bad : {"unknown", "Buffer", "STREAM", "\"\"", "[stream]"}) {
+            INFO(bad);
+            const auto doc =
+                YAML::Load(std::string("backends:\n  mysql:\n    - { name: my_bad, host: h, username: u, "
+                                       "database: d, pool: { fetch_mode: ") +
+                           bad + " } }\n");
+            auto err = config::parse_backends_and_aliases(doc["backends"], doc["aliases"], resource());
+            REQUIRE(err.has_error());
+            CHECK(err.error().type == core::error_code_t::invalid_parameter);
+            CHECK(mentions(err.error(), "backends.mysql[0].pool.fetch_mode"));
+        }
+    }
+
+    SECTION("invalid window_size values are rejected") {
+        for (const char* bad : {"0", "-2"}) {
+            INFO(bad);
+            const auto doc =
+                YAML::Load(std::string("backends:\n  clickhouse:\n    - { name: ch_bad, host: h, username: u, "
+                                       "database: d, pool: { window_size: ") +
+                           bad + " } }\n");
+            auto err = config::parse_backends_and_aliases(doc["backends"], doc["aliases"], resource());
+            REQUIRE(err.has_error());
+            CHECK(err.error().type == core::error_code_t::invalid_parameter);
+            CHECK(mentions(err.error(), "window_size"));
+        }
+        for (const char* bad : {"abc", "1.5", "[4]"}) {
+            INFO(bad);
+            const auto doc =
+                YAML::Load(std::string("backends:\n  postgresql:\n    - { name: pg_bad, host: h, username: u, "
+                                       "database: d, pool: { window_size: ") +
+                           bad + " } }\n");
+            auto err = config::parse_backends_and_aliases(doc["backends"], doc["aliases"], resource());
+            REQUIRE(err.has_error());
+            CHECK(err.error().type == core::error_code_t::invalid_parameter);
+            CHECK(mentions(err.error(), "backends.postgresql[0].pool.window_size"));
+        }
+    }
+
+    SECTION("legacy connections reject fetch_mode and window_size") {
+        for (const char* bad : {"fetch_mode: stream", "window_size: 8"}) {
+            INFO(bad);
+            auto err = parse_error(
+                connections_node(std::string("connections:\n  postgresql:\n    - { alias: pg, host: h, username: u, "
+                                             "database: d, ") +
+                                 bad + " }\n"));
+            CHECK(err.type == core::error_code_t::invalid_parameter);
+            CHECK(mentions(err, "unknown key"));
+        }
+    }
 }

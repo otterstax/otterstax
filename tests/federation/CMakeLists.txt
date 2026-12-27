@@ -20,6 +20,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
+    backends
     catalog
     otterstax_federation
     otterbrix_local

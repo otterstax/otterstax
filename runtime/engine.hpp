@@ -59,7 +59,7 @@ namespace otterstax::runtime {
         // new_delete_resource, so it outlives the runtime. A refusal once the
         // pools were lent spends them: the next engine needs a new runtime_t.
         // `primitives` maps every host connection to its connection actor
-        // (remote_backends_t::primitives(); read once, during the call); empty
+        // (backend_manager_t::primitives(); read once, during the call); empty
         // is an engine with no connection, where a statement reaching a
         // connection's database is refused. The actors must outlive the engine.
         [[nodiscard]] static core::result_wrapper_t<engine_ptr> open(runtime_t& runtime,

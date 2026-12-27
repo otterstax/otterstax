@@ -12,7 +12,7 @@ is the only catalog: a remote table is rows of `pg_database` (`datconnection`), 
 
 | File | What |
 |------|------|
-| `catalog/discovery.hpp` | The handwritten discovery queries the backend agents run (`otterbrix/federation/backend_agent.hpp`), the schema probe, `make_discovery_error`, `escape_sql_literal` (the quote doubled; the backslash doubled on MySQL / ClickHouse, and on PostgreSQL inside `E'…'` for a value that holds one) |
+| `catalog/discovery.hpp` | The handwritten discovery queries the backend sessions run (`backends/clickhouse/session.hpp`, `backends/postgresql/session.hpp`, `backends/mysql/session.hpp`), the schema probe, `make_discovery_error`, `escape_sql_literal` (the quote doubled; the backslash doubled on MySQL / ClickHouse, and on PostgreSQL inside `E'…'` for a value that holds one) |
 | `catalog/registration.hpp` | `register_connections` (startup), `registration_target` / `registration_plans` (a table a statement missed), `check_table_scope` (DDL of a one-table connection) |
 | `catalog/ownership.hpp` | `check_write_ownership(resource, target, drops_schema)` |
 | `catalog/sql_tokens.hpp` | `engine_tokens`: the names and punctuation of the engine's text, literals / comments / dollar quotes / `$n` left out — the one lexer of the passes below |

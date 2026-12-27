@@ -82,7 +82,10 @@ namespace ch {
         virtual void cancel() noexcept {}
         virtual void set_connect_timeout(std::chrono::milliseconds) noexcept {}
         virtual void set_statement_timeout(std::chrono::milliseconds) noexcept {}
+        virtual std::chrono::milliseconds statement_timeout() const noexcept { return std::chrono::milliseconds{0}; }
         virtual bool last_error_timed_out() const noexcept { return false; }
+
+        using stream_block_fn_t = otterstax::function_ref_t<bool(const clickhouse::Block&)>;
 
         virtual asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>>
         runQuery(std::string_view query,
@@ -92,6 +95,20 @@ namespace ch {
         virtual asio::awaitable<core::error_t>
         runQuery(std::string_view query,
                  otterstax::function_ref_t<otterstax::asio_error_t(const select_result_t&)> handler) = 0;
+        virtual asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>>
+        runQueryStream(std::string_view query, stream_block_fn_t on_block) {
+            auto handler = [on_block](const select_result_t& result) -> std::unique_ptr<data_chunk_t> {
+                for (const auto& block : result.blocks) {
+                    if (!on_block(block)) {
+                        break;
+                    }
+                }
+                return nullptr;
+            };
+            co_return co_await runQuery(
+                query,
+                otterstax::function_ref_t<std::unique_ptr<data_chunk_t>(const select_result_t&)>{handler});
+        }
     };
 
     class Connector : public IConnector {
@@ -111,6 +128,7 @@ namespace ch {
         void set_statement_timeout(std::chrono::milliseconds timeout) noexcept override {
             statement_timeout_ = timeout;
         }
+        std::chrono::milliseconds statement_timeout() const noexcept override { return statement_timeout_; }
         bool last_error_timed_out() const noexcept override { return last_timed_out_; }
 
         // The native descriptor of the driver's live socket, tracked so cancel() can shut it down
@@ -135,6 +153,8 @@ namespace ch {
                  otterstax::function_ref_t<otterstax::asio_error_t(const select_result_t&)> handler) override {
             return runQuery_(query, handler);
         }
+        asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>>
+        runQueryStream(std::string_view query, stream_block_fn_t on_block) override;
 
     private:
         log_t log_;
@@ -145,6 +165,8 @@ namespace ch {
         // back as the classified core::error_t (errors.hpp) carrying the server
         // message.
         std::optional<core::error_t> execute_statement(std::string_view query, select_result_t& out);
+        std::optional<core::error_t>
+        execute_statement_impl(std::string_view query, select_result_t* out, stream_block_fn_t* on_block);
         core::error_t connection_error(std::string_view what) const;
 
         template<typename Callable>
@@ -195,7 +217,7 @@ namespace ch {
     // connector produces on the io thread.
     using connector_factory = std::unique_ptr<IConnector> (*)(std::pmr::memory_resource*, connect_params, std::string);
 
-    // The real connector, as production builds it (remote_backends_t's default factory).
+    // The real connector, as production builds it (backend_manager_t's default factory).
     std::unique_ptr<IConnector>
     make_ch_connector(std::pmr::memory_resource* resource, connect_params params, std::string alias);
 } // namespace ch

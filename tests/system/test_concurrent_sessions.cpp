@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025-2026  OtterStax
 
-#include "backends/remote_backends.hpp"
+#include "backends/backend_manager.hpp"
 #include "frontend/common/asio_future_bridge.hpp"
 #include "session/session_payload.hpp"
 #include "session_stack.hpp"
@@ -108,9 +108,9 @@ namespace {
         bool isClosed() const noexcept override { return false; }
         std::string alias() const noexcept override { return alias_; }
 
-        boost::asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>> runQuery(
+        boost::asio::awaitable<core::result_wrapper_t<std::unique_ptr<components::vector::data_chunk_t>>> runQuery(
             std::string_view,
-            otterstax::function_ref_t<std::unique_ptr<data_chunk_t>(const ch::select_result_t&)> handler) override {
+            otterstax::function_ref_t<std::unique_ptr<components::vector::data_chunk_t>(const ch::select_result_t&)> handler) override {
             // The table's columns, no row.
             ch::select_result_t outcome;
             outcome.blocks.push_back(ch_header_block());
@@ -254,14 +254,14 @@ namespace {
     // The remote backends alone over `connectors`, the connections of
     // `connections` opened (no engine). `runtime` lends its backends pool and
     // must outlive the module.
-    std::unique_ptr<otterstax::backends::remote_backends_t>
+    std::unique_ptr<otterstax::backends::backend_manager_t>
     open_remote(std::pmr::memory_resource* resource,
                 otterstax::runtime::runtime_t& runtime,
                 otterstax::backends::connector_factories_t connectors,
                 const config::ConnectionsConfig& connections) {
-        auto remote = std::make_unique<otterstax::backends::remote_backends_t>(
+        auto remote = std::make_unique<otterstax::backends::backend_manager_t>(
             resource,
-            otterstax::backends::remote_backends_options_t{.connectors = connectors, .runtime = &runtime});
+            otterstax::backends::backend_manager_options_t{.connectors = connectors, .runtime = &runtime});
         auto opened = remote->open(connections, config::ConnectionRetryConfig{});
         INFO(opened.what.c_str());
         REQUIRE_FALSE(opened.contains_error());
@@ -269,36 +269,36 @@ namespace {
         return remote;
     }
 
-    constexpr fed::oid_t table_oid{100};
+    constexpr otterstax::backends::oid_t table_oid{100};
 
     // The startup discovery's table (id, name) handed to the connection's actor, as the
     // registration does once the engine is open (oid `table_oid`).
-    fed::alias_actor_t& actor_with_table(otterstax::backends::remote_backends_t& remote,
-                                           const std::string& alias,
-                                           const std::string& container) {
+    otterstax::backends::backend_actor_t& actor_with_table(otterstax::backends::backend_manager_t& remote,
+                                                             const std::string& alias,
+                                                             const std::string& container) {
         auto* actor = remote.actor(alias);
         REQUIRE(actor != nullptr);
         const auto& discovered = remote.discovered().front();
         REQUIRE(discovered.discovered);
         REQUIRE(discovered.tables.size() == 1);
         const auto& table = discovered.tables.front();
-        fed::registered_table_t registered{table_oid,
-                                           qualified_name_t{core::connection_name_t{alias},
-                                                            core::dbname_t{"d"},
-                                                            core::schema_t{"public"},
-                                                            core::relname_t{table.name.collection.t}},
-                                           container,
-                                           table.name.collection.t,
-                                           {}};
+        otterstax::backends::registered_table_t registered{table_oid,
+                                                           qualified_name_t{core::connection_name_t{alias},
+                                                                            core::dbname_t{"d"},
+                                                                            core::schema_t{"public"},
+                                                                            core::relname_t{table.name.collection.t}},
+                                                           container,
+                                                           table.name.collection.t,
+                                                           {}};
         std::uint32_t attoid = 1;
         for (const auto& column : table.schema.child_types()) {
             const auto type = table.remote_types.find(column.alias());
             registered.columns.push_back(
-                fed::registered_column_t{fed::oid_t{attoid++},
-                                         column.alias(),
-                                         column,
-                                         column.alias(),
-                                         type == table.remote_types.end() ? std::string{} : type->second});
+                otterstax::backends::registered_column_t{otterstax::backends::oid_t{attoid++},
+                                                         column.alias(),
+                                                         column,
+                                                         column.alias(),
+                                                         type == table.remote_types.end() ? std::string{} : type->second});
         }
         actor->load_tables({std::move(registered)});
         return *actor;
@@ -306,17 +306,17 @@ namespace {
 
     // One read of the table through the connection's actor (otterbrix's storage_fetch_next_batch,
     // an autocommit statement), polled from the calling thread: the rows it answered, or the error.
-    thread_verdict scan_once(fed::alias_actor_t& actor) {
+    thread_verdict scan_once(otterstax::backends::backend_actor_t& actor) {
         thread_verdict verdict;
-        auto [needs_sched, future] = actor_zeta::send(&actor,
-                                                      &fed::alias_actor_t::storage_fetch_next_batch,
-                                                      components::session::session_id_t{},
-                                                      table_oid,
-                                                      std::uint64_t{0},
-                                                      std::int64_t{-1},
-                                                      std::vector<size_t>{},
-                                                      components::table::transaction_data{1, 0});
-        static_cast<void>(needs_sched);
+        auto future = actor_zeta::send(&actor,
+                                       &otterstax::backends::backend_actor_t::storage_fetch_next_batch,
+                                       components::session::session_id_t{},
+                                       table_oid,
+                                       std::uint64_t{0},
+                                       std::int64_t{-1},
+                                       std::vector<size_t>{},
+                                       components::table::transaction_data{1, 0})
+                          .second;
         if (!poll_until_ready(future, THREAD_POLL_TIMEOUT)) {
             verdict.what = "read did not settle";
             return verdict;
@@ -332,10 +332,9 @@ namespace {
     }
 
     // One discovery through the connection's actor (its discover message).
-    thread_verdict discover_once(fed::alias_actor_t& actor, const qualified_name_t& scope) {
+    thread_verdict discover_once(otterstax::backends::backend_actor_t& actor, const qualified_name_t& scope) {
         thread_verdict verdict;
-        auto [needs_sched, future] = actor_zeta::send(&actor, &fed::alias_actor_t::discover, scope);
-        static_cast<void>(needs_sched);
+        auto future = actor.send_discover(scope);
         if (!poll_until_ready(future, THREAD_POLL_TIMEOUT)) {
             verdict.what = "discovery did not settle";
             return verdict;

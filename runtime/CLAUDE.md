@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Role
 
 `runtime/` (CMake target `runtime`) holds the first and the third module of the process
-assembly `runtime_t → remote_backends_t → engine_t` (then the S3 / file / Kafka actors, the
+assembly `runtime_t → backend_manager_t → engine_t` (then the S3 / file / Kafka actors, the
 session factory and the servers, all `main.cpp`'s locals). `main.cpp` builds them
 in that order and destroys them in reverse; `service.engine` / `service.runtime`
 of `config.yaml` (`config/CLAUDE.md`) size them.
@@ -29,7 +29,7 @@ std::pmr::memory_resource* resource();                          // shared alloca
 pool_t* sessions_scheduler();
 pool_t* backends_scheduler();
 void stop_sessions();                                           // idempotent; ~session_factory_t's shutdown
-void stop_backends();                                           // idempotent; ~remote_backends_t's shutdown
+void stop_backends();                                           // idempotent; ~backend_manager_t's shutdown
 // the destructor: stop_sessions, then stop_backends (each pool stopped once)
 ```
 
@@ -52,7 +52,7 @@ ASAN and TSAN builds use `core::pmr::otterbrix_resource` for its sanitizer diagn
   not spent".
 - **sessions** runs one `query_session_t` actor per client connection
   (`session/CLAUDE.md`). **backends** runs the agents of the remote connections
-  (`remote_backends_options_t::runtime`; one agent per physical connection, each
+  (`backend_manager_options_t::runtime`; one agent per physical connection, each
   statement on one of its threads for the whole remote call, the connector's
   `io_context` run there — `otterbrix/federation/CLAUDE.md`). Both are started in
   the constructor, backends first, and stopped at opposite ends of the shutdown
@@ -60,7 +60,7 @@ ASAN and TSAN builds use `core::pmr::otterbrix_resource` for its sanitizer diagn
   - **sessions** before its actors are freed: `~session_factory_t` calls
     `stop_sessions` once the closed sessions drained and before it reaps what is
     left (no pool thread may resume a freed session);
-  - **backends** by `~remote_backends_t` (after the engine): it cancels every
+  - **backends** by `~backend_manager_t` (after the engine): it cancels every
     agent, calls `stop_backends`, then destroys the actors and their agents — once
     the pool stopped no agent job runs or waits.
 
@@ -120,8 +120,8 @@ configuration::config make_engine_configuration(const config::EngineConfig&);
   reads it once and every executor copies it, so the array need not outlive the call,
   but the actors must outlive the engine. Empty is an engine with no connection (a
   statement reaching a connection's database is refused, the engine runs on). The
-  server opens the engine with `remote_backends_t::primitives()` after
-  `remote_backends_t::open` spawned the actors — one per configured connection,
+  server opens the engine with `backend_manager_t::primitives()` after
+  `backend_manager_t::open` spawned the actors — one per configured connection,
   reachable or not; the test stacks open it the same way.
 - **Pools**: `open_engine` refuses a null pool, a pool with no worker, and two roles on
   one pool (`refuse_host_arguments`); `runtime_t` lends three distinct pools (general /
@@ -158,7 +158,7 @@ configuration::config make_engine_configuration(const config::EngineConfig&);
 command line, config::load_config → ServiceConfig{ engine, runtime, … }   (failures → stderr)
 initialize_all_loggers(config::log_directory(server_config.engine))   — log_dir, else data_dir
 runtime_config.backends.threads = backends::backends_threads(<configured>, connections);  runtime_t runtime(runtime_config)
-remote_backends_t(runtime.resource(), {.runtime = &runtime}).open(connections, retry)
+backend_manager_t(runtime.resource(), {.runtime = &runtime}).open(connections, retry)
                                      → per connection: pool_size agents, the discovery; connections
                                        of one backend_key_t share a backend_pool_t, one connection
                                        actor per connection over it

@@ -166,7 +166,7 @@ session directly), `s3` (`db::S3Manager`), `file` (`conn::file::FileManager`),
 `kafka` (`otterstax::kafka::KafkaManager`) with `kafka_objects` (its object names,
 read under their lock — an INSERT tells a Kafka write by them), and the remote
 connections: `connections` (every configured connection with its connection actor,
-`remote_backends_t::connections()` — what the registration of a missed table
+`backend_manager_t::connections()` — what the registration of a missed table
 needs). A query over remote
 tables reaches the backends through the engine, never through the session. No
 address may be empty (an actor-zeta send to an empty address dereferences

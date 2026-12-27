@@ -12,7 +12,7 @@
 #include "fake_servers.hpp"
 #include "session_stack.hpp"
 
-#include "backends/remote_backends.hpp"
+#include "backends/backend_manager.hpp"
 #include "runtime/runtime.hpp"
 
 #include <catch2/catch_all.hpp>
@@ -77,8 +77,8 @@ namespace {
         return true;
     }
 
-    otterstax::federation::alias_actor_t& actor_of(otterstax::backends::remote_backends_t& remote,
-                                                        std::string_view alias) {
+    otterstax::backends::backend_actor_t& actor_of(otterstax::backends::backend_manager_t& remote,
+                                                     std::string_view alias) {
         auto* actor = remote.actor(alias);
         REQUIRE(actor != nullptr);
         return *actor;
@@ -93,19 +93,19 @@ namespace {
         return session;
     }
 
-    // runtime_t + remote_backends_t without an engine, for the open error session_stack_owner would
+    // runtime_t + backend_manager_t without an engine, for the open error session_stack_owner would
     // FAIL on. A refused open returns in the grouping phase, before any actor is spawned.
     struct bare_remote_t {
         explicit bare_remote_t(const config::ConnectionsConfig& connections,
                                otterstax::backends::connector_factories_t connectors = fake_servers_t::connectors())
             : backends_(runtime_.resource(),
-                        otterstax::backends::remote_backends_options_t{.connectors = std::move(connectors),
+                        otterstax::backends::backend_manager_options_t{.connectors = std::move(connectors),
                                                                        .runtime = &runtime_}) {
             error_ = backends_.open(connections, config::ConnectionRetryConfig{});
         }
 
         otterstax::runtime::runtime_t runtime_{test_runtime_config()};
-        otterstax::backends::remote_backends_t backends_;
+        otterstax::backends::backend_manager_t backends_;
         core::error_t error_{core::error_t::no_error()};
     };
 
@@ -127,7 +127,7 @@ namespace {
             owner.emplace(unique_test_dir(dir_prefix), options);
         }
 
-        otterstax::federation::alias_actor_t& actor(std::string_view alias) {
+        otterstax::backends::backend_actor_t& actor(std::string_view alias) {
             return actor_of(owner->remote(), alias);
         }
 

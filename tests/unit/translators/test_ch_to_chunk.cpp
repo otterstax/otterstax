@@ -1,17 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025-2026  OtterStax
 
-#include "otterbrix/translators/input/ch_to_chunk.hpp"
+#include "backends/clickhouse/chunk_converter.hpp"
 #include "../../mock/cell.hpp"
 
 #include <catch2/catch_all.hpp>
 
+#include <components/casts/default_casts.hpp>
 #include <core/date/date_parse.hpp>
 
 namespace {
     // The engine's DATE of an ISO date, and its TIMESTAMPTZ of a UTC wall clock (ClickHouse's instants are UTC).
-    int32_t engine_day(std::string_view iso) { return core::date::parse_date(iso).value().value.count(); }
-    int64_t engine_instant(std::string_view utc) { return core::date::parse_timestamp(utc).value().value.count(); }
+    int32_t engine_day(std::string_view iso) {
+        const auto parsed = core::date::parse_date(iso);
+        REQUIRE(parsed.has_value());
+        return parsed.value().value.count();
+    }
+    int64_t engine_instant(std::string_view utc) {
+        const auto parsed = core::date::parse_timestamp(utc);
+        REQUIRE(parsed.has_value());
+        return parsed.value().value.count();
+    }
+
+    core::result_wrapper_t<components::vector::data_chunk_t>
+    ch_to_single_chunk(std::pmr::memory_resource* res,
+                       const std::vector<clickhouse::Block>& blocks,
+                       const std::vector<std::optional<std::string>>& declared) {
+        components::casts::cast_registry_t casts(res);
+        components::casts::register_default_casts(casts);
+        auto pages = otterstax::backends::clickhouse::convert_blocks_to_pages(
+            res, casts, "SELECT", blocks, {}, declared, {}, true);
+        if (pages.has_error()) {
+            return pages.error();
+        }
+        if (pages.value().empty()) {
+            std::pmr::vector<components::types::complex_logical_type> empty_types(res);
+            components::vector::data_chunk_t empty(res, empty_types, 1);
+            empty.set_cardinality(0);
+            return empty;
+        }
+        REQUIRE(pages.value().size() == 1);
+        return std::move(pages.value().front());
+    }
 } // namespace
 
 #include <clickhouse/columns/array.h>
@@ -74,7 +104,7 @@ TEST_CASE("ch_to_struct: schema extraction for primitive types") {
     block.AppendColumn("score", std::make_shared<clickhouse::ColumnFloat64>());
     block.AppendColumn("label", std::make_shared<clickhouse::ColumnString>());
 
-    auto s = tsl::ch_to_struct(std::pmr::new_delete_resource(), block, {});
+    auto s = otterstax::backends::clickhouse::block_to_struct(std::pmr::new_delete_resource(), block, {});
 
     REQUIRE(s.type() == logical_type::STRUCT);
     REQUIRE(s.child_types().size() == 3);
@@ -90,7 +120,7 @@ TEST_CASE("ch_to_struct: schema extraction for primitive types") {
 }
 
 TEST_CASE("ch_to_struct: empty block produces empty STRUCT") {
-    auto s = tsl::ch_to_struct(std::pmr::new_delete_resource(), clickhouse::Block{}, {});
+    auto s = otterstax::backends::clickhouse::block_to_struct(std::pmr::new_delete_resource(), clickhouse::Block{}, {});
     REQUIRE(s.type() == logical_type::STRUCT);
     REQUIRE(s.child_types().empty());
 }
@@ -99,7 +129,7 @@ TEST_CASE("ch_to_chunk: single block, correct cardinality and column count") {
     auto* res = std::pmr::new_delete_resource();
     auto block = make_block_3col(5);
 
-    auto converted = tsl::ch_to_chunk(res, {block}, {});
+    auto converted = ch_to_single_chunk(res, {block}, {});
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
 
@@ -117,7 +147,7 @@ TEST_CASE("ch_to_chunk: Int32 column values round-trip") {
     clickhouse::Block block;
     block.AppendColumn("x", col);
 
-    auto converted = tsl::ch_to_chunk(res, {block}, {});
+    auto converted = ch_to_single_chunk(res, {block}, {});
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
 
@@ -136,7 +166,7 @@ TEST_CASE("ch_to_chunk: Float64 column values round-trip") {
     clickhouse::Block block;
     block.AppendColumn("val", col);
 
-    auto converted = tsl::ch_to_chunk(res, {block}, {});
+    auto converted = ch_to_single_chunk(res, {block}, {});
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
 
@@ -154,7 +184,7 @@ TEST_CASE("ch_to_chunk: String column values round-trip") {
     clickhouse::Block block;
     block.AppendColumn("msg", col);
 
-    auto converted = tsl::ch_to_chunk(res, {block}, {});
+    auto converted = ch_to_single_chunk(res, {block}, {});
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
 
@@ -165,7 +195,7 @@ TEST_CASE("ch_to_chunk: String column values round-trip") {
 
 TEST_CASE("ch_to_chunk: empty block produces empty chunk") {
     auto* res = std::pmr::new_delete_resource();
-    auto converted = tsl::ch_to_chunk(res, {clickhouse::Block{}}, {});
+    auto converted = ch_to_single_chunk(res, {clickhouse::Block{}}, {});
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
     REQUIRE(chunk.size() == 0);
@@ -177,7 +207,7 @@ TEST_CASE("ch_to_chunk: multi-block vector merges row counts") {
 
     auto b1 = make_block_3col(3);
     auto b2 = make_block_3col(4);
-    auto converted = tsl::ch_to_chunk(res, std::vector<clickhouse::Block>{b1, b2}, {});
+    auto converted = ch_to_single_chunk(res, std::vector<clickhouse::Block>{b1, b2}, {});
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
 
@@ -191,7 +221,7 @@ TEST_CASE("ch_to_chunk: multi-block with empty blocks ignored") {
     auto b1 = make_block_3col(2);
     clickhouse::Block empty{};
     auto b2 = make_block_3col(3);
-    auto converted = tsl::ch_to_chunk(res, std::vector<clickhouse::Block>{b1, empty, b2}, {});
+    auto converted = ch_to_single_chunk(res, std::vector<clickhouse::Block>{b1, empty, b2}, {});
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
 
@@ -211,7 +241,7 @@ TEST_CASE("ch_to_chunk: a String override over an Int32 wire column keeps the co
     std::unordered_map<std::string, std::string> overrides;
     overrides["payload"] = "String";
 
-    auto converted = tsl::ch_to_chunk(res, {block}, by_position(block, overrides));
+    auto converted = ch_to_single_chunk(res, {block}, by_position(block, overrides));
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
 
@@ -225,7 +255,7 @@ TEST_CASE("ch_to_struct: Int64 and UInt32 columns") {
     block.AppendColumn("big",      std::make_shared<clickhouse::ColumnInt64>());
     block.AppendColumn("unsigned", std::make_shared<clickhouse::ColumnUInt32>());
 
-    auto s = tsl::ch_to_struct(std::pmr::new_delete_resource(), block, {});
+    auto s = otterstax::backends::clickhouse::block_to_struct(std::pmr::new_delete_resource(), block, {});
 
     REQUIRE(s.child_types()[0].type() == logical_type::BIGINT);
     REQUIRE(s.child_types()[1].type() == logical_type::UINTEGER);
@@ -384,7 +414,7 @@ TEST_CASE("ch_to_chunk characterization: column type and value per wire type cod
     auto block = make_scalar_block();
 
     SECTION("single block") {
-        auto converted = tsl::ch_to_chunk(res, {block}, {});
+        auto converted = ch_to_single_chunk(res, {block}, {});
         REQUIRE_FALSE(converted.has_error());
         const auto& chunk = converted.value();
         REQUIRE(chunk.size() == 1);
@@ -392,7 +422,7 @@ TEST_CASE("ch_to_chunk characterization: column type and value per wire type cod
         require_scalar_values(chunk, 0);
     }
     SECTION("multi block") {
-        auto converted = tsl::ch_to_chunk(res, std::vector<clickhouse::Block>{block, clickhouse::Block{}, block}, {});
+        auto converted = ch_to_single_chunk(res, std::vector<clickhouse::Block>{block, clickhouse::Block{}, block}, {});
         REQUIRE_FALSE(converted.has_error());
         const auto& chunk = converted.value();
         REQUIRE(chunk.size() == 2);
@@ -413,7 +443,7 @@ TEST_CASE("ch_to_chunk characterization: Nullable columns keep the nested type a
     b2.AppendColumn("s", make_nullable<clickhouse::ColumnString, std::string>({"y", std::nullopt}));
 
     SECTION("single block") {
-        auto converted = tsl::ch_to_chunk(res, {b1}, {});
+        auto converted = ch_to_single_chunk(res, {b1}, {});
         REQUIRE_FALSE(converted.has_error());
         const auto& chunk = converted.value();
         REQUIRE(chunk.size() == 2);
@@ -425,7 +455,7 @@ TEST_CASE("ch_to_chunk characterization: Nullable columns keep the nested type a
         REQUIRE(otterstax::test::cell(chunk, 1, 1).value<std::string_view>() == "x");
     }
     SECTION("multi block") {
-        auto converted = tsl::ch_to_chunk(res, std::vector<clickhouse::Block>{b1, b2}, {});
+        auto converted = ch_to_single_chunk(res, std::vector<clickhouse::Block>{b1, b2}, {});
         REQUIRE_FALSE(converted.has_error());
         const auto& chunk = converted.value();
         REQUIRE(chunk.size() == 4);
@@ -454,7 +484,7 @@ TEST_CASE("ch_to_chunk characterization: scalar named-type override keeps the pr
     const std::unordered_map<std::string, std::string> overrides{{"v", "Nullable(Int64)"},
                                                                  {"w", "LowCardinality(String)"}};
 
-    auto converted = tsl::ch_to_chunk(res, {block}, by_position(block, overrides));
+    auto converted = ch_to_single_chunk(res, {block}, by_position(block, overrides));
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
 
@@ -485,7 +515,7 @@ TEST_CASE("ch_to_chunk characterization: Tuple override reads a STRUCT column") 
 
     SECTION("single block") {
         const auto block = make_tuple_block(1, {"a", std::nullopt});
-        auto converted = tsl::ch_to_chunk(res, {block}, by_position(block, overrides));
+        auto converted = ch_to_single_chunk(res, {block}, by_position(block, overrides));
         REQUIRE_FALSE(converted.has_error());
         const auto& chunk = converted.value();
         REQUIRE(chunk.size() == 2);
@@ -502,7 +532,7 @@ TEST_CASE("ch_to_chunk characterization: Tuple override reads a STRUCT column") 
     SECTION("multi block") {
         const std::vector<clickhouse::Block> blocks{make_tuple_block(1, {"a"}),
                                                     make_tuple_block(10, {std::nullopt, "c"})};
-        auto converted = tsl::ch_to_chunk(res, blocks, by_position(blocks.front(), overrides));
+        auto converted = ch_to_single_chunk(res, blocks, by_position(blocks.front(), overrides));
         REQUIRE_FALSE(converted.has_error());
         const auto& chunk = converted.value();
         REQUIRE(chunk.size() == 3);
@@ -515,7 +545,7 @@ TEST_CASE("ch_to_chunk characterization: Tuple override reads a STRUCT column") 
         REQUIRE(otterstax::test::cell(chunk, 0, 2).child(1).value<std::string_view>() == "c");
     }
     SECTION("unnamed tuple fields are numbered") {
-        auto s = tsl::ch_to_struct(res, make_tuple_block(1, {"a"}), {{"rec", "Tuple(Int32, String)"}});
+        auto s = otterstax::backends::clickhouse::block_to_struct(res, make_tuple_block(1, {"a"}), {{"rec", "Tuple(Int32, String)"}});
         REQUIRE(s.child_types().size() == 1);
         const auto& rec = s.child_types()[0];
         REQUIRE(rec.type() == logical_type::STRUCT);
@@ -544,7 +574,7 @@ TEST_CASE("ch_to_chunk: a named Tuple two levels deep reads as the type discover
     const std::unordered_map<std::string, std::string> overrides{
         {"props", "Tuple(channel String, geo Tuple(ip String))"}};
     const auto block = make_block();
-    const auto registered = tsl::ch_to_struct(res, block, overrides);
+    const auto registered = otterstax::backends::clickhouse::block_to_struct(res, block, overrides);
     REQUIRE(registered.child_types().size() == 1);
     const auto& declared = registered.child_types()[0];
     REQUIRE(declared.type() == logical_type::STRUCT);
@@ -556,7 +586,7 @@ TEST_CASE("ch_to_chunk: a named Tuple two levels deep reads as the type discover
     CHECK(declared.child_types()[1].child_types()[0].alias() == "ip");
 
     // A read with the column's system.columns type declared by position is the registered type.
-    auto converted = tsl::ch_to_chunk(res, {block}, by_position(block, overrides));
+    auto converted = ch_to_single_chunk(res, {block}, by_position(block, overrides));
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
     CHECK(chunk.types()[0] == declared);
@@ -566,7 +596,7 @@ TEST_CASE("ch_to_chunk: a named Tuple two levels deep reads as the type discover
     CHECK(row.child(1).child(0).value<std::string_view>() == "10.0.0.1");
     // Without it the wire's type names the fields otherwise — what a read the connection actor declared
     // nothing for would answer: no Tuple field name travels on the wire.
-    auto bare = tsl::ch_to_chunk(res, {block}, std::vector<std::optional<std::string>>(1));
+    auto bare = ch_to_single_chunk(res, {block}, std::vector<std::optional<std::string>>(1));
     REQUIRE_FALSE(bare.has_error());
     const auto wire = bare.value().types()[0];
     CHECK_FALSE(wire == declared);
@@ -579,7 +609,7 @@ TEST_CASE("ch_to_struct characterization: Array override is a LIST") {
     clickhouse::Block block;
     block.AppendColumn("tags", std::make_shared<clickhouse::ColumnArray>(std::make_shared<clickhouse::ColumnString>()));
 
-    auto s = tsl::ch_to_struct(std::pmr::new_delete_resource(), block, {{"tags", "Array(Nullable(String))"}});
+    auto s = otterstax::backends::clickhouse::block_to_struct(std::pmr::new_delete_resource(), block, {{"tags", "Array(Nullable(String))"}});
 
     REQUIRE(s.child_types().size() == 1);
     const auto& type = s.child_types()[0];
@@ -652,7 +682,7 @@ TEST_CASE("ch_to_chunk: Array override reads every row's elements across block b
 
     SECTION("single block") {
         const auto block = make_array_block(nums, tags);
-        auto converted = tsl::ch_to_chunk(res, {block}, by_position(block, overrides));
+        auto converted = ch_to_single_chunk(res, {block}, by_position(block, overrides));
         REQUIRE_FALSE(converted.has_error());
         require_rows(converted.value());
     }
@@ -661,7 +691,7 @@ TEST_CASE("ch_to_chunk: Array override reads every row's elements across block b
         const std::vector<clickhouse::Block> blocks{make_array_block({nums[0]}, {tags[0]}),
                                                     clickhouse::Block{},
                                                     make_array_block({nums[1], nums[2]}, {tags[1], tags[2]})};
-        auto converted = tsl::ch_to_chunk(res, blocks, by_position(blocks.front(), overrides));
+        auto converted = ch_to_single_chunk(res, blocks, by_position(blocks.front(), overrides));
         REQUIRE_FALSE(converted.has_error());
         require_rows(converted.value());
     }
@@ -713,12 +743,12 @@ TEST_CASE("ch_to_chunk: Date and Date32 columns read the calendar day the wire c
     };
 
     SECTION("single block") {
-        auto converted = tsl::ch_to_chunk(res, {make_date_block(0, 3)}, {});
+        auto converted = ch_to_single_chunk(res, {make_date_block(0, 3)}, {});
         REQUIRE_FALSE(converted.has_error());
         require_rows(converted.value());
     }
     SECTION("multi block") {
-        auto converted = tsl::ch_to_chunk(
+        auto converted = ch_to_single_chunk(
             res,
             std::vector<clickhouse::Block>{make_date_block(0, 1), clickhouse::Block{}, make_date_block(1, 3)},
             {});
@@ -772,14 +802,14 @@ namespace {
         auto* res = std::pmr::new_delete_resource();
         SECTION("single block") {
             const auto block = make_block(0, rows);
-            auto converted = tsl::ch_to_chunk(res, {block}, by_position(block, overrides));
+            auto converted = ch_to_single_chunk(res, {block}, by_position(block, overrides));
             INFO((converted.has_error() ? converted.error().what.c_str() : "converted"));
             REQUIRE_FALSE(converted.has_error());
             require_rows(converted.value());
         }
         SECTION("split blocks") {
             const std::vector<clickhouse::Block> blocks{make_block(0, 1), clickhouse::Block{}, make_block(1, rows)};
-            auto converted = tsl::ch_to_chunk(res, blocks, by_position(blocks.front(), overrides));
+            auto converted = ch_to_single_chunk(res, blocks, by_position(blocks.front(), overrides));
             INFO((converted.has_error() ? converted.error().what.c_str() : "converted"));
             REQUIRE_FALSE(converted.has_error());
             require_rows(converted.value());
@@ -801,11 +831,11 @@ namespace {
         };
         SECTION("single block") {
             const auto block = make_block(0, rows);
-            require_failure(tsl::ch_to_chunk(res, {block}, by_position(block, overrides)));
+            require_failure(ch_to_single_chunk(res, {block}, by_position(block, overrides)));
         }
         SECTION("split blocks") {
             const std::vector<clickhouse::Block> blocks{make_block(0, 1), clickhouse::Block{}, make_block(1, rows)};
-            require_failure(tsl::ch_to_chunk(res, blocks, by_position(blocks.front(), overrides)));
+            require_failure(ch_to_single_chunk(res, blocks, by_position(blocks.front(), overrides)));
         }
     }
 
@@ -813,7 +843,7 @@ namespace {
     void require_struct_is_chunk_types(const clickhouse::Block& block,
                                        const overrides_t& overrides,
                                        const data_chunk_t& chunk) {
-        const auto schema = tsl::ch_to_struct(std::pmr::new_delete_resource(), block, overrides);
+        const auto schema = otterstax::backends::clickhouse::block_to_struct(std::pmr::new_delete_resource(), block, overrides);
         const auto types = chunk.types();
         REQUIRE(schema.child_types().size() == types.size());
         for (size_t col = 0; col < types.size(); ++col) {
@@ -1225,7 +1255,7 @@ TEST_CASE("ch_to_chunk: Array override is a LIST of each row's own length") {
         REQUIRE(types[2].type() == logical_type::LIST);
         REQUIRE(types[2].child_type().type() == logical_type::BOOLEAN);
         // The schema discovery registers under the same overrides is the chunk's.
-        const auto schema = tsl::ch_to_struct(res, make_block(0, nums.size()), overrides);
+        const auto schema = otterstax::backends::clickhouse::block_to_struct(res, make_block(0, nums.size()), overrides);
         REQUIRE(schema.child_types().size() == types.size());
         for (size_t col = 0; col < types.size(); ++col) {
             CAPTURE(col);
@@ -1374,8 +1404,8 @@ TEST_CASE("ch_to_chunk: wire types without a numeric mapping are read as their t
     SECTION("the schema discovery registers is the chunk's") {
         const auto block = make_block(0, 2);
         for (const auto* overrides : std::initializer_list<const overrides_t*>{&no_overrides, &named_types}) {
-            const auto schema = tsl::ch_to_struct(res, block, *overrides);
-            auto converted = tsl::ch_to_chunk(res, {block}, by_position(block, *overrides));
+            const auto schema = otterstax::backends::clickhouse::block_to_struct(res, block, *overrides);
+            auto converted = ch_to_single_chunk(res, {block}, by_position(block, *overrides));
             INFO((converted.has_error() ? converted.error().what.c_str() : "converted"));
             REQUIRE_FALSE(converted.has_error());
             const auto types = converted.value().types();
@@ -1457,8 +1487,8 @@ TEST_CASE("ch_to_chunk: a Decimal of at most 38 digits is the engine's DECIMAL o
     }
     SECTION("the schema discovery registers is the chunk's") {
         const auto block = make_block(0, 2);
-        const auto schema = tsl::ch_to_struct(res, block, named_types);
-        auto converted = tsl::ch_to_chunk(res, {block}, by_position(block, named_types));
+        const auto schema = otterstax::backends::clickhouse::block_to_struct(res, block, named_types);
+        auto converted = ch_to_single_chunk(res, {block}, by_position(block, named_types));
         REQUIRE_FALSE(converted.has_error());
         const auto types = converted.value().types();
         REQUIRE(schema.child_types().size() == types.size());
@@ -1473,7 +1503,7 @@ TEST_CASE("ch_to_chunk: a Decimal of at most 38 digits is the engine's DECIMAL o
         auto values = std::make_shared<clickhouse::ColumnDecimal>(38, 2);
         values->Append(clickhouse::Int128{30});
         block.AppendColumn("dec_9_2", values);
-        auto converted = tsl::ch_to_chunk(res, {block}, by_position(block, named_types));
+        auto converted = ch_to_single_chunk(res, {block}, by_position(block, named_types));
         REQUIRE_FALSE(converted.has_error());
         const auto type = converted.value().types().front();
         REQUIRE(type.type() == logical_type::DECIMAL);
@@ -1504,7 +1534,7 @@ TEST_CASE("ch_to_chunk: a wire type without a reading is datatype_mismatch") {
             require_datatype_mismatch(make_block, 2, {{"attrs", "Map(String, UInt64)"}}, "attrs");
         }
         SECTION("discovery registers it as STRING") {
-            const auto schema = tsl::ch_to_struct(std::pmr::new_delete_resource(),
+            const auto schema = otterstax::backends::clickhouse::block_to_struct(std::pmr::new_delete_resource(),
                                                   make_block(0, 2),
                                                   {{"attrs", "Map(String, UInt64)"}});
             REQUIRE(schema.child_types().size() == 1);
@@ -1619,7 +1649,7 @@ TEST_CASE("ch_to_struct of a statement's header block is the chunk types of its 
         return block;
     };
 
-    const auto header = tsl::ch_to_struct(res, make_block(0), overrides);
+    const auto header = otterstax::backends::clickhouse::block_to_struct(res, make_block(0), overrides);
     REQUIRE(header.child_types().size() == 4);
     REQUIRE(header.child_types()[0].type() == logical_type::UBIGINT);
     REQUIRE(header.child_types()[0].alias() == "n");
@@ -1633,7 +1663,7 @@ TEST_CASE("ch_to_struct of a statement's header block is the chunk types of its 
     REQUIRE(header.child_types()[3].child_types()[1].alias() == "b");
 
     const std::vector<clickhouse::Block> blocks{make_block(3), make_block(2)};
-    auto converted = tsl::ch_to_chunk(res, blocks, by_position(blocks.front(), overrides));
+    auto converted = ch_to_single_chunk(res, blocks, by_position(blocks.front(), overrides));
     INFO(converted.error().what.c_str());
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
@@ -1680,7 +1710,7 @@ TEST_CASE("ch_to_chunk: declared types by position apply to the column at that p
     block.AppendColumn("past", tail);
     const std::vector<std::optional<std::string>> declared{"Bool", "Tuple(id Int32, label String)", std::nullopt};
 
-    auto converted = tsl::ch_to_chunk(res, std::vector<clickhouse::Block>{block}, declared);
+    auto converted = ch_to_single_chunk(res, std::vector<clickhouse::Block>{block}, declared);
     REQUIRE_FALSE(converted.has_error());
     const auto& chunk = converted.value();
     REQUIRE(chunk.size() == 2);
@@ -1701,7 +1731,171 @@ TEST_CASE("ch_to_chunk: declared types by position apply to the column at that p
     clickhouse::Block other;
     other.AppendColumn("ok", wide);
     auto kept =
-        tsl::ch_to_chunk(res, std::vector<clickhouse::Block>{other}, std::vector<std::optional<std::string>>{"Bool"});
+        ch_to_single_chunk(res, std::vector<clickhouse::Block>{other}, std::vector<std::optional<std::string>>{"Bool"});
     REQUIRE_FALSE(kept.has_error());
     CHECK(kept.value().types()[0].type() == logical_type::USMALLINT);
+}
+
+TEST_CASE("clickhouse::convert_blocks_to_pages: direct columnar conversion") {
+    auto* res = std::pmr::new_delete_resource();
+    components::casts::cast_registry_t casts(res);
+    components::casts::register_default_casts(casts);
+
+    SECTION("multi-page slicing splits across DEFAULT_VECTOR_CAPACITY boundary") {
+        constexpr std::size_t total = DEFAULT_VECTOR_CAPACITY * 2 + 17;
+        auto col_id = std::make_shared<clickhouse::ColumnInt32>();
+        auto col_val = std::make_shared<clickhouse::ColumnFloat64>();
+        for (std::size_t i = 0; i < total; ++i) {
+            col_id->Append(static_cast<int32_t>(i));
+            col_val->Append(static_cast<double>(i) * 0.5);
+        }
+        clickhouse::Block b1;
+        b1.AppendColumn("id", col_id);
+        b1.AppendColumn("val", col_val);
+
+        const std::vector<complex_logical_type> target{
+            complex_logical_type{logical_type::INTEGER, "id_out"},
+            complex_logical_type{logical_type::DOUBLE, "val_out"},
+        };
+        auto pages_res = otterstax::backends::clickhouse::convert_blocks_to_pages(
+            res, casts, "SELECT id, val FROM t", {b1}, target, {}, {}, false);
+        REQUIRE_FALSE(pages_res.has_error());
+        const auto& pages = pages_res.value();
+        REQUIRE(pages.size() == 3);
+        CHECK(pages[0].size() == DEFAULT_VECTOR_CAPACITY);
+        CHECK(pages[1].size() == DEFAULT_VECTOR_CAPACITY);
+        CHECK(pages[2].size() == 17);
+        CHECK(pages[0].types()[0].alias() == "id_out");
+        CHECK(pages[0].types()[1].alias() == "val_out");
+
+        std::size_t seen = 0;
+        for (const auto& page : pages) {
+            REQUIRE(page.size() <= DEFAULT_VECTOR_CAPACITY);
+            for (std::uint64_t r = 0; r < page.size(); ++r) {
+                CHECK(page.data[0].get_value<int32_t>(r) == static_cast<int32_t>(seen));
+                CHECK(page.data[1].get_value<double>(r) == Catch::Approx(static_cast<double>(seen) * 0.5));
+                ++seen;
+            }
+        }
+        CHECK(seen == total);
+    }
+
+    SECTION("direct widening, Bool, Nullable and LowCardinality") {
+        auto col_i32 = make_nullable<clickhouse::ColumnInt32, int32_t>({10, std::nullopt, -7});
+        auto col_flag = std::make_shared<clickhouse::ColumnUInt8>();
+        col_flag->Append(1);
+        col_flag->Append(0);
+        col_flag->Append(2);
+        auto col_lc = std::make_shared<clickhouse::ColumnLowCardinalityT<clickhouse::ColumnNullableT<clickhouse::ColumnString>>>();
+        col_lc->Append("alpha");
+        col_lc->Append(std::nullopt);
+        col_lc->Append("beta");
+        clickhouse::Block block;
+        block.AppendColumn("n", col_i32);
+        block.AppendColumn("ok", col_flag);
+        block.AppendColumn("tag", col_lc);
+
+        const std::vector<complex_logical_type> target{
+            complex_logical_type{logical_type::BIGINT, "n"},
+            complex_logical_type{logical_type::BOOLEAN, "ok"},
+            complex_logical_type{logical_type::TEXT, "tag"},
+        };
+        auto pages_res = otterstax::backends::clickhouse::convert_blocks_to_pages(
+            res, casts, "SELECT n, ok, tag FROM t", {block}, target, {}, {}, false);
+        REQUIRE_FALSE(pages_res.has_error());
+        REQUIRE(pages_res.value().size() == 1);
+        const auto& page = pages_res.value()[0];
+        REQUIRE(page.size() == 3);
+        CHECK(page.types()[0].type() == logical_type::BIGINT);
+        CHECK(page.data[0].get_value<int64_t>(0) == 10);
+        CHECK(page.data[0].is_null(1));
+        CHECK(page.data[0].get_value<int64_t>(2) == -7);
+        CHECK(page.types()[1].type() == logical_type::BOOLEAN);
+        CHECK(page.data[1].get_value<bool>(0));
+        CHECK_FALSE(page.data[1].get_value<bool>(1));
+        CHECK(page.data[1].get_value<bool>(2));
+        CHECK(page.types()[2].type() == logical_type::TEXT);
+        CHECK(page.data[2].get_value<std::string_view>(0) == "alpha");
+        CHECK(page.data[2].is_null(1));
+        CHECK(page.data[2].get_value<std::string_view>(2) == "beta");
+    }
+
+    SECTION("named Tuple preserved from declared_remote_types") {
+        auto id = std::make_shared<clickhouse::ColumnInt32>();
+        id->Append(42);
+        auto name = std::make_shared<clickhouse::ColumnString>();
+        name->Append("alice");
+        auto tup = std::make_shared<clickhouse::ColumnTuple>(std::vector<clickhouse::ColumnRef>{id, name});
+        clickhouse::Block block;
+        block.AppendColumn("rec", tup);
+
+        const std::vector<std::optional<std::string>> declared{"Tuple(id Int32, name String)"};
+        auto as_ans = otterstax::backends::clickhouse::convert_blocks_to_pages(
+            res, casts, "SELECT rec FROM t", {block}, {}, declared, {}, true);
+        REQUIRE_FALSE(as_ans.has_error());
+        REQUIRE(as_ans.value().size() == 1);
+        const auto types = as_ans.value()[0].types();
+        REQUIRE(!types.empty());
+        const auto& type = types[0];
+        REQUIRE(type.type() == logical_type::STRUCT);
+        REQUIRE(type.child_types().size() == 2);
+        CHECK(type.child_types()[0].alias() == "id");
+        CHECK(type.child_types()[1].alias() == "name");
+        CHECK(otterstax::test::cell(as_ans.value()[0], 0, 0).child(0).value<int32_t>() == 42);
+        CHECK(otterstax::test::cell(as_ans.value()[0], 0, 0).child(1).value<std::string_view>() == "alice");
+    }
+
+    SECTION("column count mismatch returns datatype_mismatch") {
+        auto col = std::make_shared<clickhouse::ColumnInt32>();
+        col->Append(1);
+        clickhouse::Block block;
+        block.AppendColumn("a", col);
+
+        const std::vector<complex_logical_type> target{
+            complex_logical_type{logical_type::INTEGER, "a"},
+            complex_logical_type{logical_type::INTEGER, "b"},
+        };
+        auto pages_res = otterstax::backends::clickhouse::convert_blocks_to_pages(
+            res, casts, "SELECT a FROM t", {block}, target, {}, {}, false);
+        REQUIRE(pages_res.has_error());
+        CHECK(pages_res.error().type == core::error_code_t::datatype_mismatch);
+        CHECK(std::string_view{pages_res.error().what}.find("answered 1 columns where 2 are expected") !=
+              std::string_view::npos);
+    }
+
+    SECTION("rare mismatch uses cast_column_fallback") {
+        auto col = std::make_shared<clickhouse::ColumnInt32>();
+        col->Append(12);
+        col->Append(-5);
+        clickhouse::Block block;
+        block.AppendColumn("n", col);
+
+        const std::vector<complex_logical_type> target{
+            complex_logical_type{logical_type::DOUBLE, "n_dbl"},
+        };
+        auto pages_res = otterstax::backends::clickhouse::convert_blocks_to_pages(
+            res, casts, "SELECT n FROM t", {block}, target, {}, {}, false);
+        REQUIRE_FALSE(pages_res.has_error());
+        REQUIRE(pages_res.value().size() == 1);
+        const auto& page = pages_res.value()[0];
+        REQUIRE(page.size() == 2);
+        CHECK(page.types()[0].type() == logical_type::DOUBLE);
+        CHECK(page.types()[0].alias() == "n_dbl");
+        CHECK(page.data[0].get_value<double>(0) == Catch::Approx(12.0));
+        CHECK(page.data[0].get_value<double>(1) == Catch::Approx(-5.0));
+    }
+
+    SECTION("empty result returns empty page vector") {
+        auto col = std::make_shared<clickhouse::ColumnInt32>();
+        clickhouse::Block block;
+        block.AppendColumn("a", col);
+
+        const std::vector<complex_logical_type> target{
+            complex_logical_type{logical_type::INTEGER, "a"},
+        };
+        auto pages_res = otterstax::backends::clickhouse::convert_blocks_to_pages(
+            res, casts, "SELECT a FROM t WHERE 0", {block}, target, {}, {}, false);
+        REQUIRE_FALSE(pages_res.has_error());
+        CHECK(pages_res.value().empty());
+    }
 }

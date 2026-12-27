@@ -3,9 +3,6 @@ add_subdirectory(federation)
 
 set(OTTERBRIX_HEADERS
     backend_type.hpp
-    translators/input/mysql_to_chunk.hpp
-    translators/input/pg_to_chunk.hpp
-    translators/input/ch_to_chunk.hpp
     translators/input/arrow_to_chunk.hpp
     translators/input/parquet_to_chunk.hpp
     translators/input/csv_to_chunk.hpp
@@ -27,9 +24,6 @@ set(OTTERBRIX_HEADERS
 )
 
 set(OTTERBRIX_SOURCES
-    translators/input/mysql_to_chunk.cpp
-    translators/input/pg_to_chunk.cpp
-    translators/input/ch_to_chunk.cpp
     translators/input/arrow_to_chunk.cpp
     translators/input/parquet_to_chunk.cpp
     translators/input/csv_to_chunk.cpp

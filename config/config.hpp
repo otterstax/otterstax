@@ -119,7 +119,7 @@ struct ServiceConfig {
     std::string timezone = "UTC";
     // Remote backends + s3 aliases parsed from the `connections:` section of the
     // same config file. Single source of truth for connections — opened once at
-    // startup: the backends by remote_backends_t::open, the s3 aliases by
+    // startup: the backends by backend_manager_t::open, the s3 aliases by
     // backends::register_s3_aliases.
     ConnectionsConfig connections;
 };

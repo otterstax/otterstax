@@ -488,7 +488,7 @@ TEST_CASE("remote INSERT keeps backend defaults across write batches") {
             continue;
         }
         CAPTURE(d.connection);
-        const auto limit = otterstax::federation::max_rows_per_write(d.kind);
+        const auto limit = otterstax::backends::max_rows_per_write(d.kind);
         const auto name = table_of(d, "orders");
         const auto values = "INSERT INTO " + name + " (id, note) VALUES ";
         std::string sql = values + "(1, DEFAULT)";
@@ -523,7 +523,7 @@ TEST_CASE("remote INSERT: two statements in one transaction keep their own DEFAU
             continue;
         }
         CAPTURE(d.connection);
-        const auto limit = otterstax::federation::max_rows_per_write(d.kind);
+        const auto limit = otterstax::backends::max_rows_per_write(d.kind);
         const auto name = table_of(d, "orders");
         const auto values = "INSERT INTO " + name + " (id, note) VALUES ";
         std::string first = values + "(1, DEFAULT)";

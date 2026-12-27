@@ -15,7 +15,6 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
-#include "otterbrix/translators/input/pg_to_chunk.hpp"
 #include "types.hpp"
 #include "utility/asio_error.hpp"
 #include "utility/function_ref.hpp"
@@ -27,6 +26,7 @@
 #include <chrono>
 #include <concepts>
 #include <coroutine>
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <memory_resource>
@@ -38,6 +38,7 @@ namespace pg {
     using asio::awaitable;
     using asio::co_spawn;
     using asio::use_awaitable;
+    using components::vector::data_chunk_t;
 
     // RAII wrapper for PGresult
     struct PGResultDeleter {
@@ -56,6 +57,28 @@ namespace pg {
         }
     };
     using PGConnPtr = std::unique_ptr<PGconn, PGConnDeleter>;
+
+    enum class stream_step_t : std::uint8_t
+    {
+        keep_going,
+        stop_cancel,
+        stop_error
+    };
+
+    enum class stream_outcome_t : std::uint8_t
+    {
+        eof,
+        cancelled,
+        timed_out,
+        error,
+        unsupported
+    };
+
+    struct stream_result_t {
+        stream_outcome_t outcome{stream_outcome_t::eof};
+        core::error_t error{core::error_t::no_error()};
+        bool connection_dropped{false};
+    };
 
     // Every failure a connector can report travels as a core::error_t value:
     // connect()/tryReconnect() return it, and each runQuery overload resolves to
@@ -84,7 +107,17 @@ namespace pg {
         virtual void cancel() noexcept {}
         virtual void set_connect_timeout(std::chrono::milliseconds) noexcept {}
         virtual void set_statement_timeout(std::chrono::milliseconds) noexcept {}
+        virtual std::chrono::milliseconds statement_timeout() const noexcept { return std::chrono::milliseconds{0}; }
         virtual bool last_error_timed_out() const noexcept { return false; }
+
+        // Streams single-row PGresult slices via PQsetSingleRowMode; returns unsupported on mocks.
+        virtual stream_result_t streamQuery(std::string_view,
+                                            bool,
+                                            std::chrono::steady_clock::time_point,
+                                            otterstax::function_ref_t<bool()>,
+                                            otterstax::function_ref_t<stream_step_t(PGresult*)>) {
+            return stream_result_t{stream_outcome_t::unsupported, core::error_t::no_error(), false};
+        }
 
         virtual asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>>
         runQuery(std::string_view query,
@@ -112,7 +145,14 @@ namespace pg {
         void set_statement_timeout(std::chrono::milliseconds timeout) noexcept override {
             statement_timeout_ = timeout;
         }
+        std::chrono::milliseconds statement_timeout() const noexcept override { return statement_timeout_; }
         bool last_error_timed_out() const noexcept override { return last_timed_out_; }
+
+        stream_result_t streamQuery(std::string_view query,
+                                    bool in_transaction,
+                                    std::chrono::steady_clock::time_point deadline,
+                                    otterstax::function_ref_t<bool()> should_cancel,
+                                    otterstax::function_ref_t<stream_step_t(PGresult*)> on_result) override;
 
         asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>>
         runQuery(std::string_view query,
@@ -202,7 +242,7 @@ namespace pg {
     // connector produces on the io thread.
     using connector_factory = std::unique_ptr<IConnector> (*)(std::pmr::memory_resource*, connect_params, std::string);
 
-    // The real connector, as production builds it (remote_backends_t's default factory).
+    // The real connector, as production builds it (backend_manager_t's default factory).
     std::unique_ptr<IConnector>
     make_pg_connector(std::pmr::memory_resource* resource, connect_params params, std::string alias);
 } // namespace pg

@@ -34,6 +34,7 @@ add_library(catalog
 )
 
 target_link_libraries(catalog PUBLIC
+    backends_common
     catalog_discovery
     otterstax_federation
     otterbrix_local

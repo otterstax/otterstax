@@ -4,7 +4,7 @@
 // Startup policy for opening configured backends: a backend that is not ready
 // is retried and, when it stays down, skipped; an answer it cannot be used with
 // is skipped at once; a descriptor the connector can never accept aborts startup
-// before any attempt (remote_backends_t::open). The verdict is the attempt's own,
+// before any attempt (backend_manager_t::open). The verdict is the attempt's own,
 // never a reading of the error's code.
 
 #include "backends/connection_retry.hpp"

@@ -2,9 +2,8 @@
 // Copyright 2025-2026  OtterStax
 //
 // Google Benchmark targets for the data-translation hot paths:
-//   ch_to_chunk        — ClickHouse Block → data_chunk_t
+//   ch_to_chunk        — ClickHouse Block → data_chunk_t pages
 //   pg_to_struct       — PGresult* schema → complex_logical_type (schema only)
-//   merge_schemas      — merge multiple column-schema vectors into one
 //   chunk_to_arrow     — data_chunk_t schema → arrow::Schema (both overloads)
 //   chunk_to_record_batch + ipc payload — the Flight SQL data pipeline
 //
@@ -14,10 +13,11 @@
 // (tests/unit/translators/pg_result_fixture.cpp); this suite measures only its
 // schema dispatch.
 
-#include "otterbrix/translators/input/ch_to_chunk.hpp"
-#include "otterbrix/translators/input/mysql_to_chunk.hpp"
-#include "otterbrix/translators/input/pg_to_chunk.hpp"
+#include "backends/clickhouse/chunk_converter.hpp"
+#include "backends/postgresql/chunk_converter.hpp"
 #include "otterbrix/translators/output/chunk_to_arrow.hpp"
+
+#include <components/casts/default_casts.hpp>
 
 #include <arrow/ipc/writer.h>
 
@@ -83,15 +83,17 @@ std::shared_ptr<arrow::Schema> arrow_schema_or_skip(benchmark::State& state,
 
 static void BM_ch_to_chunk_100(benchmark::State& state) {
     auto* res = std::pmr::new_delete_resource();
+    components::casts::cast_registry_t casts(res);
+    components::casts::register_default_casts(casts);
     auto block = make_ch_block(100);
     const std::vector<clickhouse::Block> blocks{block};
     for (auto _ : state) {
-        auto chunk = tsl::ch_to_chunk(res, blocks, {});
-        if (chunk.has_error()) {
-            state.SkipWithError(chunk.error().what.c_str());
+        auto pages = otterstax::backends::clickhouse::convert_blocks_to_pages(res, casts, "SELECT", blocks, {}, {}, {}, true);
+        if (pages.has_error()) {
+            state.SkipWithError(pages.error().what.c_str());
             break;
         }
-        benchmark::DoNotOptimize(chunk);
+        benchmark::DoNotOptimize(pages);
     }
     state.SetItemsProcessed(state.iterations() * 100);
 }
@@ -99,15 +101,17 @@ BENCHMARK(BM_ch_to_chunk_100);
 
 static void BM_ch_to_chunk_1k(benchmark::State& state) {
     auto* res = std::pmr::new_delete_resource();
+    components::casts::cast_registry_t casts(res);
+    components::casts::register_default_casts(casts);
     auto block = make_ch_block(1000);
     const std::vector<clickhouse::Block> blocks{block};
     for (auto _ : state) {
-        auto chunk = tsl::ch_to_chunk(res, blocks, {});
-        if (chunk.has_error()) {
-            state.SkipWithError(chunk.error().what.c_str());
+        auto pages = otterstax::backends::clickhouse::convert_blocks_to_pages(res, casts, "SELECT", blocks, {}, {}, {}, true);
+        if (pages.has_error()) {
+            state.SkipWithError(pages.error().what.c_str());
             break;
         }
-        benchmark::DoNotOptimize(chunk);
+        benchmark::DoNotOptimize(pages);
     }
     state.SetItemsProcessed(state.iterations() * 1000);
 }
@@ -115,15 +119,17 @@ BENCHMARK(BM_ch_to_chunk_1k);
 
 static void BM_ch_to_chunk_10k(benchmark::State& state) {
     auto* res = std::pmr::new_delete_resource();
+    components::casts::cast_registry_t casts(res);
+    components::casts::register_default_casts(casts);
     auto block = make_ch_block(10000);
     const std::vector<clickhouse::Block> blocks{block};
     for (auto _ : state) {
-        auto chunk = tsl::ch_to_chunk(res, blocks, {});
-        if (chunk.has_error()) {
-            state.SkipWithError(chunk.error().what.c_str());
+        auto pages = otterstax::backends::clickhouse::convert_blocks_to_pages(res, casts, "SELECT", blocks, {}, {}, {}, true);
+        if (pages.has_error()) {
+            state.SkipWithError(pages.error().what.c_str());
             break;
         }
-        benchmark::DoNotOptimize(chunk);
+        benchmark::DoNotOptimize(pages);
     }
     state.SetItemsProcessed(state.iterations() * 10000);
 }
@@ -131,15 +137,17 @@ BENCHMARK(BM_ch_to_chunk_10k);
 
 static void BM_ch_to_chunk_100k(benchmark::State& state) {
     auto* res = std::pmr::new_delete_resource();
+    components::casts::cast_registry_t casts(res);
+    components::casts::register_default_casts(casts);
     auto block = make_ch_block(100000);
     const std::vector<clickhouse::Block> blocks{block};
     for (auto _ : state) {
-        auto chunk = tsl::ch_to_chunk(res, blocks, {});
-        if (chunk.has_error()) {
-            state.SkipWithError(chunk.error().what.c_str());
+        auto pages = otterstax::backends::clickhouse::convert_blocks_to_pages(res, casts, "SELECT", blocks, {}, {}, {}, true);
+        if (pages.has_error()) {
+            state.SkipWithError(pages.error().what.c_str());
             break;
         }
-        benchmark::DoNotOptimize(chunk);
+        benchmark::DoNotOptimize(pages);
     }
     state.SetItemsProcessed(state.iterations() * 100000);
 }
@@ -148,14 +156,16 @@ BENCHMARK(BM_ch_to_chunk_100k);
 // Multi-block: two blocks of 5 000 rows each = 10 000 total.
 static void BM_ch_to_chunk_multiblock_10k(benchmark::State& state) {
     auto* res = std::pmr::new_delete_resource();
+    components::casts::cast_registry_t casts(res);
+    components::casts::register_default_casts(casts);
     std::vector<clickhouse::Block> blocks{make_ch_block(5000), make_ch_block(5000)};
     for (auto _ : state) {
-        auto chunk = tsl::ch_to_chunk(res, blocks, {});
-        if (chunk.has_error()) {
-            state.SkipWithError(chunk.error().what.c_str());
+        auto pages = otterstax::backends::clickhouse::convert_blocks_to_pages(res, casts, "SELECT", blocks, {}, {}, {}, true);
+        if (pages.has_error()) {
+            state.SkipWithError(pages.error().what.c_str());
             break;
         }
-        benchmark::DoNotOptimize(chunk);
+        benchmark::DoNotOptimize(pages);
     }
     state.SetItemsProcessed(state.iterations() * 10000);
 }
@@ -166,7 +176,7 @@ static void BM_ch_to_struct(benchmark::State& state) {
     auto* res  = std::pmr::new_delete_resource();
     auto block = make_ch_block(0); // zero rows, schema present
     for (auto _ : state) {
-        auto s = tsl::ch_to_struct(res, block, {});
+        auto s = otterstax::backends::clickhouse::block_to_struct(res, block, {});
         benchmark::DoNotOptimize(s);
     }
 }
@@ -198,57 +208,14 @@ BENCHMARK(BM_chunk_to_arrow_schema_50col);
 static void BM_pg_to_struct(benchmark::State& state) {
     auto*     res = std::pmr::new_delete_resource();
     PGresult* r   = PQmakeEmptyPGresult(nullptr, PGRES_TUPLES_OK);
+    otterstax::backends::postgresql::pg_enum_oid_map empty_enums;
     for (auto _ : state) {
-        auto s = tsl::pg_to_struct(res, r);
+        auto s = otterstax::backends::postgresql::result_to_struct(res, r, empty_enums);
         benchmark::DoNotOptimize(s);
     }
     PQclear(r);
 }
 BENCHMARK(BM_pg_to_struct);
-
-// ── merge_schemas ─────────────────────────────────────────────────────────────
-// Called when OtterStax needs to unify the schemas of multiple result sets from
-// the same backend (e.g. paginated fetches) before constructing the data_chunk_t.
-
-static void BM_merge_schemas_2x3col(benchmark::State& state) {
-    std::pmr::unsynchronized_pool_resource pool;
-    std::pmr::vector<std::pmr::vector<complex_logical_type>> schemas(&pool);
-    for (int s = 0; s < 2; ++s) {
-        std::pmr::vector<complex_logical_type> schema(&pool);
-        schema.emplace_back(logical_type::INTEGER);
-        schema.back().set_alias("id_" + std::to_string(s));
-        schema.emplace_back(logical_type::DOUBLE);
-        schema.back().set_alias("score_" + std::to_string(s));
-        schema.emplace_back(logical_type::TEXT);
-        schema.back().set_alias("name_" + std::to_string(s));
-        schemas.push_back(std::move(schema));
-    }
-    for (auto _ : state) {
-        auto merged = tsl::merge_schemas(schemas);
-        benchmark::DoNotOptimize(merged);
-    }
-    state.SetItemsProcessed(state.iterations() * 6);
-}
-BENCHMARK(BM_merge_schemas_2x3col);
-
-static void BM_merge_schemas_5x6col(benchmark::State& state) {
-    std::pmr::unsynchronized_pool_resource pool;
-    std::pmr::vector<std::pmr::vector<complex_logical_type>> schemas(&pool);
-    for (int s = 0; s < 5; ++s) {
-        std::pmr::vector<complex_logical_type> schema(&pool);
-        for (int c = 0; c < 6; ++c) {
-            schema.emplace_back(logical_type::INTEGER);
-            schema.back().set_alias("s" + std::to_string(s) + "_c" + std::to_string(c));
-        }
-        schemas.push_back(std::move(schema));
-    }
-    for (auto _ : state) {
-        auto merged = tsl::merge_schemas(schemas);
-        benchmark::DoNotOptimize(merged);
-    }
-    state.SetItemsProcessed(state.iterations() * 30);
-}
-BENCHMARK(BM_merge_schemas_5x6col);
 
 // ── chunk_to_arrow schema: vector overload ────────────────────────────────────
 // The existing BM_chunk_to_arrow_schema_* benchmarks test the struct overload.
@@ -294,29 +261,33 @@ BENCHMARK(BM_chunk_to_arrow_schema_vec_50col);
 
 static void BM_flight_wire_full_100(benchmark::State& state) {
     auto* res = std::pmr::new_delete_resource();
+    components::casts::cast_registry_t casts(res);
+    components::casts::register_default_casts(casts);
     auto block = make_ch_block(100);
     const std::vector<clickhouse::Block> blocks{block};
-    auto struct_t = tsl::ch_to_struct(res, block, {});
+    auto struct_t = otterstax::backends::clickhouse::block_to_struct(res, block, {});
     auto schema = arrow_schema_or_skip(state, res, struct_t);
     if (!schema) {
         return;
     }
     const auto options = arrow::ipc::IpcWriteOptions::Defaults();
     for (auto _ : state) {
-        auto converted = tsl::ch_to_chunk(res, blocks, {});
+        auto converted = otterstax::backends::clickhouse::convert_blocks_to_pages(res, casts, "SELECT", blocks, {}, {}, {}, true);
         if (converted.has_error()) {
             state.SkipWithError(converted.error().what.c_str());
             break;
         }
-        auto batch = chunk_to_record_batch(res, converted.value());
-        if (batch.has_error()) {
-            state.SkipWithError(batch.error().what.c_str());
-            break;
+        for (const auto& page : converted.value()) {
+            auto batch = chunk_to_record_batch(res, page);
+            if (batch.has_error()) {
+                state.SkipWithError(batch.error().what.c_str());
+                break;
+            }
+            arrow::ipc::IpcPayload payload;
+            auto status = arrow::ipc::GetRecordBatchPayload(*batch.value(), options, &payload);
+            benchmark::DoNotOptimize(status);
+            benchmark::DoNotOptimize(payload.metadata);
         }
-        arrow::ipc::IpcPayload payload;
-        auto status = arrow::ipc::GetRecordBatchPayload(*batch.value(), options, &payload);
-        benchmark::DoNotOptimize(status);
-        benchmark::DoNotOptimize(payload.metadata);
     }
     state.SetItemsProcessed(state.iterations() * 100);
 }
@@ -324,29 +295,33 @@ BENCHMARK(BM_flight_wire_full_100);
 
 static void BM_flight_wire_full_1k(benchmark::State& state) {
     auto* res = std::pmr::new_delete_resource();
+    components::casts::cast_registry_t casts(res);
+    components::casts::register_default_casts(casts);
     auto block = make_ch_block(1000);
     const std::vector<clickhouse::Block> blocks{block};
-    auto struct_t = tsl::ch_to_struct(res, block, {});
+    auto struct_t = otterstax::backends::clickhouse::block_to_struct(res, block, {});
     auto schema = arrow_schema_or_skip(state, res, struct_t);
     if (!schema) {
         return;
     }
     const auto options = arrow::ipc::IpcWriteOptions::Defaults();
     for (auto _ : state) {
-        auto converted = tsl::ch_to_chunk(res, blocks, {});
+        auto converted = otterstax::backends::clickhouse::convert_blocks_to_pages(res, casts, "SELECT", blocks, {}, {}, {}, true);
         if (converted.has_error()) {
             state.SkipWithError(converted.error().what.c_str());
             break;
         }
-        auto batch = chunk_to_record_batch(res, converted.value());
-        if (batch.has_error()) {
-            state.SkipWithError(batch.error().what.c_str());
-            break;
+        for (const auto& page : converted.value()) {
+            auto batch = chunk_to_record_batch(res, page);
+            if (batch.has_error()) {
+                state.SkipWithError(batch.error().what.c_str());
+                break;
+            }
+            arrow::ipc::IpcPayload payload;
+            auto status = arrow::ipc::GetRecordBatchPayload(*batch.value(), options, &payload);
+            benchmark::DoNotOptimize(status);
+            benchmark::DoNotOptimize(payload.metadata);
         }
-        arrow::ipc::IpcPayload payload;
-        auto status = arrow::ipc::GetRecordBatchPayload(*batch.value(), options, &payload);
-        benchmark::DoNotOptimize(status);
-        benchmark::DoNotOptimize(payload.metadata);
     }
     state.SetItemsProcessed(state.iterations() * 1000);
 }
@@ -354,29 +329,33 @@ BENCHMARK(BM_flight_wire_full_1k);
 
 static void BM_flight_wire_full_10k(benchmark::State& state) {
     auto* res = std::pmr::new_delete_resource();
+    components::casts::cast_registry_t casts(res);
+    components::casts::register_default_casts(casts);
     auto block = make_ch_block(10000);
     const std::vector<clickhouse::Block> blocks{block};
-    auto struct_t = tsl::ch_to_struct(res, block, {});
+    auto struct_t = otterstax::backends::clickhouse::block_to_struct(res, block, {});
     auto schema = arrow_schema_or_skip(state, res, struct_t);
     if (!schema) {
         return;
     }
     const auto options = arrow::ipc::IpcWriteOptions::Defaults();
     for (auto _ : state) {
-        auto converted = tsl::ch_to_chunk(res, blocks, {});
+        auto converted = otterstax::backends::clickhouse::convert_blocks_to_pages(res, casts, "SELECT", blocks, {}, {}, {}, true);
         if (converted.has_error()) {
             state.SkipWithError(converted.error().what.c_str());
             break;
         }
-        auto batch = chunk_to_record_batch(res, converted.value());
-        if (batch.has_error()) {
-            state.SkipWithError(batch.error().what.c_str());
-            break;
+        for (const auto& page : converted.value()) {
+            auto batch = chunk_to_record_batch(res, page);
+            if (batch.has_error()) {
+                state.SkipWithError(batch.error().what.c_str());
+                break;
+            }
+            arrow::ipc::IpcPayload payload;
+            auto status = arrow::ipc::GetRecordBatchPayload(*batch.value(), options, &payload);
+            benchmark::DoNotOptimize(status);
+            benchmark::DoNotOptimize(payload.metadata);
         }
-        arrow::ipc::IpcPayload payload;
-        auto status = arrow::ipc::GetRecordBatchPayload(*batch.value(), options, &payload);
-        benchmark::DoNotOptimize(status);
-        benchmark::DoNotOptimize(payload.metadata);
     }
     state.SetItemsProcessed(state.iterations() * 10000);
 }

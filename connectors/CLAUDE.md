@@ -6,16 +6,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `connectors/` provides raw connectivity. The SQL backends (`connectors/mysql/`, `connectors/postgresql/`, `connectors/clickhouse/`) are
 one connector class each — **one physical connection** — with no pool and no threads of their own: a
-federation backend agent (`otterbrix/federation/backend_agent.hpp`, see `otterbrix/federation/CLAUDE.md`)
+dialect session (`backends/clickhouse/session.hpp`, `backends/postgresql/session.hpp`, `backends/mysql/session.hpp`)
 owns one connector and the `io_context` it runs on. `connectors/file/` and `connectors/s3/` are `actor_zeta` actors
 (synchronous `enqueue_impl`), called from the query session and from `db::S3Manager` (`integration/s3`).
 
 Connections come from `config.yaml` once at startup (root `CLAUDE.md`, "Connection Config"):
-`backends::remote_backends_t::open` contributes `pool_size` agents per remote connection to its
+`backends::backend_manager_t::open` contributes `pool_size` agents per remote connection to its
 backend pool, each through the
 connector factory of its kind (`backends::connector_factories_t`: `mysql::make_mysql_connector`,
 `pg::make_pg_connector`, `ch::make_ch_connector`; tests pass mocks), and
-`backends::register_s3_aliases` (`backends/backends.hpp`) calls the s3 actor's `add_credentials`.
+`backends::register_s3_aliases` (`backends/backend_manager.hpp`) calls the s3 actor's `add_credentials`.
 
 ## Structure
 
@@ -159,7 +159,7 @@ These are `actor_zeta::actor_mixin` actors whose handlers run synchronously:
 1. Implement `IConnector` + a `make_*_connector` factory (follow `connectors/mysql/connector.hpp`) and a
    `connectors/<backend>/errors.hpp` mapping the server's codes.
 2. Add a descriptor + parsing section in `config/connections/` and a factory in
-   `backends::connector_factories_t`; build its agents in `remote_backends_t::open`.
+   `backends::connector_factories_t`; build its agents in `backend_manager_t::open`.
 3. Teach `federation::backend_agent_t` the connector (read / write / transaction steps / discover), add
    a `backend_type_t` value (`otterbrix/backend_type.hpp`), its input translator
    (`otterbrix/translators/input/`) and its dialect in `sql_gen`.

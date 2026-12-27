@@ -26,7 +26,7 @@ namespace otterstax::backends {
         unreachable,
         // The backend answered, but what it answered cannot be used: the same
         // answer comes back on every attempt, so it is not retried; the backend
-        // is left out. (remote_backends_t::open reports a session the server
+        // is left out. (backend_manager_t::open reports a session the server
         // opened with settings it cannot be written under — MySQL's sql_mode
         // NO_BACKSLASH_ESCAPES, backend_agent_t::session_refused() — as
         // unusable, every other failure of its attempt, the connect and the
@@ -47,7 +47,7 @@ namespace otterstax::backends {
     // Either way a backend that did not open is reported as `false`: the server
     // still starts, without that backend, and the failure is already in the log.
     // A configuration error is not this helper's: the descriptor is checked
-    // before the first attempt (remote_backends_t::open), so nothing an attempt
+    // before the first attempt (backend_manager_t::open), so nothing an attempt
     // answers can abort startup.
     //
     // `sleep_for` takes the std::chrono::milliseconds to wait between attempts.

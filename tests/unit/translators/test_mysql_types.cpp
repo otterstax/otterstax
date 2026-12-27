@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025-2026  OtterStax
 
-#include "otterbrix/translators/input/mysql_to_chunk.hpp"
+#include "backends/mysql/chunk_converter.hpp"
 #include "../../mock/cell.hpp"
 
 #include <catch2/catch_all.hpp>
+#include <components/casts/default_casts.hpp>
 
 #include <boost/mysql/detail/access.hpp>
 #include <boost/mysql/detail/coldef_view.hpp>
@@ -40,7 +41,6 @@ using namespace components::types;
 // its rows arrived as BIGINT.
 
 namespace {
-
     struct my_col {
         std::string name;
         column_type type;
@@ -105,11 +105,30 @@ namespace {
 
     // The type one column of that shape is discovered as.
     logical_type discovered_type(column_type type, bool is_unsigned) {
-        auto schema = tsl::mysql_to_struct(std::pmr::new_delete_resource(), make_results({{"c", type, is_unsigned}}));
+        auto schema = otterstax::backends::mysql::results_to_struct(std::pmr::new_delete_resource(),
+                                                                    make_results({{"c", type, is_unsigned}}));
         REQUIRE_FALSE(schema.has_error());
         REQUIRE(schema.value().type() == logical_type::STRUCT);
         REQUIRE(schema.value().child_types().size() == 1);
         return schema.value().child_types().front().type();
+    }
+
+    core::result_wrapper_t<components::vector::data_chunk_t>
+    mysql_to_single_chunk(std::pmr::memory_resource* res, const boost::mysql::results& results) {
+        components::casts::cast_registry_t casts(res);
+        components::casts::register_default_casts(casts);
+        auto pages = otterstax::backends::mysql::convert_results_to_pages(res, casts, "SELECT", results, {}, {}, true);
+        if (pages.has_error()) {
+            return pages.error();
+        }
+        if (pages.value().empty()) {
+            std::pmr::vector<complex_logical_type> empty_types(res);
+            components::vector::data_chunk_t empty(res, empty_types, 1);
+            empty.set_cardinality(0);
+            return empty;
+        }
+        REQUIRE(pages.value().size() == 1);
+        return std::move(pages.value().front());
     }
 
     // Every type MySQL/MariaDB can report on the wire.
@@ -124,7 +143,6 @@ namespace {
             column_type::unknown};
         return types;
     }
-
 } // namespace
 
 // ── the agreement: one map, so discovery and execute cannot disagree ─────────
@@ -134,9 +152,9 @@ TEST_CASE("mysql discovery types every column exactly as the data path types it"
     for (auto type : all_column_types()) {
         for (bool is_unsigned : {false, true}) {
             INFO("column type = " << type << ", unsigned = " << is_unsigned);
-            auto result = make_results({{"c", type, is_unsigned}});
-            auto chunk = tsl::mysql_to_chunk(resource, result);
-            auto schema = tsl::mysql_to_struct(resource, result);
+            auto result = make_results({{"c", type, is_unsigned}}, {{std::nullopt}});
+            auto chunk = mysql_to_single_chunk(resource, result);
+            auto schema = otterstax::backends::mysql::results_to_struct(resource, result);
 
             // A type the one table has no arm for is refused by BOTH paths, with
             // the same code: never a column registered without a type.
@@ -165,7 +183,7 @@ TEST_CASE("mysql discovery keeps every column name and order of the result set")
                                 {"amount", column_type::double_, false},
                                 {"status", column_type::varchar, false},
                                 {"ts", column_type::timestamp, false}});
-    auto schema = tsl::mysql_to_struct(resource, result);
+    auto schema = otterstax::backends::mysql::results_to_struct(resource, result);
     REQUIRE_FALSE(schema.has_error());
     const auto& fields = schema.value().child_types();
     REQUIRE(fields.size() == 4);
@@ -205,11 +223,11 @@ TEST_CASE("mysql types: TINYINT(1) is BOOLEAN") {
         INFO("unsigned = " << is_unsigned);
         auto result = make_results({{"active", column_type::tinyint, is_unsigned, 1}},
                                    {{std::string{"0"}}, {std::string{"1"}}, {std::string{"5"}}, {std::nullopt}});
-        auto schema = tsl::mysql_to_struct(resource, result);
+        auto schema = otterstax::backends::mysql::results_to_struct(resource, result);
         REQUIRE_FALSE(schema.has_error());
         REQUIRE(schema.value().child_types().front().type() == logical_type::BOOLEAN);
         CHECK(schema.value().child_types().front().alias() == "active");
-        auto chunk = tsl::mysql_to_chunk(resource, result);
+        auto chunk = mysql_to_single_chunk(resource, result);
         REQUIRE_FALSE(chunk.has_error());
         const auto& column = chunk.value().data[0];
         REQUIRE(column.type().type() == logical_type::BOOLEAN);
@@ -219,7 +237,8 @@ TEST_CASE("mysql types: TINYINT(1) is BOOLEAN") {
         CHECK(column.get_value<bool>(2));
         CHECK(column.is_null(3));
     }
-    auto wide = tsl::mysql_to_struct(resource, make_results({{"n", column_type::tinyint, false, 4}}));
+    auto wide = otterstax::backends::mysql::results_to_struct(resource,
+                                                              make_results({{"n", column_type::tinyint, false, 4}}));
     REQUIRE_FALSE(wide.has_error());
     CHECK(wide.value().child_types().front().type() == logical_type::TINYINT);
 }
@@ -282,7 +301,7 @@ TEST_CASE("mysql types: date and time values read as the engine's") {
                                  std::string{"2026-01-02 10:00:00"},
                                  std::string{"10:11:12"}},
                                 {std::nullopt, std::nullopt, std::nullopt, std::nullopt}});
-    auto chunk = tsl::mysql_to_chunk(resource, result);
+    auto chunk = mysql_to_single_chunk(resource, result);
     INFO((chunk.has_error() ? std::string{chunk.error().what.c_str()} : std::string{}));
     REQUIRE_FALSE(chunk.has_error());
     const auto& c = chunk.value();
@@ -306,7 +325,7 @@ TEST_CASE("mysql types: a zero date and a TIME past a day are refused") {
              {{"t", column_type::time, false, 10}, "25:00:00"},
              {{"t", column_type::time, false, 10}, "-01:00:00"}}) {
         INFO(text);
-        auto chunk = tsl::mysql_to_chunk(resource, make_results({column}, {{text}}));
+        auto chunk = mysql_to_single_chunk(resource, make_results({column}, {{text}}));
         REQUIRE(chunk.has_error());
         CHECK(chunk.error().type == core::error_code_t::numeric_value_out_of_range);
         CHECK(std::string{chunk.error().what.c_str()}.find("'" + column.name + "'") != std::string::npos);
@@ -317,14 +336,14 @@ TEST_CASE("mysql types: a zero date and a TIME past a day are refused") {
 // guessed at, and never registered as a column without a type.
 TEST_CASE("mysql types: an unknown column type is refused by both paths") {
     auto* resource = std::pmr::new_delete_resource();
-    auto result = make_results({{"mystery", column_type::unknown, false}});
+    auto result = make_results({{"mystery", column_type::unknown, false}}, {{std::nullopt}});
 
-    auto chunk = tsl::mysql_to_chunk(resource, result);
+    auto chunk = mysql_to_single_chunk(resource, result);
     REQUIRE(chunk.has_error());
     REQUIRE(chunk.error().type == core::error_code_t::unimplemented_yet);
     REQUIRE(std::string{chunk.error().what.c_str()}.find("mystery") != std::string::npos);
 
-    auto schema = tsl::mysql_to_struct(resource, result);
+    auto schema = otterstax::backends::mysql::results_to_struct(resource, result);
     REQUIRE(schema.has_error());
     REQUIRE(schema.error().type == core::error_code_t::unimplemented_yet);
     REQUIRE(std::string{schema.error().what.c_str()}.find("mystery") != std::string::npos);
@@ -335,7 +354,7 @@ TEST_CASE("mysql types: an unknown column type is refused by both paths") {
 // column-less affected-row carrier for it.
 TEST_CASE("mysql types: a result set without columns has an empty schema") {
     auto* resource = std::pmr::new_delete_resource();
-    auto schema = tsl::mysql_to_struct(resource, make_results({}));
+    auto schema = otterstax::backends::mysql::results_to_struct(resource, make_results({}));
     REQUIRE_FALSE(schema.has_error());
     REQUIRE(schema.value().type() == logical_type::STRUCT);
     REQUIRE(schema.value().child_types().empty());
@@ -344,7 +363,6 @@ TEST_CASE("mysql types: a result set without columns has an empty schema") {
 // ── DECIMAL ──────────────────────────────────────────────────────────────────
 
 namespace {
-
     components::types::int128_t unscaled_of(const otterstax::test::cell_t& value) {
         switch (value.type().to_physical_type()) {
             case physical_type::INT16:
@@ -357,7 +375,6 @@ namespace {
                 return value.value<components::types::int128_t>();
         }
     }
-
 } // namespace
 
 // DECIMAL(p, s) of at most 38 digits is the engine's DECIMAL(p, s), read off the column definition
@@ -372,8 +389,8 @@ TEST_CASE("mysql types: DECIMAL of at most 38 digits is the engine's DECIMAL of 
                                {{std::string{"12345678.12"}, std::string{"-42"},
                                  std::string{"1234567890123456789012345678.0123456789"}, std::string{"0.05"}},
                                 {std::string{"-0.50"}, std::nullopt, std::string{"-0.0000000001"}, std::string{"99999999.99"}}});
-    auto chunk = tsl::mysql_to_chunk(resource, result);
-    auto schema = tsl::mysql_to_struct(resource, result);
+    auto chunk = mysql_to_single_chunk(resource, result);
+    auto schema = otterstax::backends::mysql::results_to_struct(resource, result);
     INFO((chunk.has_error() ? chunk.error().what.c_str() : "converted"));
     REQUIRE_FALSE(chunk.has_error());
     REQUIRE_FALSE(schema.has_error());
@@ -408,7 +425,7 @@ TEST_CASE("mysql types: a DECIMAL wider than 38 digits is carried as its exact t
     auto* resource = std::pmr::new_delete_resource();
     const std::string sixty_five = std::string(35, '9') + "." + std::string(30, '1');
     auto result = make_results({{"huge", column_type::decimal, false, 67, 30}}, {{sixty_five}});
-    auto chunk = tsl::mysql_to_chunk(resource, result);
+    auto chunk = mysql_to_single_chunk(resource, result);
     REQUIRE_FALSE(chunk.has_error());
     REQUIRE(chunk.value().types().front().type() == logical_type::TEXT);
     REQUIRE(otterstax::test::cell(chunk.value(), 0, 0).value<std::string_view>() == sixty_five);
@@ -419,7 +436,7 @@ TEST_CASE("mysql types: a DECIMAL wider than 38 digits is carried as its exact t
 TEST_CASE("mysql types: a DECIMAL value past its declared precision is numeric_value_out_of_range") {
     auto* resource = std::pmr::new_delete_resource();
     auto result = make_results({{"price", column_type::decimal, false, 6, 2}}, {{std::string{"1234.56"}}});
-    auto chunk = tsl::mysql_to_chunk(resource, result);
+    auto chunk = mysql_to_single_chunk(resource, result);
     REQUIRE(chunk.has_error());
     REQUIRE(chunk.error().type == core::error_code_t::numeric_value_out_of_range);
     REQUIRE(std::string{chunk.error().what.c_str()}.find("price") != std::string::npos);

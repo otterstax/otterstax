@@ -2,7 +2,7 @@ project(runtime)
 
 # runtime_t (memory resource + every thread pool) and engine_t (the embedded
 # otterbrix engine over those pools): the first and the third module of the
-# process (runtime_t -> remote_backends_t -> engine_t, owned by main.cpp).
+# process (runtime_t -> backend_manager_t -> engine_t, owned by main.cpp).
 set(${PROJECT_NAME}_HEADERS
     runtime.hpp
     engine.hpp

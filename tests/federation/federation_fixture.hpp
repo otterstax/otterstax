@@ -3,15 +3,13 @@
 
 #pragma once
 
-// A real otterbrix engine (otterbrix::base_otterbrix_t) opened with OtterStax's connection actors in a
-// temporary directory: one actor per connection, over agents (backend_agent_t) on a pool of the
-// test's own, each agent over a fake connector (an IConnector of tests/mock's kind) that answers
-// from a fake server: canned tables, a log of every statement and transaction step. No live
-// backend is involved.
+// A real otterbrix engine opened with OtterStax's backend actors in a temporary
+// directory: one actor per connection over a backend_pool_t on a test scheduler, each
+// session backed by a fake connector answering from a fake server.
 
+#include "backends/common/backend_actor.hpp"
+#include "backends/common/backend_pool.hpp"
 #include "catalog/registration.hpp"
-#include "otterbrix/federation/alias_actor.hpp"
-#include "otterbrix/federation/backend_agent.hpp"
 #include "tests/mock/fake_backend.hpp"
 
 #include <actor-zeta/scheduler/sharing_scheduler.hpp>
@@ -38,11 +36,11 @@
 #include <set>
 #include <string>
 #include <thread>
-#include <variant>
 #include <vector>
 
 namespace fedtest {
     namespace fed = otterstax::federation;
+    namespace bk = otterstax::backends;
     namespace cat = otterstax::catalog;
     using components::types::complex_logical_type;
     using components::types::logical_type;
@@ -59,15 +57,11 @@ namespace fedtest {
         std::string name;
         backend_type_t kind;
         std::string database;
-        std::string schema; // PostgreSQL's config `schema:`
+        std::string schema;
         int pool_size{2};
-        std::string table{}; // config `table:`: the one table of the connection (empty: every table)
+        std::string table{};
     };
 
-    // The engine and the actors over fake servers: open() is main.cpp's startup (discovery,
-    // the agents and actors, the engine, the registration), reopen() a restart over the same
-    // directory, close() main's shutdown (the engine, the agents cancelled, the pool stopped, the
-    // actors).
     class fed_stack_t {
     public:
         explicit fed_stack_t(std::vector<connection_spec_t> specs)
@@ -88,7 +82,7 @@ namespace fedtest {
         }
 
         fake_backend_t& backend(const std::string& name) { return *backends_[index(name)]; }
-        fed::alias_actor_t& actor(const std::string& name) { return *actors_.at(index(name)); }
+        bk::backend_actor_t& actor(const std::string& name) { return *actors_.at(index(name)); }
 
         std::vector<cat::configured_connection_t> connections() {
             std::vector<cat::configured_connection_t> out;
@@ -98,45 +92,54 @@ namespace fedtest {
                                                            specs_[i].database,
                                                            specs_[i].schema,
                                                            specs_[i].table,
-                                                           i < actors_.size() ? actors_[i].get() : nullptr});
+                                                           i < actors_.size() ? actors_[i] : nullptr});
             }
             return out;
         }
 
-        // `reachable`: the connections whose discovery answers (all by default).
         void open(std::optional<std::set<std::string>> reachable = std::nullopt) {
             pool_ = std::make_unique<actor_zeta::scheduler::sharing_scheduler>(4, 1000);
             pool_->start();
             int number = 0;
             for (std::size_t i = 0; i < specs_.size(); ++i) {
                 const auto& spec = specs_[i];
-                std::vector<fed::backend_agent_ptr> agents;
+                const bool connect_now = !reachable || reachable->contains(spec.name);
+                bk::backend_key_t key{spec.kind, spec.name, "", "", spec.database};
+                auto group = std::make_unique<bk::backend_group_t>(&resource_, std::move(key), pool_.get());
+                std::vector<bk::session_ptr> sessions;
                 for (int a = 0; a < spec.pool_size; ++a) {
-                    agents.push_back(fake_agent(&resource_, spec.name, spec.kind, *backends_[i], ++number));
-                    // As remote_backends_t::open: each agent connects and checks its session (a MySQL
-                    // session's sql_mode) before it serves.
-                    if (!reachable || reachable->contains(spec.name)) {
-                        REQUIRE_FALSE(agents.back()->connect().contains_error());
+                    bk::session_ptr session;
+                    switch (spec.kind) {
+                        case backend_type_t::PostgreSQL:
+                            session = fake_pg_session(&resource_, spec.name, *backends_[i], ++number, &group->pool_.casts());
+                            break;
+                        case backend_type_t::MySQL:
+                            session =
+                                fake_mysql_session(&resource_, spec.name, *backends_[i], ++number, &group->pool_.casts());
+                            break;
+                        case backend_type_t::ClickHouse:
+                            session = fake_ch_session(&resource_, spec.name, *backends_[i], ++number, &group->pool_.casts());
+                            break;
                     }
+                    if (connect_now) {
+                        REQUIRE_FALSE(session->connect().contains_error());
+                    }
+                    sessions.push_back(std::move(session));
                 }
-                backend_pools_.push_back(std::make_unique<fed::backend_pool_t>(
-                    &resource_,
-                    fed::backend_key_t{spec.kind, spec.name, "", "", spec.database},
-                    pool_.get()));
-                backend_pools_.back()->add_agents(std::move(agents));
-                actors_.push_back(actor_zeta::spawn<fed::alias_actor_t>(&resource_,
-                                                                          fed::alias_t{spec.name, spec.kind},
-                                                                          registration_session_,
-                                                                          *backend_pools_.at(i)));
-                REQUIRE_FALSE(actors_.back()->construction_error().contains_error());
-                addresses_.push_back(actors_.back()->backend_address());
+                group->pool_.add_sessions(std::move(sessions));
+                auto a = actor_zeta::spawn<bk::backend_actor_t>(&resource_,
+                                                                bk::alias_t{spec.name, spec.kind},
+                                                                registration_session_,
+                                                                group->pool_);
+                REQUIRE_FALSE(a->construction_error().contains_error());
+                bk::backend_actor_t* actor_ptr = a.get();
+                group->actors_.push_back(std::move(a));
+                groups_.push_back(std::move(group));
+                actors_.push_back(actor_ptr);
+                addresses_.push_back(actor_ptr->backend_address());
             }
-            std::vector<fed::alias_actor_t*> peers;
-            for (auto& actor : actors_) {
-                peers.push_back(actor.get());
-            }
-            for (auto& actor : actors_) {
-                actor->set_peers(peers);
+            for (auto* a : actors_) {
+                a->set_peers(actors_);
             }
             std::vector<cat::connection_discovery_t> discoveries;
             for (const auto& connection : connections()) {
@@ -166,23 +169,22 @@ namespace fedtest {
             auto registered = cat::register_connections(&resource_, calls, registration_session_, discoveries);
             INFO(std::string{registered.what});
             REQUIRE_FALSE(registered.contains_error());
-            // The startup leaves a session without a place; the fixture's stands where the engine's tests do.
             ok("SET search_path = 'main.public';");
         }
 
         void close() {
             engine_.reset();
-            for (auto& actor : actors_) {
-                actor->set_peers({});
+            for (auto* a : actors_) {
+                a->set_peers({});
             }
-            for (auto& backend_pool : backend_pools_) {
-                backend_pool->cancel_all();
+            for (auto& group : groups_) {
+                group->pool_.cancel_all();
             }
             if (pool_) {
                 pool_->stop();
             }
             actors_.clear();
-            backend_pools_.clear();
+            groups_.clear();
             addresses_.clear();
             pool_.reset();
         }
@@ -197,7 +199,6 @@ namespace fedtest {
                                              const std::string& text) {
             return engine_->dispatcher()->execute_sql(session, text);
         }
-        // A statement that must succeed.
         components::cursor::cursor_t_ptr ok(const std::string& text) {
             auto cursor = sql(text);
             INFO(text << " -> " << (cursor->is_error() ? std::string{cursor->get_error().what} : std::string{"ok"}));
@@ -237,14 +238,13 @@ namespace fedtest {
         std::vector<std::unique_ptr<fake_backend_t>> backends_;
         components::session::session_id_t registration_session_;
         std::unique_ptr<actor_zeta::scheduler::sharing_scheduler> pool_;
-        std::vector<std::unique_ptr<fed::backend_pool_t>> backend_pools_;
-        std::vector<fed::alias_actor_ptr> actors_;
+        std::vector<std::unique_ptr<bk::backend_group_t>> groups_;
+        std::vector<bk::backend_actor_t*> actors_;
         std::vector<components::planner::backend_address_t> addresses_;
         std::optional<engine_t> engine_;
         components::session::session_id_t session_;
     };
 
-    // The rows of a cursor as text: one string per row, cells joined by '|', NULL as "null".
     inline std::vector<std::string> rows_of(const components::cursor::cursor_t_ptr& cursor) {
         std::vector<std::string> out;
         for (const auto& chunk : cursor->chunks()) {
@@ -285,7 +285,6 @@ namespace fedtest {
         return out;
     }
 
-    // The lines of `log` that start with `prefix`.
     inline std::vector<std::string> starting_with(const std::vector<std::string>& log, const std::string& prefix) {
         std::vector<std::string> out;
         for (const auto& line : log) {

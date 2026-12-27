@@ -26,7 +26,7 @@ namespace ch {
         // Pong Ping() waits for, every packet of a query. A backend that
         // accepted the connection and never answered therefore froze the
         // calling thread for good; at server start that is the startup thread
-        // inside remote_backends_t::open, and the wire-protocol
+        // inside backend_manager_t::open, and the wire-protocol
         // ports never came up. One bound for connect, recv and send: the 10 s
         // the MySQL connector gives a connect attempt. A running query does not
         // idle that long — the server sends a Progress packet every
@@ -181,25 +181,43 @@ namespace ch {
     }
 
     std::optional<core::error_t> Connector::execute_statement(std::string_view query, select_result_t& out) {
+        return execute_statement_impl(query, &out, nullptr);
+    }
+
+    std::optional<core::error_t>
+    Connector::execute_statement_impl(std::string_view query, select_result_t* out, stream_block_fn_t* on_block) {
         OTX_ZONE_N("ch::Connector::execute_statement");
         last_timed_out_ = false;
         const bool bounded = statement_timeout_.count() > 0;
         const auto deadline = std::chrono::steady_clock::now() + statement_timeout_;
         bool deadline_hit = false;
+        bool aborted_by_callback = false;
 
         clickhouse::Query statement{std::string(query)};
         statement
-            .OnDataCancelable([this, &out, bounded, deadline, &deadline_hit](const clickhouse::Block& block) -> bool {
-                if (bounded && std::chrono::steady_clock::now() >= deadline) {
-                    deadline_hit = true;
-                    shutdown_socket();
-                    return false;
+            .OnDataCancelable(
+                [this, out, on_block, bounded, deadline, &deadline_hit, &aborted_by_callback](
+                    const clickhouse::Block& block) -> bool {
+                    if (bounded && std::chrono::steady_clock::now() >= deadline) {
+                        deadline_hit = true;
+                        shutdown_socket();
+                        return false;
+                    }
+                    if (on_block != nullptr) {
+                        if (!(*on_block)(block)) {
+                            aborted_by_callback = true;
+                            shutdown_socket();
+                            return false;
+                        }
+                        return true;
+                    }
+                    out->blocks.push_back(block);
+                    return true;
+                })
+            .OnProgress([this, out, bounded, deadline, &deadline_hit](const clickhouse::Progress& progress) {
+                if (out != nullptr) {
+                    out->written_rows += progress.written_rows;
                 }
-                out.blocks.push_back(block);
-                return true;
-            })
-            .OnProgress([this, &out, bounded, deadline, &deadline_hit](const clickhouse::Progress& progress) {
-                out.written_rows += progress.written_rows;
                 if (bounded && std::chrono::steady_clock::now() >= deadline) {
                     deadline_hit = true;
                     shutdown_socket();
@@ -238,7 +256,33 @@ namespace ch {
             log_->error(what);
             return core::error_t(core::error_code_t::io_error, std::pmr::string{what.c_str(), resource_});
         }
+        if (aborted_by_callback) {
+            // Reset so unread stream packets cannot poison the next query on this connection.
+            client_.reset();
+            status_ = Status::Disconnected;
+            return std::nullopt;
+        }
         return failure;
+    }
+
+    asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>>
+    Connector::runQueryStream(std::string_view query, stream_block_fn_t on_block) {
+        OTX_ZONE_N("ch::Connector::runQueryStream");
+        if (cancelled_.load(std::memory_order_acquire)) {
+            co_return connection_error("[Run query] Connector with alias: " + alias_ + " was cancelled");
+        }
+        if (status_ != Status::Connected) {
+            std::string err = "[Run query] Connector with alias: " + alias_ + " is not connected";
+            log_->error(err);
+            co_return connection_error(err);
+        }
+
+        log_->debug("Alias: {} stream query: {}", alias_, query);
+
+        if (auto failure = execute_statement_impl(query, nullptr, &on_block); failure.has_value()) {
+            co_return std::move(*failure);
+        }
+        co_return std::unique_ptr<data_chunk_t>{nullptr};
     }
 
     core::error_t Connector::connect() {

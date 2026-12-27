@@ -28,6 +28,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace otterstax::session {
@@ -209,8 +210,7 @@ namespace otterstax::session {
         // connection's block holds. Not awaited.
         for (const auto& connection : services_.connections) {
             try {
-                [[maybe_unused]] auto [needs_sched, future] =
-                    actor_zeta::send(connection.actor, &federation::alias_actor_t::end_session, engine_session_);
+                std::ignore = connection.actor->send_end_session(engine_session_);
             } catch (const std::exception& e) {
                 log_->error("query_session: cannot end the session on connection {} ({}); its transaction there "
                             "ends with the engine's ROLLBACK",
@@ -690,7 +690,7 @@ namespace otterstax::session {
                     engine_session_,
                     core::error_t(result.error().type, std::pmr::string{result.error().what.c_str(), resource()}));
                 // The dispatcher runs its own loop: a send only feeds its inbox.
-                static_cast<void>(needs_sched);
+                std::ignore = needs_sched;
                 reported.emplace(std::move(future));
             }
         }
@@ -935,16 +935,13 @@ namespace otterstax::session {
             insert = plan::insert_columns(*data);
             // Ahead of the engine's offers, which follow from its plan of the statement.
             for (const auto& connection : services_.connections) {
-                static_cast<void>(actor_zeta::send(connection.actor,
-                                                   &federation::alias_actor_t::begin_explain,
-                                                   engine_session_));
+                std::ignore = connection.actor->send_begin_explain(engine_session_);
             }
         }
         auto result = co_await run_on_engine(std::move(schema), std::move(data), rebuild, window);
         std::vector<otterstax::explain::scan_t> accesses;
         for (const auto& connection : services_.connections) {
-            auto [ns_e, ended] =
-                actor_zeta::send(connection.actor, &federation::alias_actor_t::end_explain, engine_session_);
+            auto ended = connection.actor->send_end_explain(engine_session_);
             auto told = co_await std::move(ended);
             std::move(told.begin(), told.end(), std::back_inserter(accesses));
         }
@@ -960,10 +957,7 @@ namespace otterstax::session {
                                                       federation::fold_identifier(connection.name) + ".");
                                               });
             if (written != services_.connections.end()) {
-                auto [ns_i, asked] = actor_zeta::send(written->actor,
-                                                      &federation::alias_actor_t::explain_insert,
-                                                      std::string{*table},
-                                                      std::move(*insert));
+                auto asked = written->actor->send_explain_insert(std::string{*table}, std::move(*insert));
                 auto told = co_await std::move(asked);
                 if (told.has_error()) {
                     co_return told.error();
@@ -1144,9 +1138,7 @@ namespace otterstax::session {
         for (auto& [connection, scope] : targets) {
             // The connection actor discovers the table on one of its agents; this
             // session's thread does not wait for the backend (the session awaits the answer).
-            auto [needs_sched, discovered] =
-                actor_zeta::send(connection.actor, &federation::alias_actor_t::discover, scope);
-            static_cast<void>(needs_sched); // the actor's own loop runs it
+            auto discovered = connection.actor->send_discover(scope);
             auto reply = co_await std::move(discovered);
             std::vector<logical_plan::execution_plan_t> plans;
             // The tables the plans create: registration_plans staged each one's

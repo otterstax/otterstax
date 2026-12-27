@@ -1,19 +1,19 @@
-# The backend module of the process (runtime_t -> remote_backends_t ->
-# engine_t, every module owned by main.cpp): remote_backends_t (a connection actor
-# per MySQL / PostgreSQL / ClickHouse connection over its agents, the startup
-# discovery, before the engine opens) and two startup steps after it
-# opens (backends.hpp): the s3 aliases stored in the s3 connector and the
-# discovered tables registered in the engine's catalog.
+# The backend module of the process (runtime_t -> backend_manager_t ->
+# engine_t, every module owned by main.cpp): backend_manager_t owns backend
+# groups (pool + connection actors) and provides startup discovery, s3 alias
+# registration, and catalog table registration.
+add_subdirectory(common)
+add_subdirectory(clickhouse)
+add_subdirectory(postgresql)
+add_subdirectory(mysql)
+
 set(BACKENDS_HEADERS
-    backends.hpp
-    backend_group.hpp
+    backend_manager.hpp
     connection_retry.hpp
-    remote_backends.hpp
 )
 
 set(BACKENDS_SOURCES
-    backends.cpp
-    remote_backends.cpp
+    backend_manager.cpp
 )
 
 add_library(backends
@@ -22,6 +22,10 @@ add_library(backends
 )
 
 target_link_libraries(backends PUBLIC
+    backends_common
+    backends_clickhouse
+    backends_postgresql
+    backends_mysql
     Boost::boost
     actor-zeta::actor-zeta
     otterbrix::otterbrix

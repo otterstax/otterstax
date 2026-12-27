@@ -14,10 +14,10 @@ The `connections:` section is the **single source of truth for connections**;
 there is no runtime add/remove API. To change connections, edit `config.yaml` and
 restart the server.
 
-Opening the connections lives one layer up — `remote_backends_t::open`
+Opening the connections lives one layer up — `backend_manager_t::open`
 (`backends/`: the MySQL / PostgreSQL / ClickHouse connections, their agents and
 connection actors, opened and discovered) and `backends::register_s3_aliases` (the s3
-aliases, `backends/backends.hpp`) — which keeps `config/` free of connector/actor dependencies.
+aliases, `backends/backend_manager.hpp`) — which keeps `config/` free of connector/actor dependencies.
 
 ## Structure
 
@@ -48,7 +48,7 @@ Nothing in `config/` throws. Every entry point returns a
 | a connection whose alias is `local`, `federation` or `main` in any case, in any section | `invalid_parameter` | the section + `alias='…'` + "reserved" + what the name is |
 | a backend alias (mysql / postgresql / clickhouse) that is not an unquoted SQL identifier (`[a-z_][a-z0-9_]*`) | `invalid_parameter` | the section + `alias='…'` + the rule ("unquoted") |
 | a backend alias (mysql / postgresql / clickhouse) equal to another one, or an s3 alias equal to another s3 alias | `invalid_parameter` | the section + `alias='…'` + "already taken by" the other entry |
-| a `pool_size` below 1, `min_pool_size` outside `0..pool_size`, `checkout_timeout_ms`/`connect_timeout_ms` below 1, negative `idle_timeout_ms`/`check_after_idle_ms`/`statement_timeout_ms`/`connect_backoff_ms`, or a non-integer | `invalid_parameter` | the section + `alias='…'` (or entry position) + the field |
+| a `pool_size` below 1, `min_pool_size` outside `0..pool_size`, `checkout_timeout_ms`/`connect_timeout_ms`/`window_size` below 1, negative `idle_timeout_ms`/`check_after_idle_ms`/`statement_timeout_ms`/`connect_backoff_ms`, invalid `fetch_mode` (not `"buffer"` or `"stream"`), or a non-integer | `invalid_parameter` | the section + `alias='…'` (or entry position) + the field |
 | a `service.spark_connect.session_timeout_s` that is not an integer in [0, one year] | `invalid_parameter` | the field |
 | a key the reader does not know, at any level: the document (`service`, `connections`), `service`, each `service.*` section, a `service.runtime` pool, `connections` (`mysql` / `postgresql` / `clickhouse` / `s3`), a connection entry | `invalid_parameter` | `unknown key "<key>" in <place>` — `(document)`, `service.engine`, `service.runtime.general`, `connections`, `connections.mysql[0]` (the entry's position from 0) |
 
@@ -141,7 +141,7 @@ silently in force. Error messages live on the `std::pmr::memory_resource*` passe
   In the new `backends:` + `aliases:` format (`parse_backends_and_aliases`), each `BackendDesc`
   owns one `backend_pool_t` keyed by `name` (with optional `pool:` knobs `max_size`, `min_size`,
   `idle_timeout_ms`, `check_after_idle_ms`, `checkout_timeout_ms`, `connect_timeout_ms`,
-  `statement_timeout_ms`, `connect_backoff_ms`), and `aliases:` binds SQL aliases to declared
+  `statement_timeout_ms`, `connect_backoff_ms`, `fetch_mode`, `window_size`), and `aliases:` binds SQL aliases to declared
   backends by `backend`. Legacy `connections:` accepts only classic fields + `pool_size` (no new
   pool knobs) and `resolve_connections_config` translates it into `backends` + `aliases` with
   default `BackendPoolConfig`, grouping same `(dialect, host, port, username, database)` entries
@@ -221,7 +221,7 @@ main.cpp
   → backends::backends_threads(runtime.backends.threads, connections)   — the backends pool against the
                                                   connections (a warning when an explicit size is below them)
   → runtime_t(server_config.runtime with that backends size)
-  → remote_backends_t(resource, {.runtime = &runtime}).open(connections, connection_retry)
+  → backend_manager_t(resource, {.runtime = &runtime}).open(connections, connection_retry)
         first the descriptors the connector can never accept (a malformed port, pool_size < 1) — a
         configuration error, checked before any connection opens, returned so main returns 1 — then each
         backend: pool_size agents, the first connected and discovering on the startup thread — retried up
@@ -349,7 +349,7 @@ rules).
    pass (`config/connections/connection_config_reader.cpp`).
 3. Add a `validation_error(const <Desc>&)` overload for its required fields
    (`config/connections/connection_config_reader.{hpp,cpp}`).
-4. Open it in `remote_backends_t::open` (descriptors are already validated at
+4. Open it in `backend_manager_t::open` (descriptors are already validated at
    parse time: convert the descriptor into the connector's `connect_params`, build
    its agents over the connector factory — `connectors/CLAUDE.md` — and its backend
    actor).

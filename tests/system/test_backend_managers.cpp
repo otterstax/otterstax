@@ -12,7 +12,7 @@
 // nested columns through the session stack.
 
 #include "agent_driver.hpp"
-#include "backends/remote_backends.hpp"
+#include "backends/backend_manager.hpp"
 #include "otterbrix/translators/output/chunk_to_arrow.hpp"
 #include "session_stack.hpp"
 #include "test_helpers.hpp"
@@ -33,6 +33,9 @@
 
 #include <algorithm>
 #include <atomic>
+
+using components::vector::data_chunk_t;
+using components::vector::DEFAULT_VECTOR_CAPACITY;
 #include <cassert>
 #include <chrono>
 #include <cstring>
@@ -162,7 +165,7 @@ namespace {
 
 namespace {
     // One read of db.table on a MySQL agent over the connector `factory`.
-    otterstax::federation::backend_agent_t::rows_t scan(otterstax::test::agent_driver_t& agent) {
+    otterstax::test::agent_driver_t::rows_t scan(otterstax::test::agent_driver_t& agent) {
         return agent.read("SELECT `id`, `name` FROM `db`.`table`");
     }
 } // namespace
@@ -195,7 +198,7 @@ TEST_CASE("mysql agent read: the rows a read answered are handed over whole") {
 
 TEST_CASE("mysql agent write: the count the backend reports is the write's") {
     otterstax::test::agent_driver_t agent(&mysql_mock_connector_factory);
-    auto written = agent.write("DELETE FROM `db`.`table`;", otterstax::federation::write_kind_t::delete_);
+    auto written = agent.write("DELETE FROM `db`.`table`;", otterstax::backends::write_kind_t::delete_);
     INFO((written.has_error() ? written.error().what.c_str() : "ok"));
     REQUIRE_FALSE(written.has_error());
     // The mock connector answers every write with 42 affected rows.

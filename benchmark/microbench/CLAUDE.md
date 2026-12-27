@@ -67,8 +67,8 @@ This is the hot path for every query result delivered over the Flight SQL fronte
 
 #### MySQL column-type mapping — no separate benchmark
 
-The MySQL mapping has one table (`to_local_translator`, internal to
-`otterbrix/translators/input/mysql_to_chunk.cpp`): each arm names both the engine type a column is read as and
+The MySQL mapping has one table (`column_type_from_meta`, internal to
+`backends/mysql/chunk_converter.cpp`): each arm names both the engine type a column is read as and
 the reader that writes its values, so there is no standalone enum → type function
 to measure. It is exercised once per column per query by `mysql_to_chunk` and by
 `tsl::mysql_to_struct`, the schema discovery reads off the same table.
@@ -161,7 +161,7 @@ SQL generation for the backends, exercised via `sql_gen::generate_query`.
 
 The query block (the aggregate that reads the remote table, with its clauses) is parsed once by
 `GreenplumParser` before the timing loop — the shape a connection actor's offer hands the generator
-(`otterbrix/federation/alias_actor_offer.cpp`); only `generate_query` is timed.
+(`backends/common/scan_sql.cpp`); only `generate_query` is timed.
 
 | Benchmark | Backend | Block |
 |-----------|---------|-------|

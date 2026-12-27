@@ -5,10 +5,16 @@
 
 // A fake backend server and the fake connectors of its connections (an IConnector of each dialect):
 // canned tables, a log of every statement and transaction step (with the connection it ran on), a
-// read answering the columns the SELECT list names. What the backend agents
-// (otterbrix/federation/backend_agent.hpp) run in test_federation and test_unit_connectors.
+// read answering the columns the SELECT list names. What the vertical backend sessions run in
+// test_federation and test_unit_connectors.
 
-#include "otterbrix/federation/backend_agent.hpp"
+#include "backends/clickhouse/session.hpp"
+#include "backends/mysql/session.hpp"
+#include "backends/postgresql/session.hpp"
+#include "connectors/clickhouse/connector.hpp"
+#include "connectors/mysql/connector.hpp"
+#include "connectors/postgresql/connector.hpp"
+#include "otterbrix/federation/metadata.hpp"
 #include "tests/mock/sql_db_connector.hpp"
 
 #include <actor-zeta/spawn.hpp>
@@ -771,25 +777,44 @@ namespace fakebackend {
     using fake_pg_t = fake_connector_t<pg::IConnector, pg::Status, pg::connect_params, PGresult*>;
     using fake_ch_t = fake_connector_t<ch::IConnector, ch::Status, ch::connect_params, const ch::select_result_t&>;
 
-    // An agent over a fake connector of `kind` (its number `number`).
-    inline fed::backend_agent_ptr fake_agent(std::pmr::memory_resource* resource,
-                                             const std::string& name,
-                                             backend_type_t kind,
-                                             fake_backend_t& server,
-                                             int number) {
-        auto agent = actor_zeta::spawn<fed::backend_agent_t>(resource, name);
-        switch (kind) {
-            case backend_type_t::MySQL:
-                agent->attach(std::make_unique<fake_mysql_t>(server, number));
-                break;
-            case backend_type_t::PostgreSQL:
-                agent->attach(std::make_unique<fake_pg_t>(server, number));
-                break;
-            case backend_type_t::ClickHouse:
-                agent->attach(std::make_unique<fake_ch_t>(server, number));
-                break;
-        }
-        return agent;
+    using session_ptr = otterstax::backends::session_ptr;
+
+    inline session_ptr fake_pg_session(std::pmr::memory_resource* resource,
+                                       const std::string& name,
+                                       fake_backend_t& server,
+                                       int number,
+                                       const components::casts::cast_registry_t* casts) {
+        return otterstax::backends::make_session<otterstax::backends::postgresql::pg_session_t>(
+            resource,
+            name,
+            std::make_unique<fake_pg_t>(server, number),
+            casts);
+    }
+
+    inline session_ptr fake_mysql_session(std::pmr::memory_resource* resource,
+                                          const std::string& name,
+                                          fake_backend_t& server,
+                                          int number,
+                                          const components::casts::cast_registry_t* casts) {
+        auto session = otterstax::backends::make_session<otterstax::backends::mysql::mysql_session_t>(
+            resource,
+            name,
+            casts);
+        static_cast<otterstax::backends::mysql::mysql_session_t*>(session.get())
+            ->attach(std::make_unique<fake_mysql_t>(server, number));
+        return session;
+    }
+
+    inline session_ptr fake_ch_session(std::pmr::memory_resource* resource,
+                                       const std::string& name,
+                                       fake_backend_t& server,
+                                       int number,
+                                       const components::casts::cast_registry_t* casts) {
+        return otterstax::backends::make_session<otterstax::backends::clickhouse::clickhouse_session_t>(
+            resource,
+            name,
+            std::make_unique<fake_ch_t>(server, number),
+            casts);
     }
 
     // Waits on the test thread for a future an actor settles.

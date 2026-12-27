@@ -4,6 +4,7 @@ set(${PROJECT_NAME}_SOURCES
     main.cpp
     test_backend_agent.cpp
     test_connector_cancel.cpp
+    test_stream_window.cpp
 )
 
 add_executable(${PROJECT_NAME} ${${PROJECT_NAME}_SOURCES})
@@ -15,9 +16,7 @@ target_include_directories(
 
 target_link_libraries(
     ${PROJECT_NAME} PRIVATE
-    # test_backend_agent.cpp drives the backend agents and actors
-    # (otterstax_federation) over fake connectors.
-    otterstax_federation
+    backends
     actor-zeta::actor-zeta
     otterbrix::otterbrix
     Boost::boost

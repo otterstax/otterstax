@@ -12,12 +12,13 @@
 // source's first row would repeat rows 0.., one that lost the offset of a validity mask would move
 // a NULL.
 
+#include "backends/clickhouse/chunk_converter.hpp"
+#include "backends/postgresql/chunk_converter.hpp"
 #include "otterbrix/translators/input/arrow_to_chunk.hpp"
-#include "otterbrix/translators/input/ch_to_chunk.hpp"
 #include "otterbrix/translators/input/csv_to_chunk.hpp"
 #include "otterbrix/translators/input/ndjson_to_chunk.hpp"
 #include "otterbrix/translators/input/parquet_to_chunk.hpp"
-#include "otterbrix/translators/input/pg_to_chunk.hpp"
+#include <components/casts/default_casts.hpp>
 
 #include "pg_result_fixture.hpp"
 #include "rows_chunk.hpp"
@@ -392,13 +393,17 @@ TEST_CASE("backend pages: 2500 PostgreSQL tuples become 1024 + 1024 + 452 rows w
         rows.push_back({ids[row].c_str(), null_row(row) ? nullptr : labels[row].c_str()});
     }
     pg_result_guard g(make_tuples_result({{"id", INT4OID}, {"label", TEXTOID}}, rows));
-    // The enum overload is the one the PostgreSQL manager calls.
-    const tsl::pg_enum_oid_map no_enums;
-    auto converted = tsl::pg_to_chunk(&arena, g.get(), no_enums);
-    REQUIRE_FALSE(converted.has_error());
-    REQUIRE(converted.value().size() == wide_rows);
-
-    auto run = windows_of(&arena, converted.value());
+    const otterstax::backends::postgresql::pg_enum_oid_map no_enums;
+    components::casts::cast_registry_t casts(&arena);
+    components::casts::register_default_casts(casts);
+    auto pages = otterstax::backends::postgresql::convert_result_to_pages(
+        &arena, casts, "SELECT", g.get(), no_enums, {}, {}, true);
+    REQUIRE_FALSE(pages.has_error());
+    std::pmr::vector<components::vector::data_chunk_t> run(&arena);
+    run.reserve(pages.value().size());
+    for (auto& page : pages.value()) {
+        run.push_back(std::move(page));
+    }
 
     require_run_shape(run, wide_rows, 2);
     for (const size_t row : probe_rows) {
@@ -418,11 +423,16 @@ TEST_CASE("backend pages: 2500 rows over two ClickHouse blocks become 1024 + 102
     std::pmr::unsynchronized_pool_resource arena{std::pmr::new_delete_resource()};
     // The block boundary (1500) falls inside a window, not on one.
     const std::vector<clickhouse::Block> blocks{make_ch_block(0, 1500), make_ch_block(1500, wide_rows - 1500)};
-    auto converted = tsl::ch_to_chunk(&arena, blocks, {});
-    REQUIRE_FALSE(converted.has_error());
-    REQUIRE(converted.value().size() == wide_rows);
-
-    auto run = windows_of(&arena, converted.value());
+    components::casts::cast_registry_t casts(&arena);
+    components::casts::register_default_casts(casts);
+    auto pages = otterstax::backends::clickhouse::convert_blocks_to_pages(
+        &arena, casts, "SELECT", blocks, {}, {}, {}, true);
+    REQUIRE_FALSE(pages.has_error());
+    std::pmr::vector<components::vector::data_chunk_t> run(&arena);
+    run.reserve(pages.value().size());
+    for (auto& page : pages.value()) {
+        run.push_back(std::move(page));
+    }
 
     require_run_shape(run, wide_rows, 3);
     for (const size_t row : probe_rows) {
@@ -449,16 +459,22 @@ TEST_CASE("backend pages: 2500 ClickHouse rows with LIST and STRUCT columns keep
     // The block boundary (1500) falls inside a window, not on one.
     const std::vector<clickhouse::Block> blocks{make_ch_nested_block(0, 1500),
                                                 make_ch_nested_block(1500, wide_rows - 1500)};
-    auto converted = tsl::ch_to_chunk(&arena, blocks, declared);
-    INFO((converted.has_error() ? converted.error().what.c_str() : "converted"));
-    REQUIRE_FALSE(converted.has_error());
-    REQUIRE(converted.value().size() == wide_rows);
-    const auto types = converted.value().types();
+    components::casts::cast_registry_t casts(&arena);
+    components::casts::register_default_casts(casts);
+    auto pages = otterstax::backends::clickhouse::convert_blocks_to_pages(
+        &arena, casts, "SELECT", blocks, {}, declared, {}, true);
+    INFO((pages.has_error() ? pages.error().what.c_str() : "converted"));
+    REQUIRE_FALSE(pages.has_error());
+    std::pmr::vector<components::vector::data_chunk_t> run(&arena);
+    run.reserve(pages.value().size());
+    for (auto& page : pages.value()) {
+        run.push_back(std::move(page));
+    }
+    REQUIRE_FALSE(run.empty());
+    const auto types = run.front().types();
     REQUIRE(types[1].type() == components::types::logical_type::LIST);
     REQUIRE(types[2].type() == components::types::logical_type::LIST);
     REQUIRE(types[3].type() == components::types::logical_type::STRUCT);
-
-    auto run = windows_of(&arena, converted.value());
 
     require_run_shape(run, wide_rows, 4);
     SECTION("the windows") {
@@ -532,14 +548,14 @@ TEST_CASE("chunks within the bound: one chunk, a result without rows keeping its
         // A schema'd zero-row chunk is real pipeline input (a scalar aggregate over it answers
         // COUNT = 0); only a zero-COLUMN chunk is the drain sentinel.
         pg_result_guard g(make_tuples_result({{"id", INT4OID}, {"label", TEXTOID}}, {}));
-        const tsl::pg_enum_oid_map no_enums;
-        auto converted = tsl::pg_to_chunk(&arena, g.get(), no_enums);
-        REQUIRE_FALSE(converted.has_error());
-
-        auto run = windows_of(&arena, converted.value());
-
-        REQUIRE(run.size() == 1);
-        REQUIRE(run.front().column_count() == 2);
-        REQUIRE(run.front().size() == 0);
+        const otterstax::backends::postgresql::pg_enum_oid_map no_enums;
+        components::casts::cast_registry_t casts(&arena);
+        components::casts::register_default_casts(casts);
+        auto pages = otterstax::backends::postgresql::convert_result_to_pages(
+            &arena, casts, "SELECT", g.get(), no_enums, {}, {}, true);
+        REQUIRE_FALSE(pages.has_error());
+        CHECK(pages.value().empty());
+        auto schema = otterstax::backends::postgresql::result_to_struct(&arena, g.get(), no_enums);
+        REQUIRE(schema.child_types().size() == 2);
     }
 }

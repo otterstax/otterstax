@@ -61,7 +61,7 @@ namespace otterstax::session {
     // otterstax::kafka::KafkaManager (Kafka DDL and writes) with the names of
     // its objects (an INSERT tells a Kafka write by them), and what the
     // session needs of the remote connections: every configured connection
-    // with its connection actor (remote_backends_t::connections(): the
+    // with its connection actor (backend_manager_t::connections(): the
     // registration of a table a statement missed — the actor discovers it and
     // its registration session records it —, the database-name guard). A
     // query over remote tables reaches the backends through the engine.

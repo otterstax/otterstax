@@ -325,6 +325,230 @@ namespace pg {
         return final_result;
     }
 
+    stream_result_t Connector::streamQuery(std::string_view query,
+                                           bool in_transaction,
+                                           std::chrono::steady_clock::time_point deadline,
+                                           otterstax::function_ref_t<bool()> should_cancel,
+                                           otterstax::function_ref_t<stream_step_t(PGresult*)> on_result) {
+        OTX_ZONE_N("pg::Connector::streamQuery");
+        last_timed_out_ = false;
+        if (cancelled_.load(std::memory_order_acquire)) {
+            return {stream_outcome_t::cancelled,
+                    connection_error("[Run query] Connector with alias: " + alias_ + " was cancelled"),
+                    false};
+        }
+        PGconn* raw = conn_.get();
+        if (status_ != Status::Connected || !raw || PQstatus(raw) != CONNECTION_OK) {
+            status_ = Status::Disconnected;
+            return {stream_outcome_t::error,
+                    connection_error("[Run query] Connector with alias: " + alias_ + " connection check failed"),
+                    true};
+        }
+        if (PQsetnonblocking(raw, 1) != 0) {
+            return {stream_outcome_t::error,
+                    connection_error("[Run query] Alias: " + alias_ + " failed to set non-blocking mode"),
+                    false};
+        }
+
+        // Sample PQtransactionStatus before PQsendQuery: it reports PQTRANS_ACTIVE during any running query.
+        const bool preserve_connection = in_transaction || PQtransactionStatus(raw) != PQTRANS_IDLE;
+        const bool bounded = deadline != std::chrono::steady_clock::time_point::max();
+        auto remaining_ms = [&]() -> int {
+            if (!bounded) {
+                return 100;
+            }
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            if (left.count() <= 0) {
+                return 0;
+            }
+            return static_cast<int>(std::min<std::int64_t>(left.count(), 100));
+        };
+        auto drop_connection = [&]() noexcept {
+            replace_connection(nullptr);
+            status_ = Status::Disconnected;
+        };
+        auto handle_timeout = [&]() -> stream_result_t {
+            last_timed_out_ = true;
+            cancel_on_server_best_effort();
+            drop_connection();
+            std::string err = "[Run query] Alias: " + alias_ + " stream timed out";
+            log_->error(err);
+            return {stream_outcome_t::timed_out, connection_error(err), true};
+        };
+
+        log_->debug("Alias: {} stream query: {}", alias_, query);
+        const std::string sql{query};
+        if (PQsendQuery(raw, sql.c_str()) == 0) {
+            std::string err =
+                "[Run query] Alias: " + alias_ + " PQsendQuery failed: " + std::string(PQerrorMessage(raw));
+            log_->error(err);
+            if (PQstatus(raw) != CONNECTION_OK) {
+                status_ = Status::Disconnected;
+            }
+            return {stream_outcome_t::error, connection_error(err), PQstatus(raw) != CONNECTION_OK};
+        }
+        if (PQsetSingleRowMode(raw) == 0) {
+            std::string err =
+                "[Run query] Alias: " + alias_ + " PQsetSingleRowMode failed: " + std::string(PQerrorMessage(raw));
+            log_->error(err);
+            drop_connection();
+            return {stream_outcome_t::error, connection_error(err), true};
+        }
+
+        const int fd = PQsocket(raw);
+        if (fd < 0) {
+            status_ = Status::Disconnected;
+            return {stream_outcome_t::error, connection_error("[Run query] Alias: " + alias_ + " invalid socket"), true};
+        }
+
+        bool early_cancelled = false;
+        bool handler_aborted = false;
+        for (;;) {
+            if (cancelled_.load(std::memory_order_acquire)) {
+                return {stream_outcome_t::cancelled,
+                        connection_error("[Run query] Connector with alias: " + alias_ + " was cancelled"),
+                        false};
+            }
+            if (!early_cancelled && !handler_aborted && should_cancel()) {
+                early_cancelled = true;
+                if (!preserve_connection) {
+                    drop_connection();
+                    return {stream_outcome_t::cancelled, core::error_t::no_error(), true};
+                }
+            }
+            const int flushed = PQflush(raw);
+            if (flushed == 0) {
+                break;
+            }
+            if (flushed < 0) {
+                std::string err =
+                    "[Run query] Alias: " + alias_ + " PQflush failed: " + std::string(PQerrorMessage(raw));
+                log_->error(err);
+                status_ = Status::Disconnected;
+                return {stream_outcome_t::error, connection_error(err), true};
+            }
+            const int wait_ms = remaining_ms();
+            if (bounded && wait_ms == 0) {
+                return handle_timeout();
+            }
+            pollfd pfd{fd, static_cast<short>(POLLOUT | POLLIN), 0};
+            const int pr = ::poll(&pfd, 1, wait_ms);
+            if (pr < 0 && errno != EINTR) {
+                status_ = Status::Disconnected;
+                return {stream_outcome_t::error,
+                        connection_error("[Run query] Alias: " + alias_ + " poll failed during flush"),
+                        true};
+            }
+            if (pr > 0 && (pfd.revents & POLLIN) && PQconsumeInput(raw) == 0) {
+                std::string err =
+                    "[Run query] Alias: " + alias_ + " query failed: " + std::string(PQerrorMessage(raw));
+                log_->error(err);
+                status_ = Status::Disconnected;
+                return {stream_outcome_t::error, connection_error(err), true};
+            }
+        }
+
+        core::error_t query_err = core::error_t::no_error();
+        for (;;) {
+            if (cancelled_.load(std::memory_order_acquire)) {
+                return {stream_outcome_t::cancelled,
+                        connection_error("[Run query] Connector with alias: " + alias_ + " was cancelled"),
+                        false};
+            }
+            if (handler_aborted && bounded && std::chrono::steady_clock::now() >= deadline) {
+                return handle_timeout();
+            }
+            while (PQisBusy(raw) == 1) {
+                if (cancelled_.load(std::memory_order_acquire)) {
+                    return {stream_outcome_t::cancelled,
+                            connection_error("[Run query] Connector with alias: " + alias_ + " was cancelled"),
+                            false};
+                }
+                if (!early_cancelled && !handler_aborted && should_cancel()) {
+                    early_cancelled = true;
+                    if (!preserve_connection) {
+                        drop_connection();
+                        return {stream_outcome_t::cancelled, core::error_t::no_error(), true};
+                    }
+                }
+                const int wait_ms = remaining_ms();
+                if (bounded && wait_ms == 0) {
+                    return handle_timeout();
+                }
+                pollfd pfd{fd, POLLIN, 0};
+                const int pr = ::poll(&pfd, 1, wait_ms);
+                if (pr < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    status_ = Status::Disconnected;
+                    return {stream_outcome_t::error,
+                            connection_error("[Run query] Alias: " + alias_ + " poll failed while waiting for result"),
+                            true};
+                }
+                if (pr == 0) {
+                    if (bounded && std::chrono::steady_clock::now() >= deadline) {
+                        return handle_timeout();
+                    }
+                    continue;
+                }
+                if (PQconsumeInput(raw) == 0) {
+                    std::string err = "[Run query] Alias: " + alias_ + " query [" + sql +
+                                      "] failed: " + std::string(PQerrorMessage(raw));
+                    log_->error(err);
+                    status_ = Status::Disconnected;
+                    return {stream_outcome_t::error, connection_error(err), true};
+                }
+            }
+
+            // Always drain PQgetResult until nullptr per libpq protocol.
+            PGResultPtr next(PQgetResult(raw));
+            if (!next) {
+                break;
+            }
+            const ExecStatusType st = PQresultStatus(next.get());
+            if (st == PGRES_SINGLE_TUPLE || st == PGRES_TUPLES_OK) {
+                if (!early_cancelled && !handler_aborted) {
+                    const auto step = on_result(next.get());
+                    if (step == stream_step_t::stop_cancel) {
+                        early_cancelled = true;
+                        if (!preserve_connection) {
+                            drop_connection();
+                            return {stream_outcome_t::cancelled, core::error_t::no_error(), true};
+                        }
+                    } else if (step == stream_step_t::stop_error) {
+                        handler_aborted = true;
+                        if (!preserve_connection) {
+                            drop_connection();
+                            return {stream_outcome_t::error, core::error_t::no_error(), true};
+                        }
+                    }
+                }
+            } else if (st == PGRES_FATAL_ERROR) {
+                if (!query_err.contains_error()) {
+                    query_err = query_error(next.get(), query);
+                }
+            } else if (st != PGRES_COMMAND_OK && st != PGRES_EMPTY_QUERY) {
+                if (!query_err.contains_error()) {
+                    query_err = connection_error("[Run query] Alias: " + alias_ + " unexpected result status: " +
+                                                 std::string(PQresStatus(st)));
+                }
+            }
+        }
+
+        if (early_cancelled) {
+            return {stream_outcome_t::cancelled, core::error_t::no_error(), false};
+        }
+        if (handler_aborted) {
+            return {stream_outcome_t::error, core::error_t::no_error(), false};
+        }
+        if (query_err.contains_error()) {
+            return {stream_outcome_t::error, std::move(query_err), false};
+        }
+        return {stream_outcome_t::eof, core::error_t::no_error(), false};
+    }
+
     core::error_t Connector::connect() {
         OTX_ZONE_N("pg::Connector::connect");
         std::string conn_str = params_.connection_string();

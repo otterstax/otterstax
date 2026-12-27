@@ -11,7 +11,7 @@
 
 namespace config {
     // Plain-data descriptors for the connection config file. These carry no
-    // connector dependencies; remote_backends_t::open (backends) and
+    // connector dependencies; backend_manager_t::open (backends) and
     // backends::register_s3_aliases (s3) convert them into the
     // connector-specific parameter structs when they register connections at
     // startup.
@@ -26,6 +26,13 @@ namespace config {
     inline constexpr std::int32_t default_connect_timeout_ms = 10'000;
     inline constexpr std::int32_t default_statement_timeout_ms = 90'000;
     inline constexpr std::int32_t default_connect_backoff_ms = 10'000;
+    inline constexpr std::int32_t default_window_size = 4;
+
+    // Result delivery mode of one backend pool: buffered in full or streamed in chunks.
+    enum class FetchMode : std::uint8_t {
+        Buffer,
+        Stream,
+    };
 
     // Pool & driver knobs of one physical backend (`backends.<dialect>[].pool`).
     struct BackendPoolConfig {
@@ -37,6 +44,8 @@ namespace config {
         std::int32_t connect_timeout_ms = default_connect_timeout_ms;     // >= 1
         std::int32_t statement_timeout_ms = default_statement_timeout_ms; // >= 0 (0 = no statement deadline)
         std::int32_t connect_backoff_ms = default_connect_backoff_ms;     // >= 0 (0 = no unreachable backoff)
+        FetchMode fetch_mode = FetchMode::Buffer;                         // buffer (default) or stream
+        std::int32_t window_size = default_window_size;                   // >= 1 (in-flight chunks for stream mode)
 
         [[nodiscard]] std::int32_t effective_min_size() const noexcept {
             return min_size < 0 ? max_size : min_size;
@@ -126,7 +135,7 @@ namespace config {
 
     // Startup retry policy for opening remote backend connections. A slow backend
     // (e.g. a DB still booting) fails the connect or the discovery of the startup;
-    // remote_backends_t::open retries up to max_attempts, sleeping delay_ms between tries.
+    // backend_manager_t::open retries up to max_attempts, sleeping delay_ms between tries.
     // max_attempts <= 1 means a single attempt (no retry). Applies to
     // mysql/postgresql/clickhouse — s3 aliases are only stored, not opened.
     struct ConnectionRetryConfig {

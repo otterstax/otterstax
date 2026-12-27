@@ -11,6 +11,7 @@
 #include <boost/mysql/any_connection.hpp>
 #include <boost/mysql/diagnostics.hpp>
 #include <boost/mysql/error_with_diagnostics.hpp>
+#include <boost/mysql/execution_state.hpp>
 #include <boost/mysql/pipeline.hpp>
 #include <boost/mysql/results.hpp>
 #include <boost/mysql/statement.hpp>
@@ -26,7 +27,6 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
-#include "otterbrix/translators/input/mysql_to_chunk.hpp"
 #include "utility/asio_error.hpp"
 #include "utility/function_ref.hpp"
 #include "utility/tracy_profiler.hpp"
@@ -49,6 +49,7 @@ namespace mysql {
     using asio::awaitable;
     using asio::co_spawn;
     using asio::use_awaitable;
+    using components::vector::data_chunk_t;
 
     enum class Status
     {
@@ -57,6 +58,17 @@ namespace mysql {
         Disconnected,
         Working,
         Closed
+    };
+
+    struct stream_verdict_t {
+        core::error_t error{core::error_t::no_error()};
+        bool force_reset{false};
+    };
+
+    struct stream_callbacks_t {
+        otterstax::function_ref_t<stream_verdict_t(bm::metadata_collection_view)> on_meta;
+        otterstax::function_ref_t<stream_verdict_t(bm::rows_view)> on_rows;
+        otterstax::function_ref_t<bool()> is_cancelled;
     };
 
     // Every failure a connector can report travels as a core::error_t value:
@@ -85,8 +97,10 @@ namespace mysql {
         virtual void cancel() noexcept {}
         virtual void set_connect_timeout(std::chrono::milliseconds) noexcept {}
         virtual void set_statement_timeout(std::chrono::milliseconds) noexcept {}
+        virtual std::chrono::milliseconds statement_timeout() const noexcept { return std::chrono::milliseconds{0}; }
         virtual void set_connection_id(std::uint64_t) noexcept {}
         virtual bool last_error_timed_out() const noexcept { return false; }
+        virtual bool supports_stream() const noexcept { return false; }
 
         virtual asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>>
         runQuery(std::string_view query,
@@ -96,6 +110,10 @@ namespace mysql {
         virtual asio::awaitable<core::error_t>
         runQuery(std::string_view query,
                  otterstax::function_ref_t<otterstax::asio_error_t(const boost::mysql::results&)> handler) = 0;
+        virtual asio::awaitable<core::error_t> streamQuery(std::string_view, bool, stream_callbacks_t) {
+            co_return core::error_t{core::error_code_t::unimplemented_yet,
+                                    std::pmr::string{"streaming query is not supported by this connector"}};
+        }
     };
 
     class Connector : public IConnector {
@@ -118,8 +136,10 @@ namespace mysql {
         void set_statement_timeout(std::chrono::milliseconds timeout) noexcept override {
             statement_timeout_ = timeout;
         }
+        std::chrono::milliseconds statement_timeout() const noexcept override { return statement_timeout_; }
         void set_connection_id(std::uint64_t id) noexcept override { connection_id_ = id; }
         bool last_error_timed_out() const noexcept override { return last_timed_out_; }
+        bool supports_stream() const noexcept override { return true; }
 
         asio::awaitable<core::result_wrapper_t<std::unique_ptr<data_chunk_t>>> runQuery(
             std::string_view query,
@@ -136,6 +156,8 @@ namespace mysql {
                  otterstax::function_ref_t<otterstax::asio_error_t(const boost::mysql::results&)> handler) override {
             return runQuery_(query, handler);
         }
+        asio::awaitable<core::error_t>
+        streamQuery(std::string_view query, bool in_transaction, stream_callbacks_t callbacks) override;
 
     private:
         log_t log_;
@@ -177,6 +199,8 @@ namespace mysql {
         // connectWithTimeout's run_one_for (or on a test's pool thread).
         asio::awaitable<core::error_t> asyncConnect_(boost::mysql::diagnostics& diag);
         asio::awaitable<core::error_t> asyncPing_(boost::mysql::diagnostics& diag);
+        asio::awaitable<std::optional<core::error_t>>
+        streamOnStrand_(std::string query, bool in_transaction, stream_callbacks_t callbacks);
         void cancel_on_server_best_effort() noexcept;
         void reset_connection_on_strand() noexcept;
 
@@ -331,7 +355,7 @@ namespace mysql {
                                                               bm::connect_params,
                                                               std::string);
 
-    // The real connector, as production builds it (remote_backends_t's default factory).
+    // The real connector, as production builds it (backend_manager_t's default factory).
     std::unique_ptr<IConnector> make_mysql_connector(std::pmr::memory_resource* resource,
                                                      asio::io_context& io_ctx,
                                                      bm::connect_params params,

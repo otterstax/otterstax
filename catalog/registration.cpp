@@ -64,14 +64,14 @@ namespace otterstax::catalog {
             }
         }
 
-        fed::oid_t oid_at(const components::vector::vector_t& column, std::uint64_t row) {
+        backends::oid_t oid_at(const components::vector::vector_t& column, std::uint64_t row) {
             if (column.is_null(row)) {
-                return fed::oid_t{};
+                return backends::oid_t{};
             }
             if (column.type().type() == logical_type::OID) {
-                return column.get_value<fed::oid_t>(row);
+                return column.get_value<backends::oid_t>(row);
             }
-            return fed::oid_t{static_cast<std::uint32_t>(integer_at(column, row))};
+            return backends::oid_t{static_cast<std::uint32_t>(integer_at(column, row))};
         }
 
         std::string text_at(const components::vector::vector_t& column, std::uint64_t row) {
@@ -121,8 +121,8 @@ namespace otterstax::catalog {
         }
 
         // The discovered columns by their name in otterbrix; nullopt when two fold to one.
-        std::optional<std::vector<fed::registered_column_t>> columns_of(const fed::discovered_table_t& table) {
-            std::vector<fed::registered_column_t> out;
+        std::optional<std::vector<backends::registered_column_t>> columns_of(const fed::discovered_table_t& table) {
+            std::vector<backends::registered_column_t> out;
             std::set<std::string> seen;
             if (table.schema.type() != logical_type::STRUCT) {
                 return out;
@@ -137,7 +137,7 @@ namespace otterstax::catalog {
                 type.set_alias(name);
                 const auto declared = table.remote_types.find(remote);
                 out.push_back(
-                    fed::registered_column_t{components::catalog::INVALID_OID,
+                    backends::registered_column_t{components::catalog::INVALID_OID,
                                              name,
                                              std::move(type),
                                              remote,
@@ -149,7 +149,7 @@ namespace otterstax::catalog {
         // A catalog table of a connection's database, as the startup reads it.
         struct catalog_table_t {
             std::string connection;
-            fed::registered_table_t table;
+            backends::registered_table_t table;
         };
     } // namespace
 
@@ -191,7 +191,7 @@ namespace otterstax::catalog {
             for (const auto& column : *columns) {
                 definitions.emplace_back(column.name, column.type);
             }
-            connection.actor->stage_table(fed::registered_table_t{
+            connection.actor->stage_table(backends::registered_table_t{
                 components::catalog::INVALID_OID,
                 name,
                 connection.kind == backend_type_t::PostgreSQL ? placed.remote_schema : placed.remote_database,
@@ -335,7 +335,7 @@ namespace otterstax::catalog {
         OTX_ZONE_N("catalog::register_connections");
         auto log = get_logger(logger_tag::BACKENDS);
         // The actor of a connection by its name in otterbrix (folded).
-        auto actor_of = [&connections](const std::string& folded) -> fed::alias_actor_t* {
+        auto actor_of = [&connections](const std::string& folded) -> backends::backend_actor_t* {
             for (const auto& discovery : connections) {
                 if (fed::fold_identifier(discovery.connection.name) == folded) {
                     return discovery.connection.actor;
@@ -472,8 +472,8 @@ namespace otterstax::catalog {
         }
 
         // The spelling the host table keeps.
-        std::map<fed::oid_t, std::pair<std::string, std::string>> spelled_tables; // oid -> (table, container)
-        std::map<std::pair<fed::oid_t, fed::oid_t>, std::pair<std::string, std::string>>
+        std::map<backends::oid_t, std::pair<std::string, std::string>> spelled_tables; // oid -> (table, container)
+        std::map<std::pair<backends::oid_t, backends::oid_t>, std::pair<std::string, std::string>>
             spelled_columns; // (name, type)
         auto names =
             read("SELECT table_oid, attoid, remote_name, remote_container, remote_type FROM " + names_table + ";");
@@ -484,7 +484,7 @@ namespace otterstax::catalog {
             for (std::uint64_t row = 0; row < chunk.size(); ++row) {
                 const auto oid = oid_at(chunk.data[0], row);
                 const auto attoid = oid_at(chunk.data[1], row);
-                if (attoid == fed::oid_t{}) {
+                if (attoid == backends::oid_t{}) {
                     spelled_tables[oid] = {text_at(chunk.data[2], row), text_at(chunk.data[3], row)};
                 } else {
                     spelled_columns[{oid, attoid}] = {text_at(chunk.data[2], row), text_at(chunk.data[4], row)};
@@ -493,7 +493,7 @@ namespace otterstax::catalog {
         }
 
         // The catalog's tables of every connection, with their live columns.
-        std::map<fed::oid_t, catalog_table_t> catalog;
+        std::map<backends::oid_t, catalog_table_t> catalog;
         auto tables =
             read("SELECT d.datconnection, d.datname, n.nspname, c.relname, c.oid FROM pg_catalog.pg_database d "
                  "JOIN pg_catalog.pg_namespace n ON n.nspdatabase = d.oid JOIN pg_catalog.pg_class c ON "
@@ -530,7 +530,7 @@ namespace otterstax::catalog {
                     if (table == catalog.end() || flag_at(chunk.data[5], row)) {
                         continue;
                     }
-                    fed::registered_column_t column;
+                    backends::registered_column_t column;
                     column.attoid = oid_at(chunk.data[1], row);
                     column.name = text_at(chunk.data[2], row);
                     const auto spec = text_at(chunk.data[4], row);
@@ -553,7 +553,7 @@ namespace otterstax::catalog {
             }
         }
         {
-            std::map<fed::alias_actor_t*, std::vector<fed::registered_table_t>> known;
+            std::map<backends::backend_actor_t*, std::vector<backends::registered_table_t>> known;
             for (const auto& [oid, entry] : catalog) {
                 if (auto* actor = actor_of(entry.connection)) {
                     known[actor].push_back(entry.table);
@@ -582,7 +582,7 @@ namespace otterstax::catalog {
             }
             std::vector<std::pair<execution_plan_t, std::string>> drops;   // the plan, the table
             std::vector<std::pair<execution_plan_t, std::string>> changes; // the plan, the table
-            std::vector<std::pair<fed::oid_t, std::string>> staged;        // the columns stage_column kept
+            std::vector<std::pair<backends::oid_t, std::string>> staged;        // the columns stage_column kept
             fed::discovered_tables_t added{resource};
             std::set<std::string> desired;
             for (const auto& discovered : discovery.tables) {

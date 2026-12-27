@@ -24,7 +24,7 @@ namespace otterstax::runtime {
     // A configured thread count: 0 is "size to the machine", max(2, hardware threads).
     [[nodiscard]] std::size_t resolve_threads(std::size_t configured) noexcept;
 
-    // The first module of the process (runtime_t → remote_backends_t → engine_t,
+    // The first module of the process (runtime_t → backend_manager_t → engine_t,
     // then the actors, the session factory and the servers — all main.cpp's
     // locals): the memory resource and every thread pool, by
     // role. It is built first and destroyed last, so every pool outlives the
@@ -38,7 +38,7 @@ namespace otterstax::runtime {
     //    engine_t::open, spent once that engine is destroyed or its open was
     //    refused. A second engine needs a second runtime_t.
     //  - sessions — one query session actor per client connection.
-    //  - backends — the agents of the remote connections (remote_backends_t:
+    //  - backends — the agents of the remote connections (backend_manager_t:
     //    one agent per physical connection, federation/backend_agent.hpp), each
     //    statement on one of its threads for the whole remote call, the
     //    connector's io_context run there; the server sizes it against the
@@ -80,7 +80,7 @@ namespace otterstax::runtime {
         // of them (~session_factory_t calls it in its shutdown).
         void stop_sessions() noexcept;
         // Joins the backends pool's threads; idempotent (a second stop of an
-        // actor-zeta pool waits forever). ~remote_backends_t calls it before it
+        // actor-zeta pool waits forever). ~backend_manager_t calls it before it
         // destroys the agents: once it returns, no job of theirs runs or waits.
         void stop_backends() noexcept;
 

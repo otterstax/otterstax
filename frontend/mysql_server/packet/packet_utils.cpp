@@ -166,7 +166,8 @@ namespace frontend::mysql {
         // status flags (SERVER_STATUS_IN_TRANS, SERVER_STATUS_AUTOCOMMIT: status_flags()) — mysqlclient sends its
         // `SET autocommit = 0` only to a server announcing it, so without it every write autocommits.
         uint32_t capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH |
-                                CLIENT_CONNECT_WITH_DB | CLIENT_TRANSACTIONS;
+                                CLIENT_CONNECT_WITH_DB | CLIENT_TRANSACTIONS | CLIENT_MULTI_STATEMENTS |
+                                CLIENT_MULTI_RESULTS;
         writer.write_uint16(capabilities & 0xFFFF);                               // lower 2 bytes
         static_assert(SERVER_COLLATION_ID == static_cast<uint8_t>(character_set::UTF8MB4_BIN));
         writer.write_uint8(SERVER_COLLATION_ID); // the server's collation (protocol_const.hpp)

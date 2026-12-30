@@ -826,6 +826,32 @@ namespace frontend::mysql {
         }
     } // namespace
 
+    std::vector<std::string_view> split_statements(std::string_view sql) {
+        OTX_ZONE_N("mysql_protocol::split_statements");
+        const auto tokens = tokenize(sql);
+        if (!tokens) {
+            return {sql};
+        }
+        std::vector<std::string_view> statements;
+        std::size_t from = 0;
+        bool says_something = false;
+        for (const auto& token : *tokens) {
+            if (token.kind != token_kind::punct || token.value != ";") {
+                says_something = true;
+                continue;
+            }
+            if (says_something) {
+                statements.push_back(sql.substr(from, token.begin - from));
+            }
+            from = token.end;
+            says_something = false;
+        }
+        if (says_something) {
+            statements.push_back(sql.substr(from));
+        }
+        return statements;
+    }
+
     std::variant<engine_text_t, text_refusal_t>
     to_engine_text(std::string_view written, text_command_t command) {
         OTX_ZONE_N("mysql_protocol::to_engine_text");

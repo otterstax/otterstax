@@ -4,6 +4,7 @@
 #pragma once
 
 #include "../../common/frontend_connection.hpp"
+#include "../../common/statement_batch.hpp"
 #include "../packet/packet_reader.hpp"
 #include "../packet/packet_utils.hpp"
 #include "../packet/packet_writer.hpp"
@@ -251,7 +252,15 @@ namespace frontend::postgres {
         // (cancel_registry.hpp) — it answers its client 57014 —, and this connection closes without a reply, as
         // PostgreSQL's does (a wrong key, an unknown process id: the same silence).
         void handle_cancel_request(packet_reader& reader);
+        // A Query's text: its statements one after another (catalog::split_statements; the engine takes one at a
+        // time), each answered as a Query of its own but for the ReadyForQuery, which follows the last one. An error
+        // ends the text. Unlike PostgreSQL's, the text is no implicit transaction: what the statements before the
+        // error did outside a block stays done.
         boost::asio::awaitable<void> handle_query(std::string query);
+        boost::asio::awaitable<void> run_query(std::string query);
+        // The answer of a statement of a Query: kept while others follow it (batch_), else sent with everything kept
+        // and the ReadyForQuery.
+        void answer_query(std::vector<std::vector<uint8_t>> response);
         // DEALLOCATE [PREPARE] <name> | ALL on the simple-query route: run_deallocate,
         // then CommandComplete DEALLOCATE / DEALLOCATE ALL and ReadyForQuery.
         boost::asio::awaitable<void> handle_deallocate(deallocate_statement_t statement, std::string sql);
@@ -365,6 +374,8 @@ namespace frontend::postgres {
         // A failure reported to the session (fail_transaction) and not yet seen
         // applied: an open block is reported failed meanwhile.
         bool failure_pending_{false};
+        // While a Query of several statements runs.
+        std::optional<statement_batch_t> batch_;
         // The client parameters as PostgreSQL's GUC keeps them
         // (protocol_parameters.hpp): the frontend's, never the engine's. A block
         // their SET was made in ends in follow_parameters.

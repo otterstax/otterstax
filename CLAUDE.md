@@ -627,15 +627,21 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   own refusal); ClickHouse refused.
 - otterbrix casts an UPDATE value to its column's type, and a literal is BIGINT / DECIMAL (DOUBLE with an exponent): `SET i = i + 1`
   (INTEGER), `SET f = 2.5` (FLOAT) narrow, range-checked. MySQL / ClickHouse have no such CAST, so the
-  backend's store does the check (`sql_gen` does not read otterbrix's mark of an inserted cast, `is_inserted()`): MySQL writes the value uncast, which only a
+  backend's store does the check: MySQL writes the value uncast, which only a
   session under `STRICT_TRANS_TABLES` / `STRICT_ALL_TABLES` refuses out of range (ER 1264) — a session
   without a strict `sql_mode` refuses such an UPDATE (`unimplemented_yet`); on a non-transactional
   (MyISAM) table under `STRICT_TRANS_TABLES` alone MySQL clamps after the first row, and a computed
   DOUBLE below FLOAT's smallest value is stored as 0 where the engine refuses it. ClickHouse:
   `if(isNull(x), NULL, accurateCast(x, 'Nullable(Int32)'))` for an integer (a NULL row stays NULL);
   a DOUBLE into Float32 only as a bound value
-  (`f = f + 1` is `unimplemented_yet`). A fraction into an integer column stays `unimplemented_yet`
-  on both (MySQL rounds a DECIMAL half away from zero, the engine to even).
+  (`f = f + 1` is `unimplemented_yet`). A fraction into an integer column is the
+  backend's to round and to range-check (`SET i = 2.5`: PostgreSQL and MySQL 3, ClickHouse 2, which also
+  wraps a value out of range; a MySQL session without a strict `sql_mode` clamps it).
+- A cast otterbrix's validator inserted (`cast_expression_t::is_inserted()`) is not sent: the backend
+  converts and overflows by its own rules (`i + 1` over an INTEGER at its maximum is PostgreSQL's
+  `integer out of range`, `n % 2` ClickHouse's own remainder, `coalesce(<bigint>, <double>)` and `power(<numeric>, 2)`
+  ClickHouse's refusal), and the statement fails with the backend's error rather than going back to the
+  engine. Kept: a cast between a type with a time zone and one without. A CAST the client wrote is sent.
 - An INSERT names only the columns the client wrote (`INSERT INTO t (id) …` is `INSERT … ("id") VALUES …`
   on the backend): an omitted column takes the backend's DEFAULT / serial / AUTO_INCREMENT. An INSERT … SELECT
   of one backend is not pushed down (its rows pass through the engine).
@@ -761,11 +767,12 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   answers `SHOW TimeZone`, `SHOW search_path` and `SHOW autocommit`.
   See `frontend/CLAUDE.md` for the supported settings.
 - `DISCARD ALL` is refused (outside a block by the engine; inside `25001`): otterbrix has no
-  DISCARD. A pooler's reset must arrive as separate queries — the wire takes one statement
-  per Query (`0A000` `multiple statements in one query are not supported`), so pgbouncer's
-  `server_reset_query = 'RESET ALL; DEALLOCATE ALL'` is refused whole. `RESET ALL` alone runs
-  on the engine; `DEALLOCATE ALL` alone fits a pooler that only needs its prepared statements
-  cleared.
+  DISCARD. A pooler's reset is `server_reset_query = 'RESET ALL; DEALLOCATE ALL'`.
+- Several statements in one text: the engine takes one at a time, so the frontends split the text and run
+  them in turn — a PostgreSQL `Query`, and a MySQL `COM_QUERY` of a client with `CLIENT_MULTI_STATEMENTS`.
+  An error ends the text. Unlike PostgreSQL's, the text is no implicit transaction: outside a block, what
+  the statements before the error did stays done (MySQL's own rule). A `Parse`, a `COM_STMT_PREPARE`,
+  Flight SQL and Spark take one statement (`multiple statements in one query are not supported`).
 - No `NoticeResponse` (an `application_name` cut to 63 bytes, a `SET LOCAL` outside a block warn
   nothing).
 - A client-parameter `SET` (`application_name`, …) run through Execute without BEGIN, followed by an

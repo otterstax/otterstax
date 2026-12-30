@@ -195,7 +195,13 @@ namespace frontend::mysql {
                    static_cast<uint16_t>(error_code),
                    message,
                    static_cast<int>(sequence_id_));
-        send_packet(build_error(writer_, sequence_id_++, error_code, std::move(message)));
+        // The statements after a failed one of a COM_QUERY do not run.
+        if (batch_) {
+            batch_->stop();
+        }
+        std::vector<std::vector<uint8_t>> packets;
+        packets.emplace_back(build_error(writer_, sequence_id_++, error_code, std::move(message)));
+        answer_command(std::move(packets));
     }
 
     void mysql_connection::send_fatal_error(mysql_error error_code, std::string message) {

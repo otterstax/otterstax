@@ -685,18 +685,18 @@ TEST_CASE("characterization: dialect rewrites and semantic guards for otterbrix 
         std::pmr::vector<param_storage> one_d{resource};
         one_d.push_back(add_double(resource, params, 3.75));
         auto trunc1 = make_fn(resource, "trunc", one_d);
-        CHECK(gen(trunc1, params, backend_type_t::PostgreSQL).value() == "SELECT TRUNC(3.75) FROM \"schema\".\"t\";");
-        CHECK(gen(trunc1, params, backend_type_t::MySQL).value() == "SELECT TRUNCATE(3.75, 0) FROM `db`.`t`;");
-        CHECK(gen(trunc1, params, backend_type_t::ClickHouse).value() == "SELECT trunc(3.75) FROM `db`.`t`;");
+        CHECK(gen(trunc1, params, backend_type_t::PostgreSQL).value() == "SELECT TRUNC(3.75e0) FROM \"schema\".\"t\";");
+        CHECK(gen(trunc1, params, backend_type_t::MySQL).value() == "SELECT TRUNCATE(3.75e0, 0) FROM `db`.`t`;");
+        CHECK(gen(trunc1, params, backend_type_t::ClickHouse).value() == "SELECT trunc(3.75e0) FROM `db`.`t`;");
 
         std::pmr::vector<param_storage> two_d{resource};
         two_d.push_back(add_double(resource, params, 2.0));
         two_d.push_back(add_double(resource, params, 8.0));
         auto log2_fn = make_fn(resource, "log", two_d);
         CHECK(gen(log2_fn, params, backend_type_t::PostgreSQL).value() ==
-              "SELECT (LN(8) / LN(2)) FROM \"schema\".\"t\";");
-        CHECK(gen(log2_fn, params, backend_type_t::MySQL).value() == "SELECT LOG(2, 8) FROM `db`.`t`;");
-        CHECK(gen(log2_fn, params, backend_type_t::ClickHouse).value() == "SELECT (ln(8) / ln(2)) FROM `db`.`t`;");
+              "SELECT (LN(8e0) / LN(2e0)) FROM \"schema\".\"t\";");
+        CHECK(gen(log2_fn, params, backend_type_t::MySQL).value() == "SELECT LOG(2e0, 8e0) FROM `db`.`t`;");
+        CHECK(gen(log2_fn, params, backend_type_t::ClickHouse).value() == "SELECT (ln(8e0) / ln(2e0)) FROM `db`.`t`;");
 
         auto div_d = make_fn(resource, "div", two_d);
         CHECK(gen(div_d, params, backend_type_t::MySQL).error().type == core::error_code_t::unimplemented_yet);
@@ -825,8 +825,8 @@ TEST_CASE("characterization: dialect rewrites and semantic guards for otterbrix 
         auto trunc_dbl = make_fn(resource, "trunc", dbl);
         CHECK(gen(trunc_dbl, params, backend_type_t::PostgreSQL).error().type == core::error_code_t::unimplemented_yet);
         // NOTE: the same call pushes on MySQL and ClickHouse — the DECIMAL guard is PostgreSQL's own.
-        CHECK(gen(trunc_dbl, params, backend_type_t::MySQL).value() == "SELECT TRUNCATE(3.5, 1) FROM `db`.`t`;");
-        CHECK(gen(trunc_dbl, params, backend_type_t::ClickHouse).value() == "SELECT trunc(3.5, 1) FROM `db`.`t`;");
+        CHECK(gen(trunc_dbl, params, backend_type_t::MySQL).value() == "SELECT TRUNCATE(3.5e0, 1) FROM `db`.`t`;");
+        CHECK(gen(trunc_dbl, params, backend_type_t::ClickHouse).value() == "SELECT trunc(3.5e0, 1) FROM `db`.`t`;");
     }
 
     SECTION("mod with DOUBLE operands refused on PostgreSQL and pushed on MySQL and ClickHouse") {
@@ -838,8 +838,8 @@ TEST_CASE("characterization: dialect rewrites and semantic guards for otterbrix 
         auto mod_dbl = make_fn(resource, "mod", dbl);
         // NOTE: the guard runs on the validated tree (every test here is validated).
         CHECK(gen(mod_dbl, params, backend_type_t::PostgreSQL).error().type == core::error_code_t::unimplemented_yet);
-        CHECK(gen(mod_dbl, params, backend_type_t::MySQL).value() == "SELECT MOD(7.5, 2) FROM `db`.`t`;");
-        CHECK(gen(mod_dbl, params, backend_type_t::ClickHouse).value() == "SELECT modulo(7.5, 2) FROM `db`.`t`;");
+        CHECK(gen(mod_dbl, params, backend_type_t::MySQL).value() == "SELECT MOD(7.5e0, 2e0) FROM `db`.`t`;");
+        CHECK(gen(mod_dbl, params, backend_type_t::ClickHouse).value() == "SELECT modulo(7.5e0, 2e0) FROM `db`.`t`;");
 
         // Control: the integer form (the matrix pins only push, not its SQL).
         std::pmr::vector<param_storage> int_args{resource};

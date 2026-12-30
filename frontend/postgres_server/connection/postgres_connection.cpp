@@ -537,6 +537,9 @@ namespace frontend::postgres {
         log_->warn("[Connection {}] ERROR: sqlstate={} msg='{}'", connection_id_, sqlstate, message);
         const bool ready_for_query_at_sync = pipeline_.set_error();
         if (severity.tag == error_severity::fatal().tag) {
+            if (batch_) {
+                batch_->stop();
+            }
             // FATAL closes the connection: a broken startup, a message type the
             // protocol does not define, a transport error, exhausted resources —
             // never a malformed message of a known type after startup.
@@ -572,8 +575,11 @@ namespace frontend::postgres {
             std::vector<std::vector<uint8_t>> response;
             response.emplace_back(
                 build_error_response(writer_, sqlstate, std::move(message), severity, std::move(hint)));
-            append_ready_for_query(response);
-            send_packet_merged(std::move(response));
+            // The statements after a failed one of a Query do not run.
+            if (batch_) {
+                batch_->stop();
+            }
+            answer_query(std::move(response));
         }
     }
 } // namespace frontend::postgres

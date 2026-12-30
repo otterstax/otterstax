@@ -55,7 +55,8 @@ The SQL OtterStax sends to a backend, in its dialect (`otterbrix/query_generatio
   default) require a `WHERE`, so a statement without a predicate gets `WHERE 1`
 
 **Literals.** A bound value is written as a literal of the dialect: numbers (a FLOAT / DOUBLE with
-`max_digits10` digits; NaN / ±infinity as PostgreSQL `'NaN'::float8` / ClickHouse `nan`, none on MySQL),
+`max_digits10` digits, always with an exponent — `2e0`: a bare `2` is an integer to every backend, `2.5` a
+DECIMAL on MySQL; NaN / ±infinity as PostgreSQL `'NaN'::float8` / ClickHouse `nan`, none on MySQL),
 a DECIMAL as its exact text (ClickHouse `toDecimal128('…', scale)`: a bare decimal literal is Float64
 there; a cast into DECIMAL of a bound integer or DECIMAL that the engine's cast leaves unchanged —
 `price > 50` over DECIMAL(10, 2), a DECIMAL whose digits the target holds — is the lossless
@@ -140,8 +141,11 @@ Notable dialect points:
 - `x = ANY(<list>)` / `x <> ALL(<list>)` is `x IN (…)` / `x NOT IN (…)` (an empty list FALSE / TRUE, a
   NULL list `IN (NULL)`);
 - `CAST` takes each dialect's own target-type spelling (MySQL `SIGNED` / `UNSIGNED` / `CHAR`, not a
-  column type), and `TRY_CAST` is `unimplemented_yet`. Over the validated tree a numeric CAST is never
-  dropped as such (a user's `CAST(a AS DOUBLE) / CAST(b AS DOUBLE)` must not become integer division):
+  column type), and `TRY_CAST` is `unimplemented_yet`. A cast the engine's validator inserted
+  (`cast_expression_t::is_inserted()`) is written as its operand — the backend converts by its own rules —
+  unless one side has a time zone and the other has none (`depends_on_time_zone`): it reads the session's zone, which on a
+  backend is UTC, not the client's. Over the validated tree the client's own numeric CAST is always written
+  (`CAST(a AS DOUBLE) / CAST(b AS DOUBLE)` must not become integer division):
   it is classified as the engine runs it — lossless (an integer into one that holds its range or into a
   DECIMAL with enough integer digits, a DECIMAL into a wider one, FLOAT into DOUBLE), converting (into
   DOUBLE, an integer into FLOAT) or narrowing (range-checked, a fraction rounded ties to even) — and
@@ -153,12 +157,9 @@ Notable dialect points:
   `isNull` over it folds to 0; a target is always a scalar, never an Array / Tuple / Map). A narrowing cast there is `unimplemented_yet`
   (MySQL's CAST does not narrow and rounds ties away from zero, ClickHouse's wraps and truncates), and the
   expression stays in the engine (the offer's `placeholders` probe, which knows no parameter's type,
-  leaves a CAST of a parameter to the operator's generation with the values). A lossless cast that is a
-  comparison's operand is written as its
-  operand (`CAST(a AS BIGINT) = 5` → `a = 5`): that is the validator's cast between two widths, and
-  every dialect compares them exactly;
+  leaves a CAST of a parameter to the operator's generation with the values);
 - an UPDATE assignment's narrowing cast (`write_assignment_cast`): otterbrix wraps a SET value not of its
-  column's type in a `cast_kind::cast` to that type (unmarked, so the topmost cast
+  column's type in a `cast_kind::cast` to that type (the topmost cast
   of a SET value to the column's own type is taken as it — a user's CAST there is the same cast for a
   number). Where `numeric_cast_target` has no spelling, the store into the column range-checks:
   MySQL — an integer into a narrower integer, a DOUBLE into FLOAT — gets the value uncast and
@@ -170,7 +171,7 @@ Notable dialect points:
   before it, as the engine keeps it; `if` evaluates each branch only for its rows and is Nullable(T)), a
   DOUBLE into Float32 only a
   bound value (`CAST(v AS Float32)`; ClickHouse's conversion checks no range). A bound DOUBLE out of
-  FLOAT's range is `numeric_value_out_of_range`, a fraction into an integer stays refused;
+  FLOAT's range is `numeric_value_out_of_range`; a fraction into an integer is written as it is, the backend's to round;
 - unary minus over a negative literal is `(- -5)`: `--` opens a comment in every dialect;
 - `UPDATE ... FROM` / `DELETE ... USING` are generated when the plan's source child is a plain
   table of the same server and `target.from_name` names it (the connection actor fills it from the

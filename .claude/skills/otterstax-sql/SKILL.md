@@ -259,8 +259,9 @@ Apply these to turn a `⚠️`/`❌` into a `✅`:
    statement, `CAST` included: the same cast leaves as
    `CAST("amount" AS int8)` and matches native PostgreSQL, ties included
    (`2.5 → 2` on both sides).
-6. **Send one statement per query.** Use separate `psql -c` arguments for
-   multiple statements.
+6. **Several statements in one query run one by one.** An error ends the text,
+   and what the statements before it did stays done: there is no implicit
+   transaction around them. Write `BEGIN; …; COMMIT` where all or nothing matters.
 
 ## Troubleshooting
 

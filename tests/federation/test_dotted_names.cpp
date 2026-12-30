@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025-2026  OtterStax
 
-// catalog::split_dotted_names: a quoted "c.ns" qualifier is the name c.ns; nothing else of the text moves.
+// catalog::split_statements at the end of the file; catalog::split_dotted_names: a quoted "c.ns" qualifier is the name c.ns; nothing else of the text moves.
 
 #include "catalog/dotted_names.hpp"
+#include "catalog/sql_tokens.hpp"
 
 #include <catch2/catch_all.hpp>
 
@@ -118,5 +119,42 @@ TEST_CASE("host calls: everything else is the text as it was") {
          }) {
         INFO(sql);
         CHECK(cat::qualify_host_calls(sql) == sql);
+    }
+}
+
+TEST_CASE("split statements") {
+    using parts = std::vector<std::string_view>;
+    SECTION("one") {
+        CHECK(cat::split_statements("SELECT 1") == parts{"SELECT 1"});
+        CHECK(cat::split_statements("SELECT 1;") == parts{"SELECT 1"});
+    }
+    SECTION("several") {
+        CHECK(cat::split_statements("SELECT 1; SELECT 2 ;SELECT 3;") == parts{"SELECT 1", " SELECT 2 ", "SELECT 3"});
+        CHECK(cat::split_statements("'a'; $1") == parts{"'a'", " $1"}); // text, if no statement: the parser's to refuse
+    }
+    SECTION("nothing between") {
+        CHECK(cat::split_statements("").empty());
+        CHECK(cat::split_statements(" ;; -- c\n; /* x; /* y */ */").empty());
+        CHECK(cat::split_statements("SELECT 1; -- done") == parts{"SELECT 1"});
+        CHECK(cat::split_statements("SELECT 1; -- it's; $$ done\nSELECT 2") ==
+              parts{"SELECT 1", " -- it's; $$ done\nSELECT 2"});
+    }
+    SECTION("a ; that separates nothing") {
+        for (const std::string_view sql : {"SELECT ';'",
+                                           "SELECT 'it''s; x'",
+                                           R"(SELECT E'\'; x')",
+                                           "SELECT $$a; b$$",
+                                           "SELECT $t$a; $$ b$t$",
+                                           R"(SELECT 1 AS "a;b")",
+                                           "SELECT 1 -- a; b\n + 1",
+                                           "SELECT 1 /* a; b */ + 1",
+                                           "SELECT 1 -- it's; b\n + 1",
+                                           "SELECT 1 /* it's; \"b; /* c; */ d; */ + 1",
+                                           "-- first; this\nSELECT 1",
+                                           "CREATE RULE r AS ON INSERT TO t DO (SELECT 1; SELECT 2)",
+                                           "SELECT 'open; x"}) {
+            INFO(sql);
+            CHECK(cat::split_statements(sql) == parts{sql});
+        }
     }
 }

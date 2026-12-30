@@ -4,6 +4,7 @@
 #pragma once
 
 #include "../../common/frontend_connection.hpp"
+#include "../../common/statement_batch.hpp"
 #include "../mysql_defs/capabilities.hpp"
 #include "../mysql_defs/character_set.hpp"
 #include "../mysql_defs/error.hpp"
@@ -102,7 +103,17 @@ namespace frontend::mysql {
         // COM_QUERY: the text is read by MySQL's lexical rules and written in
         // the engine's form (protocol/lexer.hpp, to_engine_text) before the
         // session sees it; a `?` in it is ER_PARSE_ERROR, as MySQL answers it.
+        // Several statements in the text, for a client that announced CLIENT_MULTI_STATEMENTS (or turned them on by
+        // COM_SET_OPTION), run one after another, each answered with SERVER_MORE_RESULTS_EXISTS while others follow;
+        // an error ends the text and what the statements before it did stays done, as in MySQL. For any other client
+        // the text goes on whole and the session refuses it.
         boost::asio::awaitable<void> handle_query(std::string query);
+        boost::asio::awaitable<void> run_query(std::string query);
+        // An OK packet of the command being answered.
+        std::vector<std::vector<uint8_t>> ok_packet(uint64_t rows = 0, uint64_t generated_id = 0);
+        // The answer of a command: kept while other statements of its text follow (batch_), else sent with
+        // everything kept.
+        void answer_command(std::vector<std::vector<uint8_t>> packets, bool continue_reading = true);
         // A text to_engine_text refused: the ERR packet, with an open block
         // failed behind it as an engine parse error fails it.
         void refuse_text(text_refusal_t refusal);
@@ -232,6 +243,9 @@ namespace frontend::mysql {
         packet_writer writer_;
         uint8_t sequence_id_;
         uint32_t next_statement_id_;
+        bool multi_statements_{false};
+        // While a COM_QUERY of several statements runs.
+        std::optional<statement_batch_t> batch_;
         // The connection's query session: one engine session, its transaction
         // and its prepared statements. Closed in finish_impl.
         otterstax::session::session_ptr session_;

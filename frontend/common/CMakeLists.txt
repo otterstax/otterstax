@@ -7,6 +7,7 @@ set(COMMON_SERVER_HEADERS
     utils.hpp
     resultset_utils.hpp
     float_text.hpp
+    statement_batch.hpp
 )
 
 set(COMMON_SERVER_SOURCES

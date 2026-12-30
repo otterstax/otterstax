@@ -365,22 +365,21 @@ TEST_CASE("offer: an UPDATE narrowing its value to the column is one statement w
     SECTION("an integer narrowed to INTEGER") {
         const auto pg = written("pg", "i = i + 1");
         INFO(pg);
-        CHECK(pg.find("CAST(") != std::string::npos);
-        // The validator's widening of `i` stays; the assignment's narrowing is the store's.
+        // The validator's casts are not written: PostgreSQL's assignment and the store check the range.
+        CHECK(pg == R"(write UPDATE "public"."counts" SET "i" = ("i" + 1) WHERE "id" = 1; @txn)");
         CHECK(written("my", "i = i * 1000") ==
-              "write UPDATE `shop`.`counts` SET `i` = (CAST(`i` AS SIGNED) * 1000) WHERE `id` = 1; @txn");
+              "write UPDATE `shop`.`counts` SET `i` = (`i` * 1000) WHERE `id` = 1; @txn");
         const auto ch = written("ch", "i = i + 1");
         INFO(ch);
         CHECK(ch.find("accurateCast(") != std::string::npos);
         CHECK(ch.find("'Nullable(Int32)')") != std::string::npos);
-        // The validator's widening of `i` holds a NULL row's NULL: a bare Int64 target refuses it.
-        CHECK(ch.find("CAST(`i` AS Nullable(Int64))") != std::string::npos);
+        CHECK(ch.find("(`i` + 1)") != std::string::npos);
     }
     SECTION("a DOUBLE narrowed to FLOAT") {
         CHECK(written("my", "f = 2.5").find("`f` = 2.5 ") != std::string::npos);
         // otterbrix rc-8 folds the validator's CAST(1 AS DOUBLE) into the DOUBLE value 1: the sum is still DOUBLE.
         CHECK(written("my", "f = f + 1") ==
-              "write UPDATE `shop`.`counts` SET `f` = (CAST(`f` AS DOUBLE) + 1) WHERE `id` = 1; @txn");
+              "write UPDATE `shop`.`counts` SET `f` = (`f` + 1e0) WHERE `id` = 1; @txn");
         CHECK(written("ch", "f = 2.5").find("CAST(2.5 AS Float32)") != std::string::npos);
         stack.backend("ch").clear();
         auto refused = stack.refused("UPDATE ch.shop.counts SET f = f + 1 WHERE id = 1;");
@@ -397,11 +396,14 @@ TEST_CASE("offer: an UPDATE narrowing its value to the column is one statement w
         CHECK(written("lax", "f = 2.5").find("`f` = 2.5 ") != std::string::npos);
         CHECK(written("lax", "i = 7").find("`i` = ") != std::string::npos);
     }
-    SECTION("a fraction into an integer column stays refused on MySQL and ClickHouse") {
+    SECTION("a fraction into an integer column is the backend's to round, a client's CAST of it refused") {
+        CHECK(written("pg", "i = 2.5") == R"(write UPDATE "public"."counts" SET "i" = 2.5 WHERE "id" = 1; @txn)");
+        CHECK(written("my", "i = 2.5") == "write UPDATE `shop`.`counts` SET `i` = 2.5 WHERE `id` = 1; @txn");
+        CHECK(written("ch", "i = 2.5").find("`i` = toDecimal128('2.5', 1) ") != std::string::npos);
         for (const std::string connection : {"my", "ch"}) {
             INFO(connection);
             stack.backend(connection).clear();
-            CHECK(stack.refused("UPDATE " + counts_table(connection) + " SET i = 2.5 WHERE id = 1;").type ==
+            CHECK(stack.refused("UPDATE " + counts_table(connection) + " SET i = CAST(f AS int) WHERE id = 1;").type ==
                   core::error_code_t::unimplemented_yet);
             CHECK(starting_with(stack.backend(connection).log(), "write ").empty());
         }

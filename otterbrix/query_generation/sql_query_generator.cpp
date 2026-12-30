@@ -398,6 +398,8 @@ namespace {
     // back to the identical float/double on the backend.
     // NaN and the infinities are PostgreSQL's quoted float literals and
     // ClickHouse's nan / inf; MySQL stores neither and has no literal for them.
+    // Always with an exponent: `2` is an integer to every backend (`i / 2` truncates on PostgreSQL)
+    // and `2.5` a DECIMAL on MySQL, whose division keeps four more fraction digits.
     template<class Float>
     void write_float_literal(std::stringstream& stream, Float value, gen_ctx_t& ctx) {
         if (!std::isfinite(value)) {
@@ -422,6 +424,9 @@ namespace {
                                           std::numeric_limits<Float>::max_digits10,
                                           static_cast<double>(value));
         stream.write(buf, written);
+        if (std::string_view(buf, static_cast<std::size_t>(written)).find('e') == std::string_view::npos) {
+            stream << "e0";
+        }
     }
 
     void write_cell(std::stringstream& stream,
@@ -2022,6 +2027,20 @@ namespace {
         stream << " AS uuid)";
     }
 
+    // A cast between a type with a time zone and one without reads the session's zone: the client's in
+    // the engine, UTC on a backend.
+    bool depends_on_time_zone(const cast_expression_t& expr, gen_ctx_t& ctx) {
+        const auto zoned = [](logical_type type) {
+            return type == logical_type::TIMESTAMP_TZ || type == logical_type::TIME_TZ;
+        };
+        const auto target = expr.result_type().type();
+        const auto source = operand_type(expr.child(), ctx);
+        if (!source) {
+            return zoned(target);
+        }
+        return source->type() != target && (zoned(target) || zoned(source->type()));
+    }
+
     void write_cast(std::stringstream& stream, const cast_expression_t& expr, gen_ctx_t& ctx) {
         if (expr.kind() == components::casts::cast_kind::try_cast) {
             // TRY_CAST yields NULL instead of failing; PostgreSQL and MySQL have
@@ -2312,7 +2331,7 @@ namespace {
             case expression_group::cast:
             {
                 const auto& cast = static_cast<const cast_expression_t&>(expr);
-                if (cast.is_inserted()) {
+                if (cast.is_inserted() && !depends_on_time_zone(cast, ctx)) {
                     // The validator's, not the client's: the backend converts by its own rules.
                     write_operand(stream, cast.child(), ctx);
                     return;
@@ -3811,12 +3830,11 @@ namespace {
     //    (out of range: CANNOT_CONVERT_TYPE), which the mutation's own _CAST then stores, under
     //    `if(isNull(v), NULL, …)`: accurateCast also checks the value computed under a NULL from the
     //    column's default 0 (`i + 3000000000` over a NULL row), where the engine keeps NULL. A
-    //    widening cast under it (`i + 1` over an Int32 column reads CAST(i AS Nullable(Int64)) + 1)
-    //    is Nullable (numeric_cast_target): a bare one refuses every NULL row. A DOUBLE into Float32 only for a bound value the engine
-    //    takes: ClickHouse's conversion has no range check (an overflow is ±inf, an underflow 0).
+    //    client's CAST under it is Nullable (numeric_cast_target): a bare one refuses every NULL row.
+    //    A DOUBLE into Float32 only for a bound value the engine takes: ClickHouse's conversion has no range check (an overflow is ±inf, an underflow 0).
     // A bound DOUBLE out of FLOAT's range is the engine's refusal. Anything else (a fraction into an
-    // integer — MySQL rounds a DECIMAL half away from zero, the engine to even —, a DECIMAL) is left
-    // to write_cast, which refuses it. True when the value was written (or refused) here.
+    // integer, a DECIMAL) is left to write_expr: the validator's cast is the backend's to do, a
+    // client's one write_cast writes or refuses. True when the value was written (or refused) here.
     bool write_assignment_cast(std::stringstream& stream,
                                const expression_i& value,
                                const sql_gen::remote_column_t* column,

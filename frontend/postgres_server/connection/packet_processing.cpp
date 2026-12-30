@@ -4,6 +4,7 @@
 #include "postgres_connection.hpp"
 
 #include "bare_select_parameter.hpp"
+#include "catalog/sql_tokens.hpp"
 #include "utility/server_version.hpp"
 #include "utility/tracy_memory_resource.hpp"
 #include "utility/tracy_profiler.hpp"
@@ -931,19 +932,51 @@ namespace frontend::postgres {
             OTX_ZONE_N("pg::handle_deallocate");
             std::vector<std::vector<uint8_t>> response;
             response.emplace_back(build_command_complete(writer_, command_complete_tag::deallocate(all)));
-            append_ready_for_query(response);
-            send_packet_merged(std::move(response));
+            answer_query(std::move(response));
         }
     }
 
+    void postgres_connection::answer_query(std::vector<std::vector<uint8_t>> response) {
+        if (batch_) {
+            if (batch_->more) {
+                batch_->keep(std::move(response));
+                return;
+            }
+            response = batch_->finish(std::move(response));
+        }
+        append_ready_for_query(response);
+        send_packet_merged(std::move(response));
+    }
+
     boost::asio::awaitable<void> postgres_connection::handle_query(std::string query) {
+        // Views into `query`, which lives in this frame to the end.
+        const auto statements = otterstax::catalog::split_statements(query);
+        if (statements.empty()) {
+            std::vector<std::vector<uint8_t>> response;
+            response.emplace_back(build_empty_query_response(writer_));
+            answer_query(std::move(response));
+            co_return;
+        }
+        if (statements.size() == 1) {
+            co_await run_query(std::move(query));
+            co_return;
+        }
+        batch_.emplace();
+        for (std::size_t i = 0; i < statements.size() && !batch_->stopped && session_ != nullptr; ++i) {
+            batch_->more = i + 1 < statements.size();
+            co_await run_query(std::string{statements[i]});
+        }
+        batch_.reset();
+    }
+
+    boost::asio::awaitable<void> postgres_connection::run_query(std::string query) {
         std::optional<deallocate_statement_t> deallocate;
         // RESET ALL resets the engine's settings (the session runs it) and the
         // client parameters behind its success; DISCARD ALL too, which
         // PostgreSQL runs only outside a block (PreventInTransactionBlock).
         bool resets_client_parameters = false;
         {
-            OTX_ZONE_N("pg::handle_query");
+            OTX_ZONE_N("pg::run_query");
             deallocate = deallocate_statement(resource_, query);
             if (deallocate) {
                 // run below: handle_deallocate
@@ -954,8 +987,7 @@ namespace frontend::postgres {
                     if (run_protocol_setting(*setting)) {
                         std::vector<std::vector<uint8_t>> response;
                         response.emplace_back(build_command_complete(writer_, setting_tag(*setting)));
-                        append_ready_for_query(response);
-                        send_packet_merged(std::move(response));
+                        answer_query(std::move(response));
                     }
                     co_return;
                 }
@@ -977,8 +1009,7 @@ namespace frontend::postgres {
                     co_return;
                 }
                 auto response = answer_show(*shown, {result_encoding::TEXT}, false);
-                append_ready_for_query(response);
-                send_packet_merged(std::move(response));
+                answer_query(std::move(response));
                 co_return;
             }
         }
@@ -1000,7 +1031,7 @@ namespace frontend::postgres {
             co_await release_portals(false); // portals are released at the transaction's end
         }
         {
-            OTX_ZONE_N("pg::handle_query::answer");
+            OTX_ZONE_N("pg::run_query::answer");
             int64_t rows_cnt = static_cast<int64_t>(sdata_result.reported_rows());
             std::vector<std::vector<uint8_t>> response;
             if (sdata_result.column_count() > 0) {
@@ -1026,8 +1057,7 @@ namespace frontend::postgres {
             response.emplace_back(build_command_complete(writer_, tag_of(sdata_result, rows_cnt, query)));
             // A reported parameter the statement changed (a SET, the end of the
             // block a SET was in), as PostgreSQL sends it before the ReadyForQuery.
-            append_ready_for_query(response);
-            send_packet_merged(std::move(response));
+            answer_query(std::move(response));
         }
     }
 

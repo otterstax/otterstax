@@ -5,6 +5,7 @@
 
 #include "temporal_wire.hpp"
 #include "utils.hpp"
+#include "types/uuid_text.hpp"
 #include "utility/tracy_profiler.hpp"
 
 #include <components/vector/vector.hpp>
@@ -45,6 +46,7 @@ namespace frontend {
                 case LT::TIMESTAMP:
                 case LT::TIMESTAMP_TZ:
                 case LT::INTERVAL:
+                case LT::UUID:
                     return true;
                 default:
                     return false;
@@ -79,6 +81,9 @@ namespace frontend {
                 case LT::TIMESTAMP:
                 case LT::TIMESTAMP_TZ:
                 case LT::INTERVAL:
+                    return true;
+                // PostgreSQL's sixteen bytes (uuid_send), MySQL's text.
+                case LT::UUID:
                     return true;
                 case LT::DECIMAL:
                 case LT::HUGEINT:
@@ -141,6 +146,7 @@ namespace frontend {
                     case LT::TIMESTAMP:
                     case LT::TIMESTAMP_TZ:
                     case LT::INTERVAL:
+                    case LT::UUID:
                         return true;
                     case LT::LIST:
                     case LT::ARRAY:
@@ -363,6 +369,8 @@ namespace frontend {
                 case LT::TIMESTAMP_TZ:
                 case LT::INTERVAL:
                     return temporal::text(vec, index, format);
+                case LT::UUID:
+                    return otterstax::uuid_text(vec.data<components::types::uint128_t>()[index]);
                 default:
                     assert(false && "element_text: a nested type nested_text_encodable refuses");
                     return {};
@@ -546,6 +554,9 @@ namespace frontend {
             case components::types::logical_type::HUGEINT:
                 row_sz = decimal_to_text(chunk, column_index, row_index).size();
                 break;
+            case components::types::logical_type::UUID:
+                row_sz = components::types::UUID_TEXT_SIZE;
+                break;
             default:
                 // fallback
                 row_sz = 32;
@@ -630,6 +641,10 @@ namespace frontend {
                 return 12; // PostgreSQL only: MySQL has no TIME_TZ
             case components::types::logical_type::INTERVAL:
                 return 16; // PostgreSQL only: MySQL has no INTERVAL
+            case components::types::logical_type::UUID:
+                return type == frontend_type::MYSQL
+                           ? mysql::get_length_encoded_string_size(components::types::UUID_TEXT_SIZE)
+                           : 16;
             case components::types::logical_type::DECIMAL:
             case components::types::logical_type::HUGEINT: {
                 if constexpr (type == frontend_type::MYSQL) {
@@ -875,6 +890,8 @@ namespace frontend {
                 const auto [storage, at] = storage_of(chunk.data[column_index], row_index);
                 return temporal::text(*storage, at, format);
             }
+            case components::types::logical_type::UUID:
+                return otterstax::uuid_text(chunk.data[column_index].get_value<components::types::uint128_t>(row_index));
             default:
                 // Unreachable: is_encodable<type>(.., TEXT) is checked for every
                 // column before a text row is encoded.

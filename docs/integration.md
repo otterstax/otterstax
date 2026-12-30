@@ -196,6 +196,9 @@ model to one of them; relations stay within one side, and an application joins a
 
 - Dates and timestamps come back as dates and timestamps, DECIMAL as decimal, a MySQL `TINYINT(1)` as
   boolean (any non-zero value true).
+- A PostgreSQL or ClickHouse UUID column is a UUID (`uuid` on the PostgreSQL wire, its text on the MySQL
+  wire); MySQL and MariaDB columns that hold one are text. The two do not compare: cast one side of a JOIN
+  (`CAST(p.id AS text) = m.id`). A literal and a parameter bound to a UUID column need no cast. **verified**.
 - `count(*)` is an unsigned 64-bit integer.
 - Every backend session runs in UTC; a pushed-down `now()` or `::date` is evaluated in UTC.
 - A pushed-down expression keeps its backend's semantics (division by zero: MySQL NULL, PostgreSQL an

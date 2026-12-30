@@ -5,6 +5,7 @@
 #include "file_sink.hpp"
 #include "otterbrix/translators/arrow_memory_pool.hpp"
 #include "otterbrix/translators/error.hpp"
+#include "uuid_to_text.hpp"
 
 #include "utility/tracy_profiler.hpp"
 
@@ -21,6 +22,18 @@
 
 namespace tsl {
 
+namespace {
+    // Arrow's CSV writer takes no UUID: the file holds its text.
+    core::result_wrapper_t<std::shared_ptr<arrow::RecordBatch>>
+    csv_batch(std::pmr::memory_resource* res, const components::vector::data_chunk_t& chunk) {
+        auto batch = chunk_to_file_batch(res, chunk);
+        if (batch.has_error()) {
+            return batch;
+        }
+        return uuid_to_text(res, batch.value());
+    }
+} // namespace
+
 core::result_wrapper_t<bool> chunk_to_csv(std::pmr::memory_resource* res,
                                           const std::pmr::vector<components::vector::data_chunk_t>& chunks,
                                           const std::shared_ptr<arrow::io::OutputStream>& sink) {
@@ -32,7 +45,7 @@ core::result_wrapper_t<bool> chunk_to_csv(std::pmr::memory_resource* res,
     options.io_context = arrow::io::IOContext(arrow_pool(res));
     return write_batches(res, "chunk_to_csv", chunks, [&](const std::shared_ptr<arrow::Schema>& schema) {
         return arrow::csv::MakeCSVWriter(sink, schema, options);
-    });
+    }, &csv_batch);
 }
 
 core::result_wrapper_t<bool> chunk_to_csv(std::pmr::memory_resource* res,

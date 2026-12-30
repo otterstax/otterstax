@@ -365,3 +365,29 @@ TEST_CASE("chunk_to_ndjson: DATE TIME and TIMESTAMP are written as otterbrix's t
     CHECK(lines[1] == "{\"day\":null,\"clock\":null,\"at\":null,\"at_utc\":null}");
     std::filesystem::remove(path);
 }
+
+TEST_CASE("chunk_to_ndjson: a UUID is its text") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* res = &arena;
+    const std::string path = "/tmp/otterstax_test_chunk_to_ndjson_uuid.ndjson";
+    std::filesystem::remove(path);
+    const auto uuid = absl::MakeUint128(0x0123456789abcdefULL, 0xfedcba9876543210ULL);
+    std::pmr::vector<complex_logical_type> types{res};
+    types.emplace_back(logical_type::UUID, "id");
+    data_chunk_t chunk(res, types, 2);
+    chunk.set_cardinality(2);
+    chunk.set_value(0, 0, uuid);
+    chunk.data[0].set_null(1, true);
+    std::pmr::vector<data_chunk_t> chunks(res);
+    chunks.push_back(std::move(chunk));
+
+    auto written = tsl::chunk_to_ndjson(res, chunks, path);
+    INFO("write error: " << (written.has_error() ? written.error().what.c_str() : ""));
+    REQUIRE_FALSE(written.has_error());
+
+    const auto lines = read_lines(path);
+    REQUIRE(lines.size() == 2);
+    CHECK(lines[0] == "{\"id\":\"01234567-89ab-cdef-fedc-ba9876543210\"}");
+    CHECK(lines[1] == "{\"id\":null}");
+    std::filesystem::remove(path);
+}

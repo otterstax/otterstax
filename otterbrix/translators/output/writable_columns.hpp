@@ -21,11 +21,9 @@ namespace tsl {
     // columns are rejected up front; a nested column written as NULLs or a column written under an
     // empty name would silently corrupt the export.
     //
-    // The gate reads the LOGICAL type, not the physical one alone, because INT128 is shared by
-    // three unrelated meanings: HUGEINT (a 128-bit integer), a DECIMAL whose width needs 128-bit
-    // storage, and UUID. The first two are carried — each by its own reading, HUGEINT as an
-    // integer and a DECIMAL as decimal128(width, scale) — and UUID, which a writer handed under
-    // HUGEINT's reading would emit as a wrong number, is refused at that width.
+    // The gate reads the LOGICAL type at 128 bits, where a width has more than one meaning: INT128 is
+    // HUGEINT (an integer) or a wide DECIMAL (decimal128(width, scale)), UINT128 a UUID, which is
+    // carried, or UHUGEINT, which has no carrier and is refused.
     //
     // A DECIMAL of a narrower width passes through its physical type below (INT16 / INT32 /
     // INT64), as any admitted scalar does; it is the WRITERS that must key on the logical type,
@@ -50,6 +48,8 @@ namespace tsl {
                 return true;
             case physical_type::INT128:
                 return type.type() == logical_type::HUGEINT || type.type() == logical_type::DECIMAL;
+            case physical_type::UINT128:
+                return type.type() == logical_type::UUID;
             default:
                 return false;
         }

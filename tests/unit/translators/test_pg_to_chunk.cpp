@@ -237,6 +237,30 @@ TEST_CASE("pg_to_chunk: date and time columns are the engine's temporal types") 
     CHECK(std::string{refused.error().what.c_str()}.find("ts") != std::string::npos);
 }
 
+TEST_CASE("pg_to_chunk: a uuid column is the engine's UUID") {
+    auto* res = std::pmr::new_delete_resource();
+    constexpr Oid uuid_oid = 2950;
+    SECTION("values and NULL") {
+        pg_result_guard g(
+            make_tuples_result({{"id", uuid_oid}}, {{"01234567-89ab-cdef-fedc-ba9876543210"}, {nullptr}}));
+        bk_pg::pg_enum_oid_map empty_map;
+        CHECK(bk_pg::result_to_struct(res, g.get(), empty_map).child_types()[0].type() == logical_type::UUID);
+        auto converted = pg_to_single_chunk(res, g.get());
+        REQUIRE_FALSE(converted.has_error());
+        const auto& chunk = converted.value();
+        REQUIRE(chunk.types()[0].type() == logical_type::UUID);
+        CHECK(chunk.data[0].get_value<components::types::uint128_t>(0) ==
+              absl::MakeUint128(0x0123456789abcdefULL, 0xfedcba9876543210ULL));
+        CHECK(chunk.data[0].is_null(1));
+    }
+    SECTION("a malformed value names its column") {
+        pg_result_guard g(make_tuples_result({{"id", uuid_oid}}, {{"nope"}}));
+        auto converted = pg_to_single_chunk(res, g.get());
+        REQUIRE(converted.has_error());
+        CHECK(std::string{converted.error().what.c_str()}.find("id") != std::string::npos);
+    }
+}
+
 TEST_CASE("pg_to_chunk: enum labels") {
     auto* res = std::pmr::new_delete_resource();
     constexpr Oid mood_oid = 16385;

@@ -358,10 +358,12 @@ namespace frontend::spark {
             }
         }
 
-        // CAST(<operand> AS DOUBLE) in the shape the SQL transformer gives an aggregate's
-        // argument: a column is the cast's key, anything else its nested expression.
-        cl::expression_ptr as_double(const cl::expression_ptr& operand, std::pmr::memory_resource* resource) {
-            const ct::complex_logical_type target{ct::logical_type::DOUBLE};
+        // CAST(<operand> AS <target>) in the shape the SQL transformer gives it: a column is the
+        // cast's key, anything else its nested expression.
+        cl::expression_ptr as_cast(const cl::expression_ptr& operand,
+                                   ct::logical_type target_type,
+                                   std::pmr::memory_resource* resource) {
+            const ct::complex_logical_type target{target_type};
             if (operand->group() == ce::expression_group::scalar) {
                 const auto* scalar = static_cast<const ce::scalar_expression_t*>(operand.get());
                 if (scalar->type() == ce::scalar_type::get_field && scalar->params().empty()) {
@@ -420,7 +422,8 @@ namespace frontend::spark {
                     break;
                 }
                 case sc::Expression::Literal::kString:
-                    value = components::vector::make_scalar(resource, std::string_view{lit.string()});
+                    // Untyped, as a quoted SQL literal is: beside a UUID or a DATE it is read as one.
+                    value = components::vector::make_string_literal(resource, lit.string());
                     break;
                 case sc::Expression::Literal::kBinary:
                     value = components::vector::make_scalar(resource, std::string_view{lit.binary()});
@@ -491,7 +494,7 @@ namespace frontend::spark {
                         // FLOAT for a FLOAT and DECIMAL for a DECIMAL; the cast answers DOUBLE
                         // for every one of them.
                         if (function == "avg") {
-                            agg->append_param(as_double(child.value(), resource));
+                            agg->append_param(as_cast(child.value(), ct::logical_type::DOUBLE, resource));
                             continue;
                         }
                         agg->append_param(child.value());
@@ -737,13 +740,13 @@ namespace frontend::spark {
                         return child;
                     }
                     auto result = child.value();
-                    // Cast is only meaningful on a column reference (get_field): stamp
-                    // the target type onto its key. Complex casts are rejected above.
+                    // A column's cast is a cast expression, named after the column as Spark names it.
                     if (result->group() == ce::expression_group::scalar) {
                         auto* scalar = static_cast<ce::scalar_expression_t*>(result.get());
-                        if (scalar->type() == ce::scalar_type::get_field) {
-                            scalar->key().set_cast_type(ct::complex_logical_type{lt});
-                            return result;
+                        if (scalar->type() == ce::scalar_type::get_field && scalar->params().empty()) {
+                            auto cast = as_cast(result, lt, resource);
+                            cast->key() = ce::key_t{resource, scalar->key().storage().back()};
+                            return cast;
                         }
                     }
                     return unsupported("Spark cast is only supported on column references", resource);

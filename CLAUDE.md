@@ -711,6 +711,16 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   depends on a zone (`ts::date`, `now()`) runs on the backend in UTC, not the client's TimeZone, until the agents
   follow the session's zone (otterbrix's `time_zone_t` exposes no zone name yet). A remote column registered as
   TEXT by an earlier version is re-typed by the next startup's reconciliation.
+- A PostgreSQL `uuid` and a ClickHouse `UUID` column are the engine's UUID; MySQL has no such type and a MariaDB
+  `UUID` column is TEXT. otterbrix compares a UUID with a literal's text but with no text *column* or typed text
+  parameter (`42804`, `no type is common to every side of eq`), so a join of the two casts one side
+  (`CAST(pg_t.id AS text) = my_t.id`). A data directory of an earlier version holds these columns as TEXT until
+  the next startup's reconciliation re-types them.
+- ClickHouse orders UUIDs by their last eight bytes first, the engine and PostgreSQL by their bytes: `<`, `>`,
+  ORDER BY, `min` / `max` of a UUID run in the engine over a ClickHouse table's scan (so does `min` / `max` over
+  PostgreSQL, which has them from version 18 only); equality, IN and GROUP BY are pushed down. `CAST(text AS uuid)`
+  is pushed down to PostgreSQL only, a bound value to any backend. A remote `CREATE TABLE` with a `uuid` column is
+  refused on MySQL.
 - A MySQL / MariaDB `TINYINT(1)` (a display width of 1: `BOOLEAN`, `BOOL`, a Django BooleanField) is
   registered and read as BOOLEAN, any value but 0 true (Connector/J's `tinyInt1isBit`): a TINYINT(1) that
   stores other small integers reads them as `true`. Every other TINYINT is an integer.

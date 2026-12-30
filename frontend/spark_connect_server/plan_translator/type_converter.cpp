@@ -65,8 +65,9 @@ namespace frontend::spark {
             }
             case logical_type::TEXT:
             case logical_type::STRING_LITERAL:
-            // Spark Connect has no TIME type; fall back to STRING.
+            // Spark Connect has no TIME nor UUID type; fall back to STRING.
             case logical_type::TIME:
+            case logical_type::UUID:
                 result.mutable_string();
                 break;
             case logical_type::BLOB:

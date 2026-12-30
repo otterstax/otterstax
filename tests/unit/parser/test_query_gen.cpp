@@ -996,6 +996,24 @@ TEST_CASE("generate_insert_rows: a DECIMAL is written exactly in each dialect") 
     CHECK(ch.value() == "toDecimal128('-123.4567', 4)");
 }
 
+// A VALUES row of ClickHouse takes the bare text, which its format reads into the column.
+TEST_CASE("generate_insert_rows: a UUID literal") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    const auto value =
+        components::vector::make_scalar(resource,
+                                        components::types::complex_logical_type{components::types::logical_type::UUID},
+                                        absl::MakeUint128(0x0123456789abcdefULL, 0xfedcba9876543210ULL));
+    auto pg = literal_of(value, backend_type_t::PostgreSQL, resource);
+    REQUIRE_FALSE(pg.has_error());
+    CHECK(pg.value() == "UUID '01234567-89ab-cdef-fedc-ba9876543210'");
+    for (auto backend : {backend_type_t::MySQL, backend_type_t::ClickHouse}) {
+        auto text = literal_of(value, backend, resource);
+        REQUIRE_FALSE(text.has_error());
+        CHECK(text.value() == "'01234567-89ab-cdef-fedc-ba9876543210'");
+    }
+}
+
 TEST_CASE("generate_insert_rows: DATE and TIMESTAMP are typed literals, TIME has none on ClickHouse") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     auto* resource = &arena;

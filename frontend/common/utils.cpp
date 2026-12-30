@@ -71,6 +71,9 @@ namespace frontend {
                     return mysql::field_type::MYSQL_TYPE_DATETIME;
                 case components::types::logical_type::TIMESTAMP_TZ:
                     return mysql::field_type::MYSQL_TYPE_TIMESTAMP;
+                case components::types::logical_type::UUID:
+                    // MySQL has no UUID type: its text, as MySQL's own UUID() answers.
+                    return mysql::field_type::MYSQL_TYPE_STRING;
                     //            case components::types::logical_type::BLOB:
                     //                return field_type::MYSQL_TYPE_BLOB;
                     //            case components::types::logical_type::BIT:
@@ -137,6 +140,8 @@ namespace frontend {
                     return postgres::field_type::TIMESTAMPTZ;
                 case components::types::logical_type::INTERVAL:
                     return postgres::field_type::INTERVAL;
+                case components::types::logical_type::UUID:
+                    return postgres::field_type::UUID;
                 default:
                     // No PostgreSQL type OID for this logical type; the caller
                     // refuses the column with an ErrorResponse (find_unsupported_column).

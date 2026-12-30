@@ -1345,6 +1345,19 @@ namespace frontend::postgres {
                         params.push_back(components::vector::make_scalar(resource_, std::string_view{str}));
                         break;
                     }
+                    case field_type::UUID: {
+                        if (len != 16) {
+                            send_error_response(sql_state::PROTOCOL_VIOLATION, "Invalid UUID binary length");
+                            co_return;
+                        }
+                        const uint64_t high = reader.read_uint64();
+                        const uint64_t low = reader.read_uint64();
+                        params.push_back(components::vector::make_scalar(
+                            resource_,
+                            components::types::complex_logical_type{components::types::logical_type::UUID},
+                            absl::MakeUint128(high, low)));
+                        break;
+                    }
                     // The temporal types' binary is the engine's storage (date_recv / time_recv / timestamp_recv /
                     // timetz_recv — its offset west of UTC — / interval_recv; resultset_utils.hpp writes the same).
                     case field_type::DATE:

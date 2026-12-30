@@ -4,6 +4,7 @@
 #include "show_string.hpp"
 
 #include "frontend/common/resultset_utils.hpp"
+#include "types/uuid_text.hpp"
 #include "utility/tracy_profiler.hpp"
 
 #include <core/date/date_to_string.hpp>
@@ -297,6 +298,9 @@ namespace frontend::spark {
                 case ct::logical_type::TEXT:
                 case ct::logical_type::STRING_LITERAL:
                     out.append(vector.get_value<std::string_view>(row));
+                    break;
+                case ct::logical_type::UUID:
+                    out.append(otterstax::uuid_text(vector.get_value<ct::uint128_t>(row)));
                     break;
                 case ct::logical_type::DATE:
                     out.append(

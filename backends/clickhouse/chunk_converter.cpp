@@ -7,6 +7,7 @@
 #include "backends/common/converter_utils.hpp"
 #include "utility/tracy_profiler.hpp"
 
+#include <components/types/uuid.hpp>
 #include <components/vector/vector.hpp>
 #include <components/vector/vector_buffer.hpp>
 #include <core/date/date_types.hpp>
@@ -128,6 +129,8 @@ namespace otterstax::backends::clickhouse {
                 case c::DateTime:
                 case c::DateTime64:
                     return logical_type::TIMESTAMP_TZ;
+                case c::UUID:
+                    return logical_type::UUID;
                 default:
                     return logical_type::TEXT;
             }
@@ -172,6 +175,9 @@ namespace otterstax::backends::clickhouse {
             }
             if (name == "DateTime" || name == "DateTime64") {
                 return logical_type::TIMESTAMP_TZ;
+            }
+            if (name == "UUID") {
+                return logical_type::UUID;
             }
             return logical_type::TEXT;
         }
@@ -569,24 +575,9 @@ namespace otterstax::backends::clickhouse {
             return format_unscaled(negative, magnitude, scale, buf);
         }
 
-        std::string_view format_uuid(const ch::UUID& u, char* buf) {
-            static constexpr char hex[] = "0123456789abcdef";
-            auto put_hex = [&](std::uint64_t value, int digits, std::size_t& pos) {
-                for (int i = digits - 1; i >= 0; --i) {
-                    buf[pos++] = hex[(value >> (i * 4)) & 0xfU];
-                }
-            };
-            std::size_t pos = 0;
-            put_hex(u.first >> 32, 8, pos);
-            buf[pos++] = '-';
-            put_hex((u.first >> 16) & 0xffffU, 4, pos);
-            buf[pos++] = '-';
-            put_hex(u.first & 0xffffU, 4, pos);
-            buf[pos++] = '-';
-            put_hex(u.second >> 48, 4, pos);
-            buf[pos++] = '-';
-            put_hex(u.second & 0xffffffffffffULL, 12, pos);
-            return std::string_view{buf, pos};
+        // clickhouse-cpp's pair: the first eight bytes, then the last eight.
+        components::types::uint128_t uuid_value(const ch::UUID& u) noexcept {
+            return absl::MakeUint128(u.first, u.second);
         }
 
         template<typename T>
@@ -976,13 +967,14 @@ namespace otterstax::backends::clickhouse {
                 }
                 case c::UUID: {
                     const auto src = col->As<ch::ColumnUUID>();
-                    char tmp[36];
+                    char tmp[components::types::UUID_TEXT_SIZE];
                     for (std::size_t r = 0; r < count; ++r) {
                         if (nulls != nullptr && nulls->At(src_offset + r) != 0) {
                             dst.set_null(dst_offset + r, true);
                             continue;
                         }
-                        store_string(buf, out, r, format_uuid(src->At(src_offset + r), tmp));
+                        components::types::write_uuid(uuid_value(src->At(src_offset + r)), tmp);
+                        store_string(buf, out, r, std::string_view{tmp, sizeof(tmp)});
                     }
                     return {};
                 }
@@ -1117,6 +1109,21 @@ namespace otterstax::backends::clickhouse {
                 case logical_type::TEXT:
                 case logical_type::STRING_LITERAL:
                     return write_text_col(dst, col, code, nulls, src_offset, dst_offset, count);
+                case logical_type::UUID: {
+                    if (code != c::UUID) {
+                        return {write_status_t::fallback, src_offset};
+                    }
+                    const auto src = col->As<ch::ColumnUUID>();
+                    auto* out = dst.data<components::types::uint128_t>() + dst_offset;
+                    for (std::size_t r = 0; r < count; ++r) {
+                        if (nulls != nullptr && nulls->At(src_offset + r) != 0) {
+                            dst.set_null(dst_offset + r, true);
+                        } else {
+                            out[r] = uuid_value(src->At(src_offset + r));
+                        }
+                    }
+                    return {};
+                }
                 case logical_type::DATE: {
                     auto* out = dst.data<core::date::date_t>() + dst_offset;
                     if (code == c::Date) {

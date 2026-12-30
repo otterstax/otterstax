@@ -10,6 +10,8 @@
 #include "protocol_config.hpp"
 #include "temporal_wire.hpp"
 
+#include "types/uuid_text.hpp"
+
 #include <components/types/types.hpp>
 #include <components/vector/data_chunk.hpp>
 
@@ -256,6 +258,17 @@ namespace frontend {
                 writer.write_int64(value.time.count());
                 writer.write_int32(value.day.count());
                 writer.write_int32(value.month.count());
+                break;
+            }
+            case components::types::logical_type::UUID: {
+                const auto value = chunk.data[column_index].get_value<components::types::uint128_t>(row_index);
+                if constexpr (front_type == frontend_type::MYSQL) {
+                    writer.write_length_encoded_string(otterstax::uuid_text(value));
+                } else {
+                    // uuid_send: the bytes in the order the text spells them.
+                    writer.write_uint64(absl::Uint128High64(value));
+                    writer.write_uint64(absl::Uint128Low64(value));
+                }
                 break;
             }
             case components::types::logical_type::DECIMAL:

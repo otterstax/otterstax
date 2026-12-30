@@ -217,6 +217,26 @@ TEST_CASE("expression_to_plan: avg averages its argument cast to DOUBLE") {
     CHECK(ce::as_key(cast->child()).as_string() == "amount");
 }
 
+TEST_CASE("expression_to_plan: a column's cast") {
+    std::pmr::synchronized_pool_resource pool;
+    auto* resource = &pool;
+
+    sc::Expression expr;
+    *expr.mutable_cast()->mutable_expr() = make_attribute("id");
+    expr.mutable_cast()->set_type_str("string");
+
+    auto params = cl::make_parameter_node(resource);
+    auto result = frontend::spark::expression_to_plan(expr, params, resource);
+    REQUIRE_FALSE(result.has_error());
+    REQUIRE(result.value()->group() == ce::expression_group::cast);
+    const auto* cast = static_cast<const ce::cast_expression_t*>(result.value().get());
+    CHECK(cast->result_type().type() == ct::logical_type::TEXT);
+    REQUIRE(ce::is_key(cast->child()));
+    CHECK(ce::as_key(cast->child()).as_string() == "id");
+    // The output keeps the column's name.
+    CHECK(result.value()->key().as_string() == "id");
+}
+
 TEST_CASE("expression_to_plan: unresolved function + (arithmetic operator)") {
     std::pmr::synchronized_pool_resource pool;
     auto* resource = &pool;

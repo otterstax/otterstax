@@ -168,6 +168,7 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | `LIMIT` | `LIMIT <n>` (pushed down on a single-backend query) | ✅ |
 | `CASE` inside an aggregate | `SUM(CASE WHEN <pred> THEN <e> ELSE 0 END)` | ⚠️ engine path only |
 | Return a date/time column | selecting a `date` / `time` / `timestamp` / `datetime` column, local or remote | ✅ the engine's temporal types, sent as PostgreSQL's own |
+| UUID column | `WHERE id = '<uuid>'`, JOIN of two `uuid` columns | ✅ PostgreSQL `uuid` and ClickHouse `UUID` are the engine's UUID; against a text column (MySQL / MariaDB ids are text) cast one side: `CAST(p.id AS text) = m.id`, otherwise `42804` |
 | Return an `uhugeint` column | selecting a column of that type | ❌ refused `column '<col>' has type UHUGEINT (…), which the PostgreSQL wire cannot encode in text format`; leave the column out (Rule 2) |
 
 ### Types: ENUM / STRUCT / composite

@@ -1020,6 +1020,20 @@ namespace sql_gen::detail {
                      std::string{function});
             return;
         }
+        const bool min_max = function == "min" || function == "max";
+        if (min_max || function == "greatest" || function == "least") {
+            for (const auto& arg : args) {
+                if (!check_ordered_operand(arg, ctx)) {
+                    return;
+                }
+                if (const auto type = operand_type(arg, ctx); min_max && type && type->type() == logical_type::UUID) {
+                    ctx.fail(core::error_code_t::unimplemented_yet,
+                             "PostgreSQL 15 has no such aggregate over uuid: ",
+                             std::string{function});
+                    return;
+                }
+            }
+        }
         write_call(stream, spelling, args, distinct, star, ctx);
     }
 

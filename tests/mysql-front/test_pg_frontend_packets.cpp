@@ -506,7 +506,7 @@ TEST_CASE("pg pipeline_state: an error outside a pipeline is answered at once an
 
 TEST_CASE("pg parse_text_parameter: an unbindable type is unimplemented_yet") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
-    auto parsed = parse_text_parameter(&arena, field_type::UUID, "00000000-0000-0000-0000-000000000000");
+    auto parsed = parse_text_parameter(&arena, field_type::BIT, "1");
     REQUIRE(parsed.has_error());
     REQUIRE(parsed.error().type == core::error_code_t::unimplemented_yet);
 }
@@ -1221,7 +1221,7 @@ TEST_CASE("find_unsupported_column: a nested element without a text rendering is
     auto* resource = &arena;
     std::pmr::vector<types::complex_logical_type> fields(resource);
     fields.emplace_back(types::logical_type::INTEGER, "i");
-    fields.emplace_back(types::logical_type::UUID, "t");
+    fields.emplace_back(types::logical_type::UHUGEINT, "t");
     std::pmr::vector<types::complex_logical_type> columns(resource);
     columns.push_back(types::complex_logical_type::create_struct("r", fields, "r"));
     columns.push_back(types::complex_logical_type::create_list(types::logical_type::UHUGEINT, "l"));
@@ -1338,6 +1338,55 @@ TEST_CASE("pg binary DataRow: the temporal types are the engine's storage") {
     CHECK(row.read_int32() == 2);
     CHECK(row.remaining() == 0);
     CHECK(row.ok());
+}
+
+TEST_CASE("pg rows and parameters: uuid") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    const auto value = absl::MakeUint128(0x0123456789abcdefULL, 0xfedcba9876543210ULL);
+    const std::string text = "01234567-89ab-cdef-fedc-ba9876543210";
+    auto row_of = [&](result_encoding encoding) {
+        auto chunk = chunk_of(&arena, {types::logical_type::UUID});
+        chunk.set_value(0, 0, value);
+        chunk.set_cardinality(1);
+        packet_writer w;
+        postgres_resultset result(w, extra_float_digits_t{1});
+        result.add_chunk_columns(chunk);
+        result.add_encoding({encoding});
+        result.add_row(chunk, 0);
+        return postgres_resultset::build_packets(std::move(result)).at(1);
+    };
+    SECTION("text row") {
+        packet_reader row(row_of(result_encoding::TEXT));
+        row.read_uint8();
+        row.read_int32();
+        REQUIRE(row.read_int16() == 1);
+        REQUIRE(row.read_int32() == 36);
+        CHECK(row.read_string_eof() == text);
+    }
+    SECTION("binary row: the sixteen bytes in order") {
+        packet_reader row(row_of(result_encoding::BINARY));
+        row.read_uint8();
+        row.read_int32();
+        REQUIRE(row.read_int16() == 1);
+        REQUIRE(row.read_int32() == 16);
+        CHECK(row.read_uint64() == 0x0123456789abcdefULL);
+        CHECK(row.read_uint64() == 0xfedcba9876543210ULL);
+        CHECK(row.remaining() == 0);
+    }
+    SECTION("text parameter in PostgreSQL's spellings") {
+        for (const char* spelling : {"01234567-89ab-cdef-fedc-ba9876543210",
+                                     "{01234567-89AB-CDEF-FEDC-BA9876543210}",
+                                     "0123456789abcdeffedcba9876543210"}) {
+            INFO(spelling);
+            auto parsed = parse_text_parameter(&arena, field_type::UUID, spelling);
+            REQUIRE_FALSE(parsed.has_error());
+            CHECK(parsed.value().type().type() == types::logical_type::UUID);
+            CHECK(parsed.value().get_value<types::uint128_t>(0) == value);
+        }
+    }
+    SECTION("a parameter that is no uuid") {
+        CHECK(parse_text_parameter(&arena, field_type::UUID, "nope").has_error());
+    }
 }
 
 // A text Bind parameter of a date / time type is read as PostgreSQL reads it; a timestamptz written without an

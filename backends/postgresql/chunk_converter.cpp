@@ -8,6 +8,7 @@
 #include "utility/tracy_profiler.hpp"
 
 #include <components/casts/kernels/string_cast.hpp>
+#include <components/types/uuid.hpp>
 #include <components/vector/vector.hpp>
 #include <components/vector/vector_buffer.hpp>
 #include <core/date/date_parse.hpp>
@@ -156,11 +157,12 @@ namespace otterstax::backends::postgresql {
                     return {logical_type::TIMESTAMP_TZ, column_name};
                 case pg_oid::INTERVALOID:
                     return {logical_type::INTERVAL, column_name};
+                case pg_oid::UUIDOID:
+                    return {logical_type::UUID, column_name};
                 case pg_oid::BYTEAOID:
                 case pg_oid::CHAROID:
                 case pg_oid::TEXTOID:
                 case pg_oid::VARCHAROID:
-                case pg_oid::UUIDOID:
                 case pg_oid::JSONOID:
                 case pg_oid::JSONBOID:
                 default:
@@ -246,6 +248,23 @@ namespace otterstax::backends::postgresql {
                             src_row};
                 }
                 dst.set_value(target_row, *value);
+            }
+            return {};
+        }
+
+        write_result_t
+        write_uuid_col(vector_t& dst, PGresult* result, int col, int start_row, std::size_t dst_row, std::size_t count) {
+            auto* out = dst.data<components::types::uint128_t>();
+            for (std::size_t r = 0; r < count; ++r) {
+                const int src_row = start_row + static_cast<int>(r);
+                const std::size_t target_row = dst_row + r;
+                if (PQgetisnull(result, src_row, col)) {
+                    dst.set_null(target_row, true);
+                    continue;
+                }
+                if (!components::types::parse_uuid(cell_text(result, src_row, col), &out[target_row])) {
+                    return {write_status_t::malformed, src_row};
+                }
             }
             return {};
         }
@@ -455,6 +474,8 @@ namespace otterstax::backends::postgresql {
                     return pg_type == pg_oid::TIMESTAMPTZOID;
                 case logical_type::INTERVAL:
                     return pg_type == pg_oid::INTERVALOID;
+                case logical_type::UUID:
+                    return pg_type == pg_oid::UUIDOID;
                 case logical_type::ENUM:
                     return find_enum_descriptor(pg_type, enum_oids) != nullptr && target.extension() != nullptr;
                 default:
@@ -604,6 +625,11 @@ namespace otterstax::backends::postgresql {
                         return {write_status_t::fallback, start_row};
                     }
                     return write_interval_col(dst, result, col, start_row, dst_row, count);
+                case logical_type::UUID:
+                    if (pg_type != pg_oid::UUIDOID) {
+                        return {write_status_t::fallback, start_row};
+                    }
+                    return write_uuid_col(dst, result, col, start_row, dst_row, count);
                 case logical_type::ENUM: {
                     if (!is_enum_oid) {
                         return {write_status_t::fallback, start_row};

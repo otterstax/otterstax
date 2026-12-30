@@ -170,7 +170,7 @@ cd django_app
 ../.venv/bin/python manage.py otx_check                   # --trace prints tracebacks
 ```
 
-The 2026-12-22 run: SQLAlchemy 14 OK, 3 REFUSED, 2 FAIL (`has_table`, `get_columns`); Django 14 OK,
+The 2026-12-30 run: SQLAlchemy 14 OK, 3 REFUSED, 2 FAIL (`has_table`, `get_columns`); Django 14 OK,
 1 REFUSED. The same on a freshly started server. A server image built before #58 (2026-11) fails
 every step: no three-part names, no `version()`.
 

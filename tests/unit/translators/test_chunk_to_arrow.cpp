@@ -3,10 +3,12 @@
 
 #include "otterbrix/translators/input/decimal_text.hpp"
 #include "otterbrix/translators/output/chunk_to_arrow.hpp"
+#include "otterbrix/translators/output/uuid_to_text.hpp"
 
 #include <catch2/catch_all.hpp>
 
 #include <arrow/api.h>
+#include <arrow/extension/uuid.h>
 
 #include <cstdint>
 #include <memory_resource>
@@ -218,12 +220,10 @@ TEST_CASE("to_arrow_schema(struct): a nested STRUCT child without an alias does 
 }
 
 // ── the 128-bit width ─────────────────────────────────────────────────────────
-// UINT128 and BIT have no Arrow counterpart in the stream, and neither do the
-// INT128 readings that are not integers (UUID, a DECIMAL wider than 18 digits);
-// the conversion reports them as an error on the caller's resource instead of
-// unwinding. HUGEINT is the exception: Arrow has no 128-bit integer type, so it
-// maps to decimal128(38, 0) — the only 128-bit integral carrier Arrow offers,
-// with scale 0 leaving the value an integer.
+// UHUGEINT and BIT have no Arrow counterpart in the stream; the conversion reports
+// them as an error on the caller's resource instead of unwinding. HUGEINT maps to
+// decimal128(38, 0) — the only 128-bit integral carrier Arrow offers, with scale 0
+// leaving the value an integer — and UUID to Arrow's canonical arrow.uuid.
 
 TEST_CASE("to_arrow_schema(vec): a HUGEINT column maps to decimal128(38, 0)") {
     std::pmr::vector<complex_logical_type> types{std::pmr::new_delete_resource()};
@@ -564,7 +564,7 @@ TEST_CASE("chunk_to_file_batch: a column without a name is undefined_column") {
 TEST_CASE("chunk_to_record_batch: the error message lives on the caller's resource") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     std::pmr::vector<complex_logical_type> types{&arena};
-    types.emplace_back(logical_type::UUID); // no Arrow carrier: the refusal
+    types.emplace_back(logical_type::UHUGEINT); // no Arrow carrier: the refusal
     data_chunk_t chunk(&arena, types, 1);
 
     auto batch = chunk_to_record_batch(&arena, chunk);
@@ -706,6 +706,65 @@ TEST_CASE("chunk_to_record_batch: a DATE is written on Arrow's epoch and a STRIN
     REQUIRE(rb.column(1)->type()->Equals(*arrow::utf8()));
     CHECK(static_cast<const arrow::StringArray&>(*rb.column(1)).GetString(0) == "first");
     CHECK(rb.column(1)->IsNull(1));
+}
+
+TEST_CASE("chunk_to_record_batch: a UUID is arrow.uuid") {
+    auto* res = std::pmr::new_delete_resource();
+    auto types = named_types(res, {{"id", logical_type::UUID}});
+    data_chunk_t chunk(res, types, 2);
+    chunk.set_cardinality(2);
+    chunk.set_value(0, 0, absl::MakeUint128(0x0123456789abcdefULL, 0xfedcba9876543210ULL));
+    chunk.data[0].set_null(1, true);
+
+    auto batch = chunk_to_record_batch(res, chunk);
+    INFO("error: " << (batch.has_error() ? batch.error().what.c_str() : ""));
+    REQUIRE_FALSE(batch.has_error());
+    const auto& rb = *batch.value();
+    REQUIRE(rb.ValidateFull().ok());
+    REQUIRE(rb.column(0)->type()->Equals(*arrow::extension::uuid()));
+    CHECK(schema_of(types)->Equals(*rb.schema()));
+
+    SECTION("as sixteen big-endian bytes") {
+        const auto& storage = static_cast<const arrow::FixedSizeBinaryArray&>(
+            *static_cast<const arrow::ExtensionArray&>(*rb.column(0)).storage());
+        CHECK(storage.GetValue(0)[0] == 0x01);
+        CHECK(storage.GetValue(0)[15] == 0x10);
+        CHECK(storage.IsNull(1));
+    }
+    SECTION("uuid_to_text writes its text") {
+        auto text = tsl::uuid_to_text(res, batch.value());
+        REQUIRE_FALSE(text.has_error());
+        REQUIRE(text.value()->ValidateFull().ok());
+        REQUIRE(text.value()->schema()->field(0)->type()->Equals(*arrow::utf8()));
+        const auto& ids = static_cast<const arrow::StringArray&>(*text.value()->column(0));
+        CHECK(ids.GetString(0) == "01234567-89ab-cdef-fedc-ba9876543210");
+        CHECK(ids.IsNull(1));
+    }
+    SECTION("uuid_to_text reaches a UUID in a sliced list") {
+        // [[u, NULL], [u]] without its first row.
+        auto offsets = arrow::Int32Builder{};
+        REQUIRE(offsets.AppendValues({0, 1, 2}).ok());
+        auto list = arrow::ListArray::FromArrays(**offsets.Finish(), *rb.column(0));
+        REQUIRE(list.ok());
+        auto sliced = (*list)->Slice(1);
+        auto nested = arrow::RecordBatch::Make(arrow::schema({arrow::field("l", sliced->type())}), 1, {sliced});
+        auto text = tsl::uuid_to_text(res, nested);
+        REQUIRE_FALSE(text.has_error());
+        REQUIRE(text.value()->ValidateFull().ok());
+        const auto& lists = static_cast<const arrow::ListArray&>(*text.value()->column(0));
+        REQUIRE(lists.value_type()->Equals(*arrow::utf8()));
+        CHECK(lists.value_length(0) == 1);
+        CHECK(lists.value_slice(0)->IsNull(0));
+    }
+    SECTION("uuid_to_text answers a batch without one as it is") {
+        auto plain_types = named_types(res, {{"n", logical_type::BIGINT}});
+        data_chunk_t plain(res, plain_types, 0);
+        auto plain_batch = chunk_to_record_batch(res, plain);
+        REQUIRE_FALSE(plain_batch.has_error());
+        auto same = tsl::uuid_to_text(res, plain_batch.value());
+        REQUIRE_FALSE(same.has_error());
+        CHECK(same.value() == plain_batch.value());
+    }
 }
 
 TEST_CASE("chunk_to_file_batch: strings are written by otterbrix's exporter as large_utf8") {

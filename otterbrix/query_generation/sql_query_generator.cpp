@@ -4,6 +4,7 @@
 #include "sql_query_generator.hpp"
 #include "sql_function_generator.hpp"
 
+#include "types/uuid_text.hpp"
 #include "utility/tracy_profiler.hpp"
 
 #include <components/expressions/aggregate_expression.hpp>
@@ -75,6 +76,7 @@ namespace {
     constexpr std::string_view hidden_group_key_prefix = "__group_key_";
 
     using sql_gen::detail::check_arity;
+    using sql_gen::detail::check_ordered_operand;
     using sql_gen::detail::check_pg_text_operand;
     using sql_gen::detail::gen_ctx_t;
     using sql_gen::detail::operand_type;
@@ -197,6 +199,8 @@ namespace {
                 return "float4";
             case logical_type::DOUBLE:
                 return "float8";
+            case logical_type::UUID:
+                return "uuid";
             case logical_type::BLOB:
             case logical_type::BIT:
             case logical_type::TEXT:
@@ -265,6 +269,8 @@ namespace {
                 return "Float32";
             case logical_type::DOUBLE:
                 return "Float64";
+            case logical_type::UUID:
+                return "UUID";
             case logical_type::BLOB:
             case logical_type::BIT:
             case logical_type::TEXT:
@@ -342,6 +348,19 @@ namespace {
     }
 
     // ── literal values ────────────────────────────────────────────────────────
+
+    // A UUID is a typed literal on PostgreSQL and ClickHouse. MySQL has no type for one: its text. A
+    // ClickHouse VALUES row takes the text as well, which its format parses straight into the column.
+    void write_uuid_literal(std::stringstream& stream, components::types::uint128_t value, gen_ctx_t& ctx) {
+        const std::string text = otterstax::uuid_text(value);
+        if (ctx.backend == backend_type_t::PostgreSQL) {
+            stream << "UUID '" << text << "'";
+        } else if (ctx.backend == backend_type_t::ClickHouse && !ctx.values_rows) {
+            stream << "toUUID('" << text << "')";
+        } else {
+            stream << "'" << text << "'";
+        }
+    }
 
     // MySQL (default sql_mode) and ClickHouse read a backslash as an escape, so
     // there it must be doubled or the character after it is swallowed —
@@ -700,6 +719,9 @@ namespace {
             case logical_type::TIMESTAMP_TZ:
                 write_temporal_literal(stream, leaf, index, ctx);
                 break;
+            case logical_type::UUID:
+                write_uuid_literal(stream, leaf.get_value<components::types::uint128_t>(index), ctx);
+                break;
             case logical_type::STRUCT:
                 switch (backend) {
                     case backend_type_t::PostgreSQL:
@@ -730,7 +752,7 @@ namespace {
                 }
                 break;
             default:
-                // UUID, INTERVAL, BLOB, MAP, ...: no literal is written for them. A block with such
+                // INTERVAL, BLOB, MAP, ...: no literal is written for them. A block with such
                 // a value is not taken: otterbrix runs it over the table's scan.
                 ctx.fail(core::error_code_t::unimplemented_yet,
                          "Encountered an unsupported value type during query generation");
@@ -1560,6 +1582,25 @@ namespace {
     }
 } // namespace
 
+namespace {
+    // A UUID, or a nested type with one at any depth.
+    bool holds_uuid(const complex_logical_type& type) {
+        switch (type.type()) {
+            case logical_type::UUID:
+                return true;
+            case logical_type::LIST:
+            case logical_type::ARRAY:
+                return holds_uuid(type.child_type());
+            case logical_type::STRUCT: {
+                const auto& fields = type.child_types();
+                return std::any_of(fields.begin(), fields.end(), holds_uuid);
+            }
+            default:
+                return false;
+        }
+    }
+} // namespace
+
 namespace sql_gen::detail {
     // TODO: Carry PostgreSQL column types into SQL generation before pushing down column operands.
     // The engine maps CHAR(n) and BYTEA to TEXT, but their values are translated differently on read.
@@ -1584,6 +1625,18 @@ namespace sql_gen::detail {
         ctx.fail(core::error_code_t::unimplemented_yet,
                  function,
                  " on PostgreSQL is pushed down only for text literals or bound text values");
+        return false;
+    }
+
+    bool check_ordered_operand(const param_storage& operand, gen_ctx_t& ctx) {
+        if (ctx.backend != backend_type_t::ClickHouse) {
+            return true;
+        }
+        const auto type = operand_type(operand, ctx);
+        if (!type || !holds_uuid(*type)) {
+            return true;
+        }
+        ctx.fail(core::error_code_t::unimplemented_yet, "ClickHouse orders UUID values differently from the engine");
         return false;
     }
 
@@ -1962,6 +2015,39 @@ namespace {
         return true;
     }
 
+    // CAST(text AS uuid). A bound text is read by the engine's own parse and written as the UUID it
+    // is. Any other text is PostgreSQL's to read, by the same rules; ClickHouse's reading takes other
+    // spellings, so there (and on MySQL, which has no such type) the cast stays with the engine.
+    void write_uuid_cast(std::stringstream& stream, const cast_expression_t& expr, gen_ctx_t& ctx) {
+        const auto parameter = parameter_of(expr.child());
+        const auto* bound = parameter ? bound_value(*parameter, ctx) : nullptr;
+        if (bound != nullptr && !bound->is_null(0)) {
+            const auto cell = locate(*bound, 0);
+            const auto type = cell.leaf->type().type();
+            components::types::uint128_t value = 0;
+            if (type == logical_type::UUID) {
+                value = cell.leaf->get_value<components::types::uint128_t>(cell.index);
+            } else if ((type != logical_type::TEXT && type != logical_type::STRING_LITERAL) ||
+                       !components::types::parse_uuid(cell.leaf->get_value<std::string_view>(cell.index), &value)) {
+                ctx.fail(core::error_code_t::unimplemented_yet, "this value is no UUID: the engine refuses the cast");
+                return;
+            }
+            if (ctx.options.placeholders) {
+                stream << '?';
+            } else {
+                write_uuid_literal(stream, value, ctx);
+            }
+            return;
+        }
+        if (ctx.backend != backend_type_t::PostgreSQL) {
+            ctx.fail(core::error_code_t::unimplemented_yet, "a CAST to UUID is not supported by this backend");
+            return;
+        }
+        stream << "CAST(";
+        write_operand(stream, expr.child(), ctx);
+        stream << " AS uuid)";
+    }
+
     void write_cast(std::stringstream& stream, const cast_expression_t& expr, gen_ctx_t& ctx) {
         if (expr.kind() == components::casts::cast_kind::try_cast) {
             // TRY_CAST yields NULL instead of failing; PostgreSQL and MySQL have
@@ -1970,6 +2056,10 @@ namespace {
             return;
         }
         const auto& target = expr.result_type();
+        if (target.type() == logical_type::UUID) {
+            write_uuid_cast(stream, expr, ctx);
+            return;
+        }
         if (ctx.options.validated && numeric_type(target.type())) {
             // A numeric cast of the validated tree — the validator's or the user's, the same node —
             // is written in the dialect's syntax where its CAST does to the value what the engine's
@@ -2415,6 +2505,10 @@ namespace {
                          expr.to_string());
                 return;
         }
+        if (expr.type() != compare_type::eq && expr.type() != compare_type::ne &&
+            (!check_ordered_operand(expr.left(), ctx) || !check_ordered_operand(expr.right(), ctx))) {
+            return;
+        }
         write_compared_operand(stream, expr.left(), ctx);
         stream << op;
         write_compared_operand(stream, expr.right(), ctx);
@@ -2526,6 +2620,9 @@ namespace {
             return;
         }
         const auto& sort_key = as_key(sort->operand());
+        if (!check_ordered_operand(sort->operand(), ctx)) {
+            return;
+        }
         const bool desc = sort->order() == sort_order::desc;
         bool nulls_first = desc;
         switch (sort->null_order()) {

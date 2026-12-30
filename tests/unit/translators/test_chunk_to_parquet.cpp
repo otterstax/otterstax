@@ -455,3 +455,31 @@ TEST_CASE("chunk_to_parquet: a failed write leaves an existing file at the path 
     CHECK(content == "previous export");
     std::filesystem::remove(path);
 }
+
+TEST_CASE("chunk_to_parquet: a UUID round-trips as a UUID") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* res = &arena;
+    const std::string path = "/tmp/otterstax_test_chunk_to_parquet_uuid.parquet";
+    std::filesystem::remove(path);
+    const auto uuid = absl::MakeUint128(0x0123456789abcdefULL, 0xfedcba9876543210ULL);
+    std::pmr::vector<complex_logical_type> types{res};
+    types.emplace_back(logical_type::UUID, "id");
+    data_chunk_t chunk(res, types, 2);
+    chunk.set_cardinality(2);
+    chunk.set_value(0, 0, uuid);
+    chunk.data[0].set_null(1, true);
+    std::pmr::vector<data_chunk_t> chunks(res);
+    chunks.push_back(std::move(chunk));
+
+    auto written = tsl::chunk_to_parquet(res, chunks, path);
+    INFO("write error: " << (written.has_error() ? written.error().what.c_str() : ""));
+    REQUIRE_FALSE(written.has_error());
+
+    auto back = tsl::parquet_to_chunk(res, path);
+    REQUIRE_FALSE(back.has_error());
+    const auto& read = otterstax::test::single(back.value());
+    REQUIRE(read.types()[0].type() == logical_type::UUID);
+    CHECK(read.data[0].get_value<components::types::uint128_t>(0) == uuid);
+    CHECK(read.data[0].is_null(1));
+    std::filesystem::remove(path);
+}

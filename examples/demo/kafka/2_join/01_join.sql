@@ -15,7 +15,7 @@ SELECT c.name,
        s.traffic_source
 FROM   kafka.orders_live k
 INNER JOIN pg.shop.customers c
-        ON c.customer_id = k.customer_id
+        ON CAST(c.customer_id AS text) = k.customer_id
 INNER JOIN (
     SELECT user_id, browsed_category, traffic_source
     FROM   ch.ev.sessions

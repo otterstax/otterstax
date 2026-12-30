@@ -408,6 +408,51 @@ TEST_CASE("offer: an UPDATE narrowing its value to the column is one statement w
     }
 }
 
+// ClickHouse compares a UUID by its last eight bytes first, the engine and PostgreSQL by its bytes: equality goes
+// to either backend, an order only to PostgreSQL.
+TEST_CASE("offer: UUID predicates and orders") {
+    auto owned = std::make_unique<fed_stack_t>(
+        std::vector<connection_spec_t>{{"pg", backend_type_t::PostgreSQL, "shop", "public"},
+                                       {"ch", backend_type_t::ClickHouse, "shop", ""}});
+    auto& stack = *owned;
+    for (const std::string connection : {"pg", "ch"}) {
+        stack.backend(connection)
+            .add_table({"shop",
+                        connection == "pg" ? "public" : "",
+                        "ids",
+                        {column("id", logical_type::UUID),
+                         column("n", logical_type::BIGINT),
+                         column("s", logical_type::TEXT)},
+                        {}});
+    }
+    stack.open();
+    auto read = [&](const std::string& connection, const std::string& tail) {
+        stack.backend(connection).clear();
+        stack.ok("SELECT n FROM " + connection + (connection == "pg" ? ".public" : ".shop") + ".ids " + tail + ";");
+        const auto reads = starting_with(stack.backend(connection).log(), "scan ");
+        REQUIRE(reads.size() == 1);
+        return reads.front();
+    };
+    const std::string id = "'01234567-89ab-cdef-fedc-ba9876543210'";
+
+    SECTION("equality is the backend's") {
+        CHECK(read("pg", "WHERE id = " + id).find("WHERE \"id\" = UUID " + id) != std::string::npos);
+        CHECK(read("ch", "WHERE id = " + id).find("WHERE `id` = toUUID(" + id + ")") != std::string::npos);
+    }
+    SECTION("an order is PostgreSQL's and stays with the engine over ClickHouse") {
+        CHECK(read("pg", "WHERE id > " + id).find("\"id\" > UUID " + id) != std::string::npos);
+        CHECK(read("pg", "ORDER BY id").find("ORDER BY \"id\"") != std::string::npos);
+        CHECK(read("ch", "WHERE id > " + id).find("WHERE") == std::string::npos);
+        CHECK(read("ch", "ORDER BY id LIMIT 1").find("LIMIT") == std::string::npos);
+        CHECK(read("ch", "ORDER BY n LIMIT 1").find("LIMIT 1") != std::string::npos);
+    }
+    SECTION("a text column is read as a UUID by PostgreSQL alone") {
+        CHECK(read("pg", "WHERE CAST(s AS uuid) = " + id).find("CAST(\"s\" AS uuid) = UUID " + id) !=
+              std::string::npos);
+        CHECK(read("ch", "WHERE CAST(s AS uuid) = " + id).find("WHERE") == std::string::npos);
+    }
+}
+
 // A ClickHouse mutation that failed on a part stays in system.mutations, retried forever, and every
 // later mutation of the table fails with its error: the agent kills the mutation ClickHouse names in
 // the table the statement wrote (its backend spelling), the client gets the mutation's own error, and

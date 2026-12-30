@@ -142,9 +142,9 @@ TEST_CASE("result_encoder: a column type the Arrow batch cannot carry is unimple
     // for; the encoder must refuse the column with an error instead, since
     // nothing may throw out of it.
     std::pmr::vector<ct::complex_logical_type> types{resource};
-    auto uuid_col = ct::complex_logical_type{ct::logical_type::UUID};
-    uuid_col.set_alias("token");
-    types.push_back(uuid_col);
+    auto wide_col = ct::complex_logical_type{ct::logical_type::UHUGEINT};
+    wide_col.set_alias("token");
+    types.push_back(wide_col);
     cv::data_chunk_t chunk(resource, types);
 
     ct::complex_logical_type schema{ct::logical_type::NA};
@@ -152,4 +152,26 @@ TEST_CASE("result_encoder: a column type the Arrow batch cannot carry is unimple
     auto result = frontend::spark::encode_arrow_batch(schema, chunk, 0, resource);
     REQUIRE(result.has_error());
     CHECK(result.error().type == core::error_code_t::unimplemented_yet);
+}
+
+TEST_CASE("result_encoder: a UUID column is a string column") {
+    std::pmr::synchronized_pool_resource pool;
+    auto* resource = &pool;
+    std::pmr::vector<ct::complex_logical_type> types{resource};
+    types.emplace_back(ct::logical_type::UUID, "id");
+    cv::data_chunk_t chunk(resource, types, 1);
+    chunk.set_cardinality(1);
+    chunk.set_value(0, 0, absl::MakeUint128(0x0123456789abcdefULL, 0xfedcba9876543210ULL));
+
+    auto result = frontend::spark::encode_arrow_batch(ct::complex_logical_type{ct::logical_type::NA}, chunk, 0, resource);
+    REQUIRE_FALSE(result.has_error());
+    const auto& bytes = result.value().data;
+    auto buffer = arrow::Buffer::FromString(std::string{bytes.begin(), bytes.end()});
+    auto reader = arrow::ipc::RecordBatchStreamReader::Open(std::make_shared<arrow::io::BufferReader>(buffer));
+    REQUIRE(reader.ok());
+    auto batch = (*reader)->Next();
+    REQUIRE(batch.ok());
+    REQUIRE((*batch)->schema()->field(0)->type()->id() == arrow::Type::STRING);
+    CHECK(static_cast<const arrow::StringArray&>(*(*batch)->column(0)).GetString(0) ==
+          "01234567-89ab-cdef-fedc-ba9876543210");
 }

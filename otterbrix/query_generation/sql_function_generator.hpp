@@ -115,6 +115,10 @@ namespace sql_gen::detail {
                                std::string_view function,
                                gen_ctx_t& ctx);
 
+    // False, with the refusal, when the backend does not put the operand's values in the engine's order:
+    // ClickHouse compares a UUID by its last eight bytes first, the engine (and PostgreSQL) by its bytes.
+    bool check_ordered_operand(const components::expressions::param_storage& operand, gen_ctx_t& ctx);
+
     void write_function(std::stringstream& stream,
                         const components::expressions::function_expression_t& call,
                         gen_ctx_t& ctx);

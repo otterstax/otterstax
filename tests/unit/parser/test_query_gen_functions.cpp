@@ -588,6 +588,24 @@ TEST_CASE("characterization: dialect rewrites and semantic guards for otterbrix 
                                        opts);
     };
 
+    SECTION("an extreme of UUID values needs the engine's order") {
+        parameter_node_t params{resource};
+        const complex_logical_type uuid_type{logical_type::UUID};
+        const auto value = params.add_parameter(
+            components::vector::make_scalar(resource, uuid_type, absl::MakeUint128(1, 2)), parameter_kind::literal);
+        const std::pmr::vector<param_storage> args({param_storage{value}, param_storage{value}}, resource);
+        for (const char* name : {"min", "max"}) {
+            for (auto backend : {backend_type_t::PostgreSQL, backend_type_t::ClickHouse}) {
+                const std::pmr::vector<param_storage> one({param_storage{value}}, resource);
+                CHECK(gen(make_agg(resource, name, one), params, backend).error().type ==
+                      core::error_code_t::unimplemented_yet);
+            }
+        }
+        CHECK(gen(make_fn(resource, "greatest", args), params, backend_type_t::ClickHouse).has_error());
+        CHECK(gen(make_agg(resource, "count", {{param_storage{value}}, resource}), params, backend_type_t::ClickHouse)
+                  .value() == "SELECT COUNT(toUUID('00000000-0000-0001-0000-000000000002')) AS `count` FROM `db`.`t`;");
+    }
+
     SECTION("btrim / ltrim / rtrim: 1-arg vs 2-arg semantics") {
         parameter_node_t params{resource};
         std::pmr::vector<param_storage> one{resource};

@@ -10,6 +10,7 @@
 #include "utility/tracy_profiler.hpp"
 
 #include <components/casts/kernels/string_cast.hpp>
+#include <components/types/uuid.hpp>
 #include <components/vector/vector_builders.hpp>
 
 #include <optional>
@@ -1262,6 +1263,22 @@ namespace frontend::mysql {
                 case field_type::MYSQL_TYPE_STRING:
                 case field_type::MYSQL_TYPE_BLOB: {
                     std::string s = reader.read_length_encoded_string();
+                    // MySQL has no UUID type: a client binds one as its text, which the engine compares
+                    // with no UUID. The described type says that a UUID is meant.
+                    if (reader.ok() && i < engine_types.size() &&
+                        engine_types[i].type() == types::logical_type::UUID) {
+                        types::uint128_t value = 0;
+                        if (!types::parse_uuid(s, &value)) {
+                            send_error(mysql_error::ER_SYNTAX_ERROR,
+                                       "parameter " + std::to_string(i + 1) + " is no UUID");
+                            return {};
+                        }
+                        param_values.push_back(
+                            components::vector::make_scalar(resource_,
+                                                            types::complex_logical_type{types::logical_type::UUID},
+                                                            value));
+                        break;
+                    }
                     param_values.push_back(components::vector::make_scalar(resource_, std::string_view{s}));
                     break;
                 }

@@ -10,7 +10,7 @@ FROM (
       AND  ts <  '2026-04-19'
       AND  status IN ('paid','shipped')
 ) o
-INNER JOIN pg.shop.products p ON p.product_id = o.product_id
+INNER JOIN pg.shop.products p ON CAST(p.product_id AS text) = o.product_id
 GROUP BY p.category
 ORDER BY revenue DESC
 LIMIT 10;

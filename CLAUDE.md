@@ -468,7 +468,7 @@ SELECT o.id, c.name FROM mysql.bill.orders o JOIN pg.shop.customers c ON o.custo
   `local` (`local.public`) or `local.ns` (`catalog::client_place`, `query_session_t::use`). At PostgreSQL
   startup an unknown connection alias gives `FATAL 3D000` and a missing namespace gives `FATAL 3F000`.
   MySQL returns `1049` in either case. The PostgreSQL StartupMessage sets the initial place.
-  A client can change it with `SET search_path = 'local.ns'` using an existing namespace.
+  A client can change it with `SET search_path = 'local.ns'` (or `"local.ns"`) using an existing namespace.
   The startup sets `ALTER SYSTEM SET search_path = ''` as the default. Short names fail while
   the session has no place.
 - Namespace DDL lands in `local`: `CREATE / DROP SCHEMA x` is `local.x` wherever the session stands;

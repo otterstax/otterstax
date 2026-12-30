@@ -18,6 +18,8 @@ namespace otterstax::catalog {
     // identifier whose first segment names no connection, one not followed by a `.` (a column alias
     // AS "pg.total", CREATE SCHEMA "pg.x"), one holding an escaped quote, and every literal (standard, E'…' with
     // its backslash escapes, dollar-quoted), comment (nested /* */ too) and U&"…" identifier.
+    // The value of SET [SESSION | LOCAL] search_path is such a name too: "pg.public" is written '"pg"."public"' (the
+    // engine reads the quoted word as one schema, dots and all).
     //
     // `sql` is the engine's text (PostgreSQL's lexical rules, standard_conforming_strings on).
     [[nodiscard]] std::string split_dotted_names(std::string_view sql,

@@ -522,6 +522,11 @@ TEST_CASE("connection names: a quoted connection.namespace qualifier names the t
         REQUIRE(type.has_alias());
         CHECK(type.alias() == "pg.id");
     }
+    // The place, quoted whole.
+    f.ok(R"(SET search_path = "pg.shop";)");
+    CHECK(sorted(f.rows("SELECT id FROM customers;")) == rows_t{"1", "2", "3"});
+    f.ok(R"(SET search_path TO "local.eg";)");
+    CHECK(sorted(f.rows("SELECT label FROM regions;")) == rows_t{"ann", "bob"});
     // A first segment that names no connection stays one identifier, named whole by the refusal.
     f.ok("SET search_path = 'local.public';");
     const auto nope = f.refused(R"(SELECT id FROM "nope.shop".customers;)");

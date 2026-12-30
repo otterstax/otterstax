@@ -40,9 +40,29 @@ TEST_CASE("dotted names: a quoted connection.namespace qualifier is split") {
           R"(SELECT "pg"."public"."items".id FROM pg.public.items)");
 }
 
+TEST_CASE("dotted names: the search_path") {
+    SECTION("a place is written as a string") {
+        CHECK(split(R"(SET search_path = "pg.public")") == R"(SET search_path = '"pg"."public"')");
+        CHECK(split(R"(set session SEARCH_PATH to "local.App";)") == R"(set session SEARCH_PATH to '"local"."App"';)");
+        CHECK(split(R"(/* x */ SET LOCAL search_path TO "my.bill")") ==
+              R"(/* x */ SET LOCAL search_path TO '"my"."bill"')");
+        CHECK(split(R"(SET search_path = "pg.o'x")") == R"(SET search_path = '"pg"."o''x"')");
+    }
+    SECTION("anything else stays") {
+        for (const std::string sql : {R"(SET search_path = "public")",
+                                      R"(SET search_path = "a.b")",
+                                      R"(SET search_path = 'pg.public')",
+                                      R"(SET application_name = "pg.public")",
+                                      R"(UPDATE t SET search_path = "pg.public")"}) {
+            INFO(sql);
+            CHECK(split(sql) == sql);
+        }
+    }
+}
+
 TEST_CASE("dotted names: everything else is the text as it was") {
     const std::vector<std::string> unchanged{
-        // Not a qualifier: an alias, a schema's own name, a SET value.
+        // Not a qualifier: an alias, a schema's own name, a sort key.
         R"(SELECT sum(id) AS "pg.total" FROM pg.public.items)",
         R"(CREATE SCHEMA "pg.x")",
         R"(SELECT id FROM t ORDER BY "pg.total")",

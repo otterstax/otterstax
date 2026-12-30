@@ -310,12 +310,12 @@ namespace {
         thread_verdict verdict;
         auto future = actor_zeta::send(&actor,
                                        &otterstax::backends::backend_actor_t::storage_fetch_next_batch,
-                                       components::session::session_id_t{},
+                                       components::execution_context_t{
+                                           .txn = components::table::transaction_data{1, 0}},
                                        table_oid,
                                        std::uint64_t{0},
                                        std::int64_t{-1},
-                                       std::vector<size_t>{},
-                                       components::table::transaction_data{1, 0})
+                                       std::vector<size_t>{})
                           .second;
         if (!poll_until_ready(future, THREAD_POLL_TIMEOUT)) {
             verdict.what = "read did not settle";

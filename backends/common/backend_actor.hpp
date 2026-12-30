@@ -103,14 +103,13 @@ namespace otterstax::backends {
 
         // ---- storage_contract (18 messages, positional order) ----
         unique_future<core::result_wrapper_t<services::disk::fetch_batch_t>>
-        storage_fetch_next_batch(session_id_t session,
+        storage_fetch_next_batch(execution_context_t ctx,
                                  oid_t table_oid,
                                  std::uint64_t cursor_id,
                                  std::int64_t limit,
-                                 std::vector<std::size_t> projected_cols,
-                                 components::table::transaction_data txn);
-        unique_future<void> storage_close_cursor(session_id_t, oid_t, std::uint64_t cursor_id);
-        unique_future<core::result_wrapper_t<std::uint64_t>> storage_total_rows(session_id_t, oid_t);
+                                 std::vector<std::size_t> projected_cols);
+        unique_future<void> storage_close_cursor(execution_context_t, oid_t, std::uint64_t cursor_id);
+        unique_future<core::result_wrapper_t<std::uint64_t>> storage_total_rows(execution_context_t, oid_t);
         unique_future<core::result_wrapper_t<services::disk::write_receipt_t>>
         storage_append(execution_context_t ctx,
                        oid_t table_oid,
@@ -259,6 +258,8 @@ namespace otterstax::backends {
             std::vector<oid_t> forget;
             std::vector<oid_t> created;
             bool prepared{false};
+            // storage_prepare ran a COMMIT, or a DROP of a dialect without transactions: an abort cannot undo it.
+            bool committed{false};
         };
 
         using fetch_answer_t = core::result_wrapper_t<services::disk::fetch_batch_t>;

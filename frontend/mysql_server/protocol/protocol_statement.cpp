@@ -321,6 +321,27 @@ namespace frontend::mysql {
                                                       "server-wide settings are not changed by a client"}};
         }
 
+        // A sql_mode that changes how a text is read. The engine takes these (it reads its own SQL so), but the client's
+        // text is read by the lexer (lexer.hpp), which knows neither: "x" is a string and a backslash escapes.
+        std::optional<protocol_refusal_t> lexical_mode_refusal(std::string_view modes) {
+            while (!modes.empty()) {
+                const auto comma = modes.find(',');
+                auto mode = modes.substr(0, comma);
+                modes = comma == std::string_view::npos ? std::string_view{} : modes.substr(comma + 1);
+                const auto first = mode.find_first_not_of(" \t\r\n");
+                if (first == std::string_view::npos) {
+                    continue;
+                }
+                mode = mode.substr(first, mode.find_last_not_of(" \t\r\n") - first + 1);
+                const auto name = to_lower(std::string{mode});
+                if (name == "ansi" || name == "ansi_quotes" || name == "no_backslash_escapes") {
+                    return protocol_refusal_t{mysql_error::ER_NOT_SUPPORTED_YET,
+                                              "sql_mode '" + std::string{mode} + "' is not supported"};
+                }
+            }
+            return std::nullopt;
+        }
+
         std::optional<protocol_statement_t> classify_set(cursor_t& c) {
             // SET NAMES <charset> [COLLATE <collation>]
             if (c.word("names")) {
@@ -454,6 +475,11 @@ namespace frontend::mysql {
                 }
             }
             std::erase_if(set.settings, [](const setting_t& setting) { return is_charset_variable(setting.name); });
+            for (const auto& setting : set.settings) {
+                if (!set.refusal && setting.name == "sql_mode" && setting.value) {
+                    set.refusal = lexical_mode_refusal(*setting.value);
+                }
+            }
             // wait_timeout is the connection's idle timeout: the frontend's. The last assignment wins.
             for (const auto& setting : set.settings) {
                 if (setting.name != "wait_timeout") {

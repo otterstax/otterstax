@@ -522,6 +522,12 @@ TEST_CASE("characterization: every builtin in DEFAULT_FUNCTIONS has an explicit 
         {"enum_first", {false, true, false}},
         {"enum_last", {false, true, false}},
         {"enum_range", {false, true, false}},
+        // UUID (5): the engine's own
+        {"gen_random_uuid", {false, false, false}},
+        {"uuidv4", {false, false, false}},
+        {"uuidv7", {false, false, false}},
+        {"uuid_extract_version", {false, false, false}},
+        {"uuid_extract_timestamp", {false, false, false}},
     };
 
     std::set<std::string_view> unique_builtins;

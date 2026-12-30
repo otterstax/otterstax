@@ -279,12 +279,11 @@ namespace {
             data.command_id = command_id;
             auto [needs_sched, future] = actor_zeta::send(actor.get(),
                                                           &bk::backend_actor_t::storage_fetch_next_batch,
-                                                          session,
+                                                          components::execution_context_t{.session = session, .txn = data},
                                                           table_oid,
                                                           std::uint64_t{0},
                                                           std::int64_t{-1},
-                                                          std::vector<size_t>{},
-                                                          data);
+                                                          std::vector<size_t>{});
             std::ignore = needs_sched;
             return std::move(future);
         }
@@ -812,6 +811,82 @@ TEST_CASE("actor: the undo of one statement never takes the block's earlier stat
         CHECK(count("rollback_to_savepoint s1") == 1);
         CHECK(count("rollback_to_savepoint s2") == 0);
         stack.abort(1);
+    }
+}
+
+// otterbrix prepares a backend and may still abort it (its own commit marker failed).
+TEST_CASE("actor: an abort after the prepare undoes a CREATE and reports a COMMIT") {
+    const auto prepare = [](bk::backend_actor_t& actor, std::pmr::memory_resource* resource) {
+        components::execution_context_t ctx;
+        ctx.txn = components::table::transaction_data{1, 0};
+        auto [needs_sched, future] = actor_zeta::send(&actor,
+                                                      &bk::backend_actor_t::storage_prepare,
+                                                      ctx,
+                                                      std::pmr::set<bk::oid_t>{resource});
+        std::ignore = needs_sched;
+        return wait_ready(std::move(future));
+    };
+    const auto logged = [](const fake_backend_t& server, std::string_view text) {
+        const auto log = server.log();
+        return std::count_if(log.begin(), log.end(), [&](const std::string& line) {
+            return line.find(text) != std::string::npos;
+        });
+    };
+    SECTION("PostgreSQL committed its part: the abort says so, nothing is rolled back") {
+        actor_stack_t stack(1);
+        CHECK(answered_rows(wait_ready(stack.read(1, true))));
+        CHECK_FALSE(prepare(*stack.actor, &stack.resource).contains_error());
+        CHECK(logged(stack.server, "commit") == 1);
+        CHECK(stack.undo(1, {}).type == core::error_code_t::transaction_finalized);
+        CHECK(logged(stack.server, "rollback") == 0);
+        CHECK(stack.actor->pinned() == 0);
+        CHECK_FALSE(stack.undo(1, {}).contains_error());
+    }
+    SECTION("a MySQL CREATE is dropped again") {
+        std::pmr::synchronized_pool_resource resource;
+        fake_backend_t server(backend_type_t::MySQL);
+        sched_holder_t sched(2);
+        bk::backend_pool_t pool(&resource,
+                                bk::backend_key_t{backend_type_t::MySQL, "h", "3306", "u", "d"},
+                                sched.pool.get());
+        std::vector<bk::session_ptr> sessions;
+        sessions.push_back(fake_mysql_session(&resource, "my", server, 1, &pool.casts()));
+        pool.add_sessions(std::move(sessions));
+        auto actor = actor_zeta::spawn<bk::backend_actor_t>(&resource,
+                                                            bk::alias_t{"my", backend_type_t::MySQL},
+                                                            components::session::session_id_t::generate_uid(),
+                                                            pool);
+        components::execution_context_t ctx;
+        ctx.txn = components::table::transaction_data{1, 0};
+        std::vector<components::table::column_definition_t> columns;
+        columns.emplace_back("id", column("id", logical_type::BIGINT));
+        auto created = wait_ready(actor_zeta::send(actor.get(),
+                                                   &bk::backend_actor_t::create_storage_disk,
+                                                   ctx,
+                                                   table_oid,
+                                                   bk::oid_t{1},
+                                                   qualified_name_t{core::connection_name_t{"my"},
+                                                                    core::dbname_t{"def"},
+                                                                    core::schema_t{"d"},
+                                                                    core::relname_t{"made"}},
+                                                   std::move(columns),
+                                                   false)
+                                      .second);
+        CHECK_FALSE(created.has_error());
+        CHECK_FALSE(prepare(*actor, &resource).contains_error());
+        CHECK(logged(server, "DROP TABLE") == 0);
+        auto undone = wait_ready(actor_zeta::send(actor.get(),
+                                                  &bk::backend_actor_t::abort_transaction,
+                                                  ctx,
+                                                  components::table::revert_from_t{},
+                                                  std::pmr::set<bk::oid_t>{&resource})
+                                     .second);
+        CHECK_FALSE(undone.contains_error());
+        CHECK(logged(server, "CREATE TABLE") == 1);
+        CHECK(logged(server, "DROP TABLE") == 1);
+        pool.cancel_all();
+        sched.stop();
+        actor.reset();
     }
 }
 

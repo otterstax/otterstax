@@ -427,13 +427,25 @@ namespace frontend::postgres {
         std::string value;
         for (const auto& item : set->args->lst) {
             auto* arg = components::sql::transform::pg_ptr_cast<::Node>(item.data);
-            if (arg == nullptr || nodeTag(arg) != T_A_Const) {
+            if (arg == nullptr) {
                 return std::nullopt;
             }
-            auto* constant = components::sql::transform::pg_ptr_cast<::A_Const>(arg);
             if (!value.empty()) {
                 value += ", ";
             }
+            // A word (ISO, unicode) is a column reference of one name in the engine's tree.
+            if (nodeTag(arg) == T_ColumnRef) {
+                const auto* word = components::sql::transform::pg_ptr_cast<::ColumnRef>(arg);
+                if (word->fields == nullptr || word->fields->lst.size() != 1) {
+                    return std::nullopt;
+                }
+                value += strVal(word->fields->lst.front().data);
+                continue;
+            }
+            if (nodeTag(arg) != T_A_Const) {
+                return std::nullopt;
+            }
+            auto* constant = components::sql::transform::pg_ptr_cast<::A_Const>(arg);
             switch (constant->val.type) {
                 case T_String:
                 case T_Float:

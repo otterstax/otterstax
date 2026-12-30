@@ -112,7 +112,7 @@ Notable dialect points:
   negate), so it is written as `[NOT] LIKE` / `[NOT] ILIKE` (MySQL, which has no ILIKE, gets
   `LOWER(...) LIKE LOWER(...)` for the case-insensitive form); a mode without glob (a regular
   expression) is `unimplemented_yet`;
-- built-in SQL functions (`DEFAULT_FUNCTIONS`, otterbrix `rc-11`) are pushed down in
+- built-in SQL functions (`DEFAULT_FUNCTIONS`, otterbrix `rc-12`) are pushed down in
   `otterbrix/query_generation/sql_function_generator.cpp` through `function_spellings` and
   `dialect_specializations` (dispatched by `write_function`) where the backend dialect matches otterbrix semantics
   (NULL handling, half-away-from-zero decimal rounding, sample vs population variance, case-sensitive

@@ -5,7 +5,7 @@
 # stack, so every entry below names the engine / actor-zeta frame that owns a
 # coroutine left suspended at teardown, never an OtterStax entry point.
 
-# actor-zeta 2.0.1 leaks the child coroutine frame still suspended on an
+# actor-zeta 2.0.2 leaks the child coroutine frame still suspended on an
 # actor_zeta future when its producer never resumes it (audit finding 10,
 # .local_data/actor-zeta-2.0-guideline/08-audit.md). In the engine tests the
 # engine's shutdown stops its executors while a physical operator is awaiting a

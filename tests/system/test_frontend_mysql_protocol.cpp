@@ -521,6 +521,11 @@ TEST_CASE("mysql protocol over the wire: the MySQL SET forms reach the engine as
     CHECK(err_code(query(f.client, "SET NAMES latin1")) ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NOT_SUPPORTED_YET));
     CHECK(query(f.client, "SET sql_mode = 'ANSI'")[0] == ERR_HEADER);
+    // What drivers send on their own the engine takes where it is what it does anyway.
+    query_ok(f.client, "SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'");
+    query_ok(f.client, "SET SQL_SELECT_LIMIT = DEFAULT, sql_auto_is_null = 0, net_write_timeout = 600");
+    CHECK(query(f.client, "SET sql_mode = ''")[0] == ERR_HEADER);
+    CHECK(query(f.client, "SET SQL_SELECT_LIMIT = 10")[0] == ERR_HEADER);
     CHECK(err_code(query(f.client, "SET SESSION sql_mode = concat(@@sql_mode, ',STRICT_ALL_TABLES')")) ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NOT_SUPPORTED_YET));
 
@@ -572,10 +577,10 @@ TEST_CASE("mysql protocol: a SET of several variables is one engine statement") 
     CHECK(plan.value()->sql.empty());
 
     // A variable the engine does not have refuses the statement whole.
-    auto unknown = frontend::mysql::engine_setting_plan(resource, settings_of("SET autocommit = 0, sql_mode = 'ANSI'"));
+    auto unknown = frontend::mysql::engine_setting_plan(resource, settings_of("SET autocommit = 0, big_tables = 1"));
     REQUIRE(unknown.has_error());
     CHECK(unknown.error().type == core::error_code_t::sql_parse_error);
-    CHECK(std::string{unknown.error().what.c_str()} == "SET sql_mode is not supported");
+    CHECK(std::string{unknown.error().what.c_str()} == "SET big_tables is not supported");
 }
 
 // MySQL applies a SET of several variables whole or not at all: one refused
@@ -593,7 +598,7 @@ TEST_CASE("mysql protocol over the wire: a SET of several variables is applied w
     };
 
     // A variable the engine does not have, behind ones it has.
-    CHECK(refused_with("SET autocommit = 0, time_zone = 'UTC', sql_mode = 'ANSI'") ==
+    CHECK(refused_with("SET autocommit = 0, time_zone = 'UTC', big_tables = 1") ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_SYNTAX_ERROR));
     // A value the engine refuses when the statement runs, behind one it takes.
     CHECK(refused_with("SET time_zone = 'UTC', autocommit = 'maybe'") ==

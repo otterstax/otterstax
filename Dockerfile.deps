@@ -91,7 +91,6 @@ RUN _mem_jobs=$(( $(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo) / 153
     conan install conanfile.py --build missing \
         -c "tools.build:jobs=${_jobs}" \
         -c tools.files.download:retry=10 -c tools.files.download:retry_wait=15 \
-        --build="otterbrix/*" \
         -pr:h ./asan-deps.profile -pr:b default \
         -s build_type=Release \
         -s compiler.cppstd=gnu20
@@ -122,7 +121,7 @@ RUN _mem_jobs=$(( $(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo) / 153
     conan install conanfile.py --build missing \
         -c "tools.build:jobs=${_jobs}" \
         -c tools.files.download:retry=10 -c tools.files.download:retry_wait=15 \
-        --build="otterbrix/*" --build="actor-zeta/*" --build="librdkafka/*" \
+        --build="actor-zeta/*" --build="librdkafka/*" \
         -pr:h ./tsan-deps.profile \
         -s build_type=Release \
         -s compiler.cppstd=gnu20

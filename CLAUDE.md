@@ -240,7 +240,7 @@ bytes: a bad-free in the core from the Spark gRPC client of `test_system`); abse
 `ABSL_HAVE_ADDRESS_SANITIZER` turns on swisstable / btree generations (`CommonFields` gains a
 generation pointer and crosses into the compiled library). `asan-deps.profile` therefore rebuilds
 with `-fsanitize=address` gRPC, abseil, protobuf and re2 (every package that compiles abseil's
-containers) and otterbrix (through its own `ENABLE_ASAN`: `libotterbrix` embeds and exports abseil +
+containers) and otterbrix (through its recipe's option, `otterbrix/*:sanitizer=address`: `libotterbrix` embeds and exports abseil +
 re2, and the executable binds its raw_hash_set calls to that copy). actor-zeta, clickhouse-cpp
 (abseil's `int128` only) and the rest stay prebuilt. The build tools come from the build context
 as in the TSAN image (`[tool_requires]` protoc / grpc_cpp_plugin, grpc `codegen=False`): an ASAN
@@ -810,8 +810,9 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   holds only a Linux x86_64 gcc 13 Release static binary; OtterStax links it shared (`otterbrix/*:shared=True`,
   `conanfile.py`), so `conan install … --build missing` builds it from the remote recipe against the abseil / re2 /
   boost overrides of `conanfile.py` (its own pins, abseil 20260107.1 / re2 20240702, cannot be taken: that
-  abseil breaks protobuf 5.27 / gRPC 1.69). One `libotterbrix.so`. The TSAN image passes `--build="otterbrix/*"
-  --build="actor-zeta/*"`, the ASAN image `--build="otterbrix/*"` (instrumentation).
+  abseil breaks protobuf 5.27 / gRPC 1.69). One `libotterbrix.so`. The sanitizer profiles set
+  its option `sanitizer` (`address` / `thread`), part of its package id, so `--build missing` builds the
+  instrumented engine; actor-zeta has no such option and the TSAN image passes `--build="actor-zeta/*"`.
 - actor-zeta `2.0.2#c7fbda71ae61d4396976db7c372a4dfe` from `conan.otterbrix.com` (Linux x86_64 gcc 13
   binary; other configurations `--build missing`).
 - Arrow 24.0.0 (shared; s3, parquet, csv, json; snappy / brotli / zlib / lz4 / zstd)

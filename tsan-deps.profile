@@ -36,17 +36,11 @@ re2/*:compiler.version=12
 
 # -Wno-error=tsan: actor-zeta's cooperative_actor shutdown uses
 # std::atomic_thread_fence, which TSAN does not model; gcc-12's -Wtsan flags
-# it and the engine builds with -Werror. Keep it a visible warning until the
-# fences are replaced with atomic operations upstream.
-# -Wno-error=restrict: gcc-12 false positive (GCC PR105329 family) on
-# `const char* + std::string&&` in the engine's explain_plan.cpp; the
-# engine builds with -Werror. Visible warning until fixed upstream.
+# it. Keep it a visible warning until the fences are replaced with atomic
+# operations upstream.
 [conf]
 otterbrix/*:tools.build:compiler_executables={"c": "gcc-12", "cpp": "g++-12"}
 actor-zeta/*:tools.build:compiler_executables={"c": "gcc-12", "cpp": "g++-12"}
-otterbrix/*:tools.build:cxxflags=["-fsanitize=thread", "-g", "-fno-omit-frame-pointer", "-Wno-error=tsan", "-Wno-error=restrict"]
-otterbrix/*:tools.build:sharedlinkflags=["-fsanitize=thread"]
-otterbrix/*:tools.build:exelinkflags=["-fsanitize=thread"]
 actor-zeta/*:tools.build:cxxflags=["-fsanitize=thread", "-g", "-fno-omit-frame-pointer", "-Wno-error=tsan"]
 actor-zeta/*:tools.build:sharedlinkflags=["-fsanitize=thread"]
 actor-zeta/*:tools.build:exelinkflags=["-fsanitize=thread"]
@@ -111,5 +105,9 @@ librdkafka/*:tools.build:exelinkflags=["-fsanitize=thread"]
 # codegen: no plugins, no reflection / channelz. The host package still
 # declares gRPC::grpc_cpp_plugin (cpp_plugin=True), whose find_program resolves
 # to the build context's plugin above.
+#
+# otterbrix has an option of its own, part of its package id: the engine's
+# ENABLE_TSAN build (no -Werror), and -fsanitize=thread for its consumers.
 [options]
+otterbrix/*:sanitizer=thread
 grpc/*:codegen=False

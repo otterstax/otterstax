@@ -1971,32 +1971,6 @@ namespace {
         return kind;
     }
 
-    // A numeric CAST of the validated tree that changes no value.
-    bool lossless_numeric_cast(const cast_expression_t& expr, gen_ctx_t& ctx) {
-        return ctx.options.validated && expr.kind() == components::casts::cast_kind::cast &&
-               numeric_type(expr.result_type().type()) &&
-               classify_numeric_cast(operand_type(expr.child(), ctx), expr.result_type()) == numeric_cast_t::lossless;
-    }
-
-    // One side of a comparison. The engine's validator puts a numeric cast wherever two numeric
-    // types meet (`amount > 5` over an INTEGER column and a BIGINT literal reads
-    // `CAST(amount AS BIGINT) > 5`), and a user's CAST is the same node (cast_kind::cast): the two
-    // cannot be told apart. A lossless cast changes no value and every dialect compares two numbers
-    // of different widths exactly, so as a comparison's operand it is written as its operand — the
-    // statement keeps the shape the client wrote and an index on the column stays usable. Anywhere
-    // else the cast is written (write_cast): `CAST(a AS BIGINT) * b` over two INTEGER columns is
-    // computed in BIGINT and must not overflow at INTEGER on PostgreSQL.
-    void write_compared_operand(std::stringstream& stream, const param_storage& operand, gen_ctx_t& ctx) {
-        if (is_expr(operand) && as_expr(operand) && as_expr(operand)->group() == expression_group::cast) {
-            const auto& cast = static_cast<const cast_expression_t&>(*as_expr(operand));
-            if (lossless_numeric_cast(cast, ctx)) {
-                write_compared_operand(stream, cast.child(), ctx);
-                return;
-            }
-        }
-        write_operand(stream, operand, ctx);
-    }
-
     // A bound DECIMAL under a CAST to FLOAT / DOUBLE on ClickHouse, as a bare literal: it is read there as
     // the nearest Float64, as the engine casts it, where a Decimal past 2^53 divided by its scale is not
     // the nearest one. False: the operand is no such value, nothing is written.
@@ -2061,11 +2035,9 @@ namespace {
             return;
         }
         if (ctx.options.validated && numeric_type(target.type())) {
-            // A numeric cast of the validated tree — the validator's or the user's, the same node —
-            // is written in the dialect's syntax where its CAST does to the value what the engine's
-            // does, and refused otherwise (the federation then keeps the expression in the engine,
-            // over the storage's scan). It is never dropped here: only a comparison drops a
-            // lossless one (write_compared_operand).
+            // The client's numeric cast is written in the dialect's syntax where its CAST does to the
+            // value what the engine's does, and refused otherwise (the federation then keeps the
+            // expression in the engine, over the storage's scan).
             const auto source = operand_type(expr.child(), ctx);
             if (!source || numeric_type(source->type())) {
                 const auto spelling =
@@ -2338,8 +2310,16 @@ namespace {
                 write_function(stream, static_cast<const function_expression_t&>(expr), ctx);
                 return;
             case expression_group::cast:
-                write_cast(stream, static_cast<const cast_expression_t&>(expr), ctx);
+            {
+                const auto& cast = static_cast<const cast_expression_t&>(expr);
+                if (cast.is_inserted()) {
+                    // The validator's, not the client's: the backend converts by its own rules.
+                    write_operand(stream, cast.child(), ctx);
+                    return;
+                }
+                write_cast(stream, cast, ctx);
                 return;
+            }
             case expression_group::compare:
                 // A predicate used as a value: parenthesised, so its result never
                 // merges with the operator around it.
@@ -2509,9 +2489,9 @@ namespace {
             (!check_ordered_operand(expr.left(), ctx) || !check_ordered_operand(expr.right(), ctx))) {
             return;
         }
-        write_compared_operand(stream, expr.left(), ctx);
+        write_operand(stream, expr.left(), ctx);
         stream << op;
-        write_compared_operand(stream, expr.right(), ctx);
+        write_operand(stream, expr.right(), ctx);
     }
 
     void write_predicate(std::stringstream& stream, const expression_i& expr, gen_ctx_t& ctx) {

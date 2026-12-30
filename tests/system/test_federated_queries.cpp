@@ -650,8 +650,8 @@ namespace {
             {"DROP TABLE on a connection",
              "DROP TABLE pg.public.fresh;",
              {},
-             {{"pg", {R"(DROP TABLE "public"."fresh";)"}}}},
-            {"DROP TABLE on MySQL", "DROP TABLE my.shop.fresh;", {}, {{"my", {"DROP TABLE `shop`.`fresh`;"}}}},
+             {{"pg", {R"(DROP TABLE IF EXISTS "public"."fresh";)"}}}},
+            {"DROP TABLE on MySQL", "DROP TABLE my.shop.fresh;", {}, {{"my", {"DROP TABLE IF EXISTS `shop`.`fresh`;"}}}},
             {"CREATE DATABASE named as a connection is a schema of local", "CREATE DATABASE pg;", {}, {}},
         };
         return rules;

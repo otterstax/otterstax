@@ -793,6 +793,18 @@ TEST_CASE("generate_query: string parameter is escaped for MySQL too") {
     REQUIRE(sql.find("'O'Brien'") == std::string::npos);
 }
 
+TEST_CASE("generate_drop_table: IF EXISTS on every backend") {
+    auto* resource = std::pmr::get_default_resource();
+    const auto drop = [&](backend_type_t backend, const char* database, const char* schema) {
+        auto sql = sql_gen::generate_drop_table(backend, qualified_name_t{core::dbname_t{database}, core::schema_t{schema}, core::relname_t{"t"}}, resource);
+        REQUIRE_FALSE(sql.has_error());
+        return sql.value();
+    };
+    CHECK(drop(backend_type_t::PostgreSQL, "", "public") == R"(DROP TABLE IF EXISTS "public"."t";)");
+    CHECK(drop(backend_type_t::MySQL, "bill", "") == "DROP TABLE IF EXISTS `bill`.`t`;");
+    CHECK(drop(backend_type_t::ClickHouse, "ev", "") == "DROP TABLE IF EXISTS `ev`.`t`;");
+}
+
 TEST_CASE("generate_insert_rows: apostrophes are escaped on every backend") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     auto* resource = &arena;

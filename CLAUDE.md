@@ -648,7 +648,8 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
 - Remote DDL (`CREATE / DROP / ALTER TABLE uid.ns.t`) runs only in autocommit (otterbrix refuses it
   inside a block, `unimplemented_yet`): otterbrix's storage contract has no DDL inside a transaction. MySQL / ClickHouse DDL commits on the
   backend at once (an engine failure afterwards is compensated by a DROP); a DROP TABLE / COLUMN is
-  sent at COMMIT.
+  sent at COMMIT. A DROP TABLE is sent as `DROP TABLE IF EXISTS`: a table already gone from the backend only
+  leaves otterbrix's catalog.
 - `CREATE / DROP INDEX` on a remote table is refused by otterbrix (its storage contract has no index).
 - `CREATE EXTERNAL TABLE` into a connection's table is not atomic: CREATE and INSERT are two
   autocommit statements.

@@ -4506,7 +4506,8 @@ namespace sql_gen {
         OTX_ZONE_N("sql_gen::generate_drop_table");
         gen_ctx_t ctx{backend, nullptr, resource};
         std::stringstream stream;
-        generate_drop_collection(stream, table, ctx);
+        stream << "DROP TABLE IF EXISTS ";
+        write_table_reference(stream, table, ctx);
         if (ctx.failed()) {
             return core::result_wrapper_t<std::string>{std::move(ctx.error)};
         }

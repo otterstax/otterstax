@@ -184,6 +184,7 @@ namespace sql_gen {
                                                               const qualified_name_t& table,
                                                               std::span<const remote_column_t> columns,
                                                               std::pmr::memory_resource* resource);
+    // IF EXISTS: a table already gone from the backend leaves only its catalog rows to drop.
     core::result_wrapper_t<std::string>
     generate_drop_table(backend_type_t backend, const qualified_name_t& table, std::pmr::memory_resource* resource);
     core::result_wrapper_t<std::string> generate_add_column(backend_type_t backend,

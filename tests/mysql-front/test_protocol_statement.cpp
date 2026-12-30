@@ -504,7 +504,7 @@ TEST_CASE("mysql protocol: SET NAMES SET CHARACTER SET and the MySQL SET forms")
     CHECK(engine("SET autocommit = 1") == statements_t{"SET autocommit = 'on'"});
     CHECK(engine("SET SESSION time_zone='+00:00'") == statements_t{"SET timezone = '+00:00'"});
     CHECK(engine("SET time_zone = 'SYSTEM'") == statements_t{"RESET timezone"});
-    CHECK(engine("SET @@session.sql_mode = 'ANSI_QUOTES'") == statements_t{"SET sql_mode = 'ANSI_QUOTES'"});
+    CHECK(engine("SET @@session.sql_mode = 'STRICT_ALL_TABLES'") == statements_t{"SET sql_mode = 'STRICT_ALL_TABLES'"});
     CHECK(engine("SET sql_select_limit=DEFAULT") == statements_t{"RESET sql_select_limit"});
     CHECK(engine("SET x := 5") == statements_t{"SET x = '5'"});
     CHECK(engine("SET x = -5") == statements_t{"SET x = '-5'"});
@@ -545,6 +545,18 @@ TEST_CASE("mysql protocol: SET NAMES SET CHARACTER SET and the MySQL SET forms")
     REQUIRE(std::holds_alternative<set_variables_t>(*expression));
     REQUIRE(std::get<set_variables_t>(*expression).refusal.has_value());
     CHECK(std::get<set_variables_t>(*expression).refusal->code == mysql_error::ER_NOT_SUPPORTED_YET);
+
+    // A mode the lexer does not read by is refused, though the engine would take it.
+    for (const char* sql : {"SET sql_mode = 'ANSI_QUOTES'",
+                            "SET SESSION sql_mode = 'STRICT_TRANS_TABLES, no_backslash_escapes'",
+                            "SET @@sql_mode = ANSI"}) {
+        INFO(sql);
+        auto lexical = classify_protocol_statement(sql);
+        REQUIRE(lexical.has_value());
+        REQUIRE(std::holds_alternative<set_variables_t>(*lexical));
+        REQUIRE(std::get<set_variables_t>(*lexical).refusal.has_value());
+        CHECK(std::get<set_variables_t>(*lexical).refusal->code == mysql_error::ER_NOT_SUPPORTED_YET);
+    }
 
     // SET TRANSACTION and a user variable are no setting: the engine reads them.
     for (const char* sql :
@@ -1064,4 +1076,24 @@ TEST_CASE("mysql protocol: the catalog statements") {
     CHECK(full.names.size() == 9);
     CHECK(full.rows[1][2] == std::optional<std::string>{"utf8mb4_bin"});
     CHECK(full.rows[0][2] == std::nullopt);
+}
+
+TEST_CASE("mysql protocol: split statements") {
+    using parts = std::vector<std::string_view>;
+    CHECK(split_statements("SELECT 1; SELECT 2;") == parts{"SELECT 1", " SELECT 2"});
+    CHECK(split_statements(" ; # c;\n; -- c\n").empty());
+    CHECK(split_statements("SET NAMES utf8; # done") == parts{"SET NAMES utf8"});
+    for (const std::string_view sql : {R"(SELECT 'a\'; b')",
+                                       R"(SELECT "a;b")",
+                                       "SELECT `a;b` FROM t",
+                                       "SELECT 1 # a; b\n + 1",
+                                       "SELECT 1 /* a; b */ + 1",
+                                       "SELECT 1 # it's; b\n + 1",
+                                       "SELECT 1 -- it's; `b\n + 1",
+                                       "SELECT 1 /* it's; b */ + 1",
+                                       "SELECT 1 /*!99999 + 2; SELECT 3 */", // for a newer server: text alone
+                                       "SELECT 'open; x"}) {
+        INFO(sql);
+        CHECK(split_statements(sql) == parts{sql});
+    }
 }

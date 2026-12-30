@@ -793,6 +793,18 @@ TEST_CASE("generate_query: string parameter is escaped for MySQL too") {
     REQUIRE(sql.find("'O'Brien'") == std::string::npos);
 }
 
+TEST_CASE("generate_drop_table: IF EXISTS on every backend") {
+    auto* resource = std::pmr::get_default_resource();
+    const auto drop = [&](backend_type_t backend, const char* database, const char* schema) {
+        auto sql = sql_gen::generate_drop_table(backend, qualified_name_t{core::dbname_t{database}, core::schema_t{schema}, core::relname_t{"t"}}, resource);
+        REQUIRE_FALSE(sql.has_error());
+        return sql.value();
+    };
+    CHECK(drop(backend_type_t::PostgreSQL, "", "public") == R"(DROP TABLE IF EXISTS "public"."t";)");
+    CHECK(drop(backend_type_t::MySQL, "bill", "") == "DROP TABLE IF EXISTS `bill`.`t`;");
+    CHECK(drop(backend_type_t::ClickHouse, "ev", "") == "DROP TABLE IF EXISTS `ev`.`t`;");
+}
+
 TEST_CASE("generate_insert_rows: apostrophes are escaped on every backend") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     auto* resource = &arena;
@@ -945,6 +957,7 @@ TEST_CASE("generate_insert_rows: FLOAT and DOUBLE literals round-trip exactly") 
         REQUIRE_FALSE(literal.has_error());
         INFO("literal: " << literal.value());
         REQUIRE(std::stod(literal.value()) == value);
+        CHECK(literal.value().find('e') != std::string::npos); // a float to every backend, whatever its value
     }
     for (float value : {0.1f, 1234.5678f, 1e-7f, 3.1415927f}) {
         auto literal = literal_of(components::vector::make_scalar(resource, value), backend_type_t::MySQL, resource);
@@ -994,6 +1007,24 @@ TEST_CASE("generate_insert_rows: a DECIMAL is written exactly in each dialect") 
     auto ch = literal_of(value, backend_type_t::ClickHouse, resource);
     REQUIRE_FALSE(ch.has_error());
     CHECK(ch.value() == "toDecimal128('-123.4567', 4)");
+}
+
+// A VALUES row of ClickHouse takes the bare text, which its format reads into the column.
+TEST_CASE("generate_insert_rows: a UUID literal") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    const auto value =
+        components::vector::make_scalar(resource,
+                                        components::types::complex_logical_type{components::types::logical_type::UUID},
+                                        absl::MakeUint128(0x0123456789abcdefULL, 0xfedcba9876543210ULL));
+    auto pg = literal_of(value, backend_type_t::PostgreSQL, resource);
+    REQUIRE_FALSE(pg.has_error());
+    CHECK(pg.value() == "UUID '01234567-89ab-cdef-fedc-ba9876543210'");
+    for (auto backend : {backend_type_t::MySQL, backend_type_t::ClickHouse}) {
+        auto text = literal_of(value, backend, resource);
+        REQUIRE_FALSE(text.has_error());
+        CHECK(text.value() == "'01234567-89ab-cdef-fedc-ba9876543210'");
+    }
 }
 
 TEST_CASE("generate_insert_rows: DATE and TIMESTAMP are typed literals, TIME has none on ClickHouse") {
@@ -2260,7 +2291,7 @@ TEST_CASE("characterization: UPDATE SET constants and NULL per dialect") {
                          {"5000000000", set_a_is("5000000000", "5000000000", "5000000000")},
                          {"2.5", set_a_is("2.5", "2.5", "toDecimal128('2.5', 1)")},
                          // Only the exponent notation is a DOUBLE.
-                         {"25e-1", set_a_is("2.5", "2.5", "2.5")},
+                         {"25e-1", set_a_is("2.5e0", "2.5e0", "2.5e0")},
                          {"'x'", set_a_is("'x'", "'x'", "'x'")},
                          {"''", set_a_is("''", "''", "''")},
                          {"true", set_a_is("TRUE", "TRUE", "TRUE")},
@@ -2628,9 +2659,9 @@ TEST_CASE("characterization: every UPDATE SET expression kind per dialect") {
     // A name no dialect is known to spell the same way is not pushed down:
     // emitting it would call whatever the backend has under that name.
     cases.push_back({"a function the whitelist does not name",
-                     math("date_trunc"),
+                     math("initcap"),
                      generate_refuses_everywhere(unsupported,
-                                                 "function is not pushed down to the backend: date_trunc")});
+                                                 "function is not pushed down to the backend: initcap")});
 
     SECTION("each kind as the value of SET a") {
         for (const auto& c : cases) {
@@ -2930,6 +2961,16 @@ namespace {
                                     components::casts::cast_kind::cast);
     }
 
+    // The cast the engine's validator places, not the client.
+    expression_ptr inserted_cast(std::pmr::memory_resource* resource, param_storage operand, complex_logical_type type) {
+        return make_cast_expression(resource,
+                                    std::move(operand),
+                                    std::move(type),
+                                    components::casts::cast_t{},
+                                    components::casts::cast_kind::cast,
+                                    true);
+    }
+
     param_storage column_operand(std::pmr::memory_resource* resource, const char* name) {
         return param_storage{components::expressions::key_t{resource, name}};
     }
@@ -3003,7 +3044,7 @@ TEST_CASE("validated: a user's numeric CAST is written in each dialect and never
     }
 }
 
-TEST_CASE("validated: a comparison drops only a lossless numeric CAST") {
+TEST_CASE("validated: a client's CAST in a comparison is written") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     auto* resource = &arena;
     parameter_node_t params(resource);
@@ -3012,7 +3053,7 @@ TEST_CASE("validated: a comparison drops only a lossless numeric CAST") {
     const sql_gen::column_map_t columns{{"a", {"a", logical_type::INTEGER}},
                                         {"price", {"price", logical_type::DOUBLE}}};
 
-    SECTION("CAST(a AS BIGINT) = 5 over an INTEGER column is a = 5: the validator's cast changes no value") {
+    SECTION("CAST(a AS BIGINT) = 5 over an INTEGER column, though it changes no value") {
         auto predicate = make_compare_expression(
             resource,
             compare_type::eq,
@@ -3021,9 +3062,9 @@ TEST_CASE("validated: a comparison drops only a lossless numeric CAST") {
         check_validated(orders_delete_where(resource, predicate),
                         params,
                         columns,
-                        {sql_is("DELETE FROM `bill`.`orders` WHERE `a` = 5;"),
-                         sql_is("DELETE FROM \"schema\".\"orders\" WHERE \"a\" = 5;"),
-                         sql_is("DELETE FROM `bill`.`orders` WHERE `a` = 5;")},
+                        {sql_is("DELETE FROM `bill`.`orders` WHERE CAST(`a` AS SIGNED) = 5;"),
+                         sql_is("DELETE FROM \"schema\".\"orders\" WHERE CAST(\"a\" AS int8) = 5;"),
+                         sql_is("DELETE FROM `bill`.`orders` WHERE CAST(`a` AS Nullable(Int64)) = 5;")},
                         resource);
     }
     SECTION("CAST(price AS INTEGER) = 1 keeps the cast where it is written and is refused elsewhere") {
@@ -3057,6 +3098,72 @@ TEST_CASE("validated: a comparison drops only a lossless numeric CAST") {
     }
 }
 
+TEST_CASE("validated: a cast the engine inserted") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    parameter_node_t params(resource);
+    const auto two = params.add_parameter(components::vector::make_scalar(resource, 2.0), parameter_kind::literal);
+    const sql_gen::column_map_t columns{{"a", {"a", logical_type::INTEGER}},
+                                        {"price", {"price", logical_type::DOUBLE}},
+                                        {"day", {"day", logical_type::DATE}},
+                                        {"ts", {"ts", logical_type::TIMESTAMP}},
+                                        {"tz", {"tz", logical_type::TIMESTAMP_TZ}}};
+    const auto compared = [&](param_storage left, param_storage right) {
+        return orders_delete_where(resource, make_compare_expression(resource, compare_type::lt, left, right));
+    };
+
+    SECTION("is not written, lossless or narrowing") {
+        check_validated(compared(param_storage{inserted_cast(resource, column_operand(resource, "price"), logical_type::INTEGER)},
+                                 param_storage{inserted_cast(resource, column_operand(resource, "a"), logical_type::BIGINT)}),
+                        params,
+                        columns,
+                        {sql_is("DELETE FROM `bill`.`orders` WHERE `price` < `a`;"),
+                         sql_is("DELETE FROM \"schema\".\"orders\" WHERE \"price\" < \"a\";"),
+                         sql_is("DELETE FROM `bill`.`orders` WHERE `price` < `a`;")},
+                        resource);
+    }
+    SECTION("over a DOUBLE literal's other operand: the literal says it is a float") {
+        auto quotient = calculate(resource,
+                                  scalar_type::divide,
+                                  inserted_cast(resource, column_operand(resource, "a"), logical_type::DOUBLE),
+                                  read_parameter(resource, two));
+        quotient->set_result_type(logical_type::DOUBLE);
+        check_validated(orders_update_of_a(resource, quotient),
+                        params,
+                        columns,
+                        manual_set_a_is("(`a` / 2e0)", "(\"a\" / 2e0)", "(`a` / 2e0)"),
+                        resource);
+    }
+    SECTION("between a date and a timestamp is not written") {
+        check_validated(compared(param_storage{inserted_cast(resource, column_operand(resource, "day"), logical_type::TIMESTAMP)},
+                                 column_operand(resource, "ts")),
+                        params,
+                        columns,
+                        {sql_is("DELETE FROM `bill`.`orders` WHERE `day` < `ts`;"),
+                         sql_is("DELETE FROM \"schema\".\"orders\" WHERE \"day\" < \"ts\";"),
+                         sql_is("DELETE FROM `bill`.`orders` WHERE `day` < `ts`;")},
+                        resource);
+    }
+    SECTION("to a type with a time zone is the engine's: a backend session has no client zone") {
+        for (const char* local : {"day", "ts"}) {
+            INFO(local);
+            const auto node = compared(
+                param_storage{inserted_cast(resource, column_operand(resource, local), logical_type::TIMESTAMP_TZ)},
+                column_operand(resource, "tz"));
+            for (const auto backend : {backend_type_t::MySQL, backend_type_t::PostgreSQL, backend_type_t::ClickHouse}) {
+                auto target = orders_target();
+                target.columns = &columns;
+                sql_gen::generation_options_t options;
+                options.validated = true;
+                const auto sql =
+                    sql_gen::generate_query(node, &params.parameters(), backend, target, resource, options);
+                REQUIRE(sql.has_error());
+                CHECK(sql.error().type == core::error_code_t::unimplemented_yet);
+            }
+        }
+    }
+}
+
 TEST_CASE("generate_query: unary minus over a negative literal never writes two minus signs together") {
     std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
     auto* resource = &arena;
@@ -3072,7 +3179,7 @@ TEST_CASE("generate_query: unary minus over a negative literal never writes two 
     check_manual_dialects(
         orders_update_of_a(resource, calculate(resource, scalar_type::unary_minus, read_parameter(resource, minus_half), nullptr)),
         params,
-        manual_set_a_is("(- -0.5)", "(- -0.5)", "(- -0.5)"),
+        manual_set_a_is("(- -0.5e0)", "(- -0.5e0)", "(- -0.5e0)"),
         resource);
 }
 
@@ -3113,7 +3220,7 @@ TEST_CASE("validated: the offer probe decides a CAST of a bound value as the gen
     auto on_pg =
         sql_gen::generate_query(node, &params.parameters(), backend_type_t::PostgreSQL, target, resource, with_values);
     REQUIRE_FALSE(on_pg.has_error());
-    CHECK(on_pg.value() == "DELETE FROM \"schema\".\"orders\" WHERE \"a\" = CAST(1.5 AS int4);");
+    CHECK(on_pg.value() == "DELETE FROM \"schema\".\"orders\" WHERE \"a\" = CAST(1.5e0 AS int4);");
 }
 
 // A bound DECIMAL cast into another DECIMAL: narrowing by the types (scale 3 into 2), but a value
@@ -3318,7 +3425,7 @@ TEST_CASE("validated: an UPDATE assignment narrowed to its column is left to the
         check_validated(node,
                         params,
                         columns,
-                        set_column_is("f", mysql_set_is("f", "2.5"), "CAST(2.5 AS float4)", ch_set_is("f", "CAST(2.5 AS Float32)")),
+                        set_column_is("f", mysql_set_is("f", "2.5e0"), "CAST(2.5e0 AS float4)", ch_set_is("f", "CAST(2.5e0 AS Float32)")),
                         resource);
         CHECK_FALSE(needs_of(node, params, backend_type_t::MySQL, columns, resource).strict_store);
     }
@@ -3362,7 +3469,7 @@ TEST_CASE("validated: an UPDATE assignment narrowed to its column is left to the
             CHECK(validated_outcome(node, params, backend_type_t::ClickHouse, columns, resource) == refused);
         }
     }
-    SECTION("a fraction into an integer column stays refused: MySQL rounds a DECIMAL half away from zero") {
+    SECTION("a client's CAST of a fraction to an integer is refused: MySQL rounds a DECIMAL half away from zero") {
         const auto node =
             orders_update_set(resource, "a", cast_to(resource, param_storage{read_parameter(resource, half)}, integer));
         check_validated(node,
@@ -3370,7 +3477,7 @@ TEST_CASE("validated: an UPDATE assignment narrowed to its column is left to the
                         columns,
                         set_column_is("a",
                                       generate_refuses(core::error_code_t::unimplemented_yet, unfaithful_cast),
-                                      "CAST(2.5 AS int4)",
+                                      "CAST(2.5e0 AS int4)",
                                       generate_refuses(core::error_code_t::unimplemented_yet, unfaithful_cast)),
                         resource);
     }

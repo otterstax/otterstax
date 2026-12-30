@@ -521,6 +521,11 @@ TEST_CASE("mysql protocol over the wire: the MySQL SET forms reach the engine as
     CHECK(err_code(query(f.client, "SET NAMES latin1")) ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NOT_SUPPORTED_YET));
     CHECK(query(f.client, "SET sql_mode = 'ANSI'")[0] == ERR_HEADER);
+    // What drivers send on their own the engine takes where it is what it does anyway.
+    query_ok(f.client, "SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'");
+    query_ok(f.client, "SET SQL_SELECT_LIMIT = DEFAULT, sql_auto_is_null = 0, net_write_timeout = 600");
+    CHECK(query(f.client, "SET sql_mode = ''")[0] == ERR_HEADER);
+    CHECK(query(f.client, "SET SQL_SELECT_LIMIT = 10")[0] == ERR_HEADER);
     CHECK(err_code(query(f.client, "SET SESSION sql_mode = concat(@@sql_mode, ',STRICT_ALL_TABLES')")) ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NOT_SUPPORTED_YET));
 
@@ -572,10 +577,10 @@ TEST_CASE("mysql protocol: a SET of several variables is one engine statement") 
     CHECK(plan.value()->sql.empty());
 
     // A variable the engine does not have refuses the statement whole.
-    auto unknown = frontend::mysql::engine_setting_plan(resource, settings_of("SET autocommit = 0, sql_mode = 'ANSI'"));
+    auto unknown = frontend::mysql::engine_setting_plan(resource, settings_of("SET autocommit = 0, big_tables = 1"));
     REQUIRE(unknown.has_error());
     CHECK(unknown.error().type == core::error_code_t::sql_parse_error);
-    CHECK(std::string{unknown.error().what.c_str()} == "SET sql_mode is not supported");
+    CHECK(std::string{unknown.error().what.c_str()} == "SET big_tables is not supported");
 }
 
 // MySQL applies a SET of several variables whole or not at all: one refused
@@ -593,7 +598,7 @@ TEST_CASE("mysql protocol over the wire: a SET of several variables is applied w
     };
 
     // A variable the engine does not have, behind ones it has.
-    CHECK(refused_with("SET autocommit = 0, time_zone = 'UTC', sql_mode = 'ANSI'") ==
+    CHECK(refused_with("SET autocommit = 0, time_zone = 'UTC', big_tables = 1") ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_SYNTAX_ERROR));
     // A value the engine refuses when the statement runs, behind one it takes.
     CHECK(refused_with("SET time_zone = 'UTC', autocommit = 'maybe'") ==
@@ -1385,4 +1390,72 @@ TEST_CASE("mysql protocol over the wire: SHOW CREATE TABLE and DATABASE() for in
     raw_client no_place(f.server.local_port());
     mysql_handshake(no_place);
     CHECK(err_code(query(no_place, "SHOW TABLES")) == static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NO_DB_ERROR));
+}
+
+TEST_CASE("mysql protocol over the wire: several statements in one COM_QUERY") {
+    constexpr uint8_t COM_SET_OPTION = 0x1B;
+    constexpr uint16_t MORE = 0x0008; // SERVER_MORE_RESULTS_EXISTS
+    fixture f("otterstax_mysql_protocol_multi");
+    auto& client = f.client;
+    const auto set_multi = [&](bool on) {
+        client.write(mysql_frame(0, {COM_SET_OPTION, static_cast<uint8_t>(on ? 0 : 1), 0}));
+        CHECK(is_eof(mysql_read_packet(client)));
+    };
+
+    SECTION("refused to a client that did not ask for them") {
+        CHECK(query(client, "SELECT 1; SELECT 2")[0] == ERR_HEADER);
+        set_multi(true);
+        set_multi(false);
+        CHECK(query(client, "SELECT 1; SELECT 2")[0] == ERR_HEADER);
+        query_ok(client, "SET NAMES utf8mb4;"); // one, with its ;
+    }
+    SECTION("CLIENT_MULTI_STATEMENTS in the handshake") {
+        raw_client other(f.server.local_port());
+        mysql_read_handshake(other);
+        auto resp = mysql_handshake_response_head();
+        const uint32_t flags = frontend::mysql::CLIENT_PROTOCOL_41 | frontend::mysql::CLIENT_SECURE_CONNECTION |
+                               frontend::mysql::CLIENT_MULTI_STATEMENTS;
+        for (int i = 0; i < 4; ++i) {
+            resp[i] = static_cast<uint8_t>((flags >> (8 * i)) & 0xFF);
+        }
+        resp.insert(resp.end(), {'u', 0, 0}); // the user, an empty password
+        other.write(mysql_frame(1, resp));
+        ok_status(mysql_read_packet(other));
+        CHECK((query_rows(other, "SELECT 1; SELECT 2").status & MORE) != 0);
+        CHECK((read_text_resultset(other, mysql_read_packet(other)).status & MORE) == 0);
+    }
+    SECTION("each is answered, all but the last with more to come") {
+        set_multi(true);
+        CHECK((query_ok(client, "SET NAMES utf8mb4; INSERT INTO wp.t (id, name) VALUES (4, 'a;\\'b'); USE local.wp; "
+                                "SELECT name FROM t WHERE id = 4;") &
+               MORE) != 0);
+        CHECK((ok_status(mysql_read_packet(client)) & MORE) != 0);
+        CHECK((ok_status(mysql_read_packet(client)) & MORE) != 0);
+        const auto rows = read_text_resultset(client, mysql_read_packet(client));
+        CHECK((rows.status & MORE) == 0);
+        CHECK(rows.rows[0][0] == "a;'b");
+        CHECK((query_ok(client, "BEGIN") & MORE) == 0);
+        query_ok(client, "ROLLBACK");
+    }
+    SECTION("the packets of the answers are numbered on") {
+        set_multi(true);
+        client.write(mysql_command(COM_QUERY, "SET NAMES utf8mb4; SET NAMES utf8mb4; SELEC 1"));
+        for (uint8_t expected = 1; expected <= 3; ++expected) {
+            const auto header = client.read_exact(4);
+            CHECK(header[3] == expected);
+            client.read_exact(static_cast<std::size_t>(header[0] | (header[1] << 8) | (header[2] << 16)));
+        }
+    }
+    SECTION("an error ends the text") {
+        set_multi(true);
+        query_ok(client, "INSERT INTO wp.t (id, name) VALUES (4, 'd'); SELECT * FROM wp.nowhere; "
+                         "INSERT INTO wp.t (id, name) VALUES (5, 'e')");
+        CHECK(mysql_read_packet(client)[0] == ERR_HEADER);
+        CHECK(query_rows(client, "SELECT count(*) FROM wp.t").rows[0][0] == "4");
+    }
+    SECTION("COM_STMT_PREPARE takes one") {
+        set_multi(true);
+        client.write(mysql_command(COM_STMT_PREPARE, "SELECT 1; SELECT 2"));
+        CHECK(mysql_read_packet(client)[0] == ERR_HEADER);
+    }
 }

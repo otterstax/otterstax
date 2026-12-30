@@ -119,7 +119,7 @@ namespace {
 
 TEST_CASE("wire type mapping: a logical type without a protocol type is nullopt") {
     for (LT unmapped :
-         {LT::UHUGEINT, LT::BLOB, LT::UUID, LT::UNKNOWN, LT::INVALID}) {
+         {LT::UHUGEINT, LT::BLOB, LT::UNKNOWN, LT::INVALID}) {
         INFO("logical type " << logical_type_name(unmapped));
         REQUIRE_FALSE(mysql::get_field_type(unmapped).has_value());
         REQUIRE_FALSE(postgres::get_field_type(unmapped).has_value());
@@ -185,7 +185,7 @@ TEST_CASE("is_encodable: mapped scalars in both formats, nested types in text on
         REQUIRE(is_encodable<frontend_type::POSTGRES>(nested, result_encoding::TEXT));
         REQUIRE_FALSE(is_encodable<frontend_type::POSTGRES>(nested, result_encoding::BINARY));
     }
-    for (LT unmapped : {LT::UHUGEINT, LT::UNKNOWN, LT::UUID}) {
+    for (LT unmapped : {LT::UHUGEINT, LT::UNKNOWN}) {
         INFO("logical type " << logical_type_name(unmapped));
         REQUIRE_FALSE(is_encodable<frontend_type::MYSQL>(unmapped, result_encoding::TEXT));
         REQUIRE_FALSE(is_encodable<frontend_type::MYSQL>(unmapped, result_encoding::BINARY));
@@ -679,6 +679,34 @@ TEST_CASE("unsupported_column_message names the column, its type and the format"
     REQUIRE(my.find("UHUGEINT") != std::string::npos);
     REQUIRE(my.find("MySQL") != std::string::npos);
     REQUIRE(my.find("binary") != std::string::npos);
+}
+
+TEST_CASE("wire type mapping: UUID") {
+    CHECK(postgres::get_field_type(LT::UUID) == postgres::field_type::UUID);
+    CHECK(static_cast<int>(postgres::field_type::UUID) == 2950);
+    // MySQL has no such type: its text.
+    CHECK(mysql::get_field_type(LT::UUID) == mysql::field_type::MYSQL_TYPE_STRING);
+    for (auto encoding : {result_encoding::TEXT, result_encoding::BINARY}) {
+        CHECK(is_encodable<frontend_type::POSTGRES>(LT::UUID, encoding));
+        CHECK(is_encodable<frontend_type::MYSQL>(LT::UUID, encoding));
+    }
+}
+
+TEST_CASE("mysql rows: a UUID is its text in both formats") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    std::pmr::vector<types::complex_logical_type> columns(&arena);
+    columns.emplace_back(LT::UUID, "id");
+    vector::data_chunk_t chunk(&arena, columns, 1);
+    chunk.set_cardinality(1);
+    chunk.set_value(0, 0, absl::MakeUint128(0x0123456789abcdefULL, 0xfedcba9876543210ULL));
+    const std::string text = "01234567-89ab-cdef-fedc-ba9876543210";
+    CHECK(encode_to_text(chunk, 0, 0, {frontend_type::MYSQL, 1}) == text);
+    mysql::packet_writer writer;
+    encode_to_binary<frontend_type::MYSQL>(writer, chunk, 0, 0);
+    mysql::packet_reader reader(writer.build_from_payload(0));
+    reader.skip_bytes(4);
+    CHECK(reader.read_length_encoded_string() == text);
+    CHECK(reader.remaining() == 0);
 }
 
 // The engine's temporal types go out as each wire's own: PostgreSQL date / time / timetz / timestamp /

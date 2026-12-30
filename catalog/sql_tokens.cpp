@@ -82,6 +82,24 @@ namespace otterstax::catalog {
                 return close + 1;
             }
         }
+
+        // Blanks and comments alone.
+        bool says_nothing(std::string_view sql) {
+            std::size_t i = 0;
+            while (i < sql.size()) {
+                if (blank(static_cast<unsigned char>(sql[i]))) {
+                    ++i;
+                } else if (sql.substr(i, 2) == "--") {
+                    const auto eol = sql.find('\n', i);
+                    i = eol == std::string_view::npos ? sql.size() : eol + 1;
+                } else if (sql.substr(i, 2) == "/*") {
+                    i = block_comment_end(sql, i);
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        }
     } // namespace
 
     std::vector<sql_token_t> engine_tokens(std::string_view sql) {
@@ -144,6 +162,34 @@ namespace otterstax::catalog {
             }
         }
         return tokens;
+    }
+
+    std::vector<std::string_view> split_statements(std::string_view sql) {
+        OTX_ZONE_N("catalog::split_statements");
+        std::vector<std::string_view> statements;
+        const auto add = [&](std::string_view statement) {
+            if (!says_nothing(statement)) {
+                statements.push_back(statement);
+            }
+        };
+        std::size_t from = 0;
+        std::size_t depth = 0;
+        for (const auto& token : engine_tokens(sql)) {
+            if (token.kind != sql_token_t::kind_t::punct) {
+                continue;
+            }
+            const char c = sql[token.begin];
+            if (c == '(') {
+                ++depth;
+            } else if (c == ')' && depth > 0) {
+                --depth;
+            } else if (c == ';' && depth == 0) {
+                add(sql.substr(from, token.begin - from));
+                from = token.end;
+            }
+        }
+        add(sql.substr(from));
+        return statements;
     }
 
     bool word_is(std::string_view sql, const sql_token_t& token, std::string_view word) {

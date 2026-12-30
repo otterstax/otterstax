@@ -41,6 +41,31 @@ namespace otterstax::catalog {
                 from = dot + 1;
             }
         }
+
+        // tokens[at] is the value of a statement SET [SESSION | LOCAL] search_path { = | TO } <value>.
+        bool is_search_path_value(std::string_view sql, const std::vector<sql_token_t>& tokens, std::size_t at) {
+            std::size_t next = 0;
+            const auto word = [&](std::string_view expected) {
+                const bool found = next < tokens.size() && word_is(sql, tokens[next], expected);
+                next += found ? 1 : 0;
+                return found;
+            };
+            if (!word("set")) {
+                return false;
+            }
+            if (!word("session")) {
+                word("local");
+            }
+            if (!word("search_path")) {
+                return false;
+            }
+            if (punct_is(sql, tokens, next, '=')) {
+                ++next;
+            } else if (!word("to")) {
+                return false;
+            }
+            return next == at;
+        }
     } // namespace
 
     std::string split_dotted_names(std::string_view sql, std::span<const configured_connection_t> connections) {
@@ -57,7 +82,12 @@ namespace otterstax::catalog {
         std::size_t copied = 0; // sql[copied, …) is still to be written as it is
         for (std::size_t i = 0; i < tokens.size(); ++i) {
             const auto& token = tokens[i];
-            if (token.kind != kind_t::quoted_identifier || token.escaped || !punct_is(sql, tokens, i + 1, '.')) {
+            if (token.kind != kind_t::quoted_identifier || token.escaped) {
+                continue;
+            }
+            // The engine takes a place of several parts as a string only: '"pg"."public"'.
+            const bool place = is_search_path_value(sql, tokens, i);
+            if (!place && !punct_is(sql, tokens, i + 1, '.')) {
                 continue;
             }
             const auto segments = segments_of(sql.substr(token.begin + 1, token.end - token.begin - 2));
@@ -65,13 +95,24 @@ namespace otterstax::catalog {
                 continue;
             }
             out.append(sql.substr(copied, token.begin - copied));
+            if (place) {
+                out.push_back('\'');
+            }
             for (std::size_t s = 0; s < segments.size(); ++s) {
                 if (s > 0) {
                     out.push_back('.');
                 }
                 out.push_back('"');
-                out.append(segments[s]);
+                for (const char c : segments[s]) {
+                    out.push_back(c);
+                    if (place && c == '\'') {
+                        out.push_back(c);
+                    }
+                }
                 out.push_back('"');
+            }
+            if (place) {
+                out.push_back('\'');
             }
             copied = token.end;
         }

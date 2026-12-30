@@ -3,6 +3,7 @@
 
 #include "result_encoder.hpp"
 
+#include "otterbrix/translators/output/uuid_to_text.hpp"
 #include "utility/tracy_profiler.hpp"
 
 #include <components/vector/arrow/arrow_converter.hpp> // to_arrow_schema, to_arrow_array
@@ -86,6 +87,7 @@ namespace frontend::spark {
                 case ct::logical_type::TIMESTAMP:
                 case ct::logical_type::TIMESTAMP_TZ:
                 case ct::logical_type::INTERVAL:
+                case ct::logical_type::UUID:
                     return true;
                 case ct::logical_type::DECIMAL: {
                     // The appender reads a DECIMAL at the width its precision is stored in.
@@ -203,7 +205,13 @@ namespace frontend::spark {
         if (!imported_batch.ok()) {
             return arrow_error(imported_batch.status(), resource);
         }
-        auto batch = imported_batch.MoveValueUnsafe();
+        // Spark has no UUID type: the client's schema says string (type_converter.cpp).
+        auto spark_batch = tsl::uuid_to_text(resource, imported_batch.MoveValueUnsafe());
+        if (spark_batch.has_error()) {
+            return encode_result{core::error_on(resource, spark_batch.error())};
+        }
+        const auto batch = std::move(spark_batch.value());
+        schema_ptr = batch->schema();
 
         // MakeStreamWriter (not NewStreamWriter) writes the Schema message on
         // the first write and the EOS marker on Close(), yielding a complete

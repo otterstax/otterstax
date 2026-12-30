@@ -290,12 +290,11 @@ namespace {
             data.command_id = cmd;
             auto [needs_sched, future] = actor_zeta::send(actor.get(),
                                                           &bk::backend_actor_t::storage_fetch_next_batch,
-                                                          session,
+                                                          components::execution_context_t{.session = session, .txn = data},
                                                           k_table_oid,
                                                           cursor_id,
                                                           std::int64_t{-1},
-                                                          std::vector<std::size_t>{},
-                                                          data);
+                                                          std::vector<std::size_t>{});
             std::ignore = needs_sched;
             return std::move(future);
         }
@@ -303,7 +302,7 @@ namespace {
         void close(std::uint64_t cursor_id, components::session::session_id_t session = {}) {
             auto [needs_sched, future] = actor_zeta::send(actor.get(),
                                                           &bk::backend_actor_t::storage_close_cursor,
-                                                          session,
+                                                          components::execution_context_t{.session = session},
                                                           k_table_oid,
                                                           cursor_id);
             std::ignore = needs_sched;

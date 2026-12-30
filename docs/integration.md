@@ -94,6 +94,9 @@ driver and ORM dialect you would use for PostgreSQL.
   the casts it puts on parameters (`$1::INTEGER`) are a syntax error in many places; its psycopg2 dialect
   and Django's psycopg 3 backend work. **verified**.
   The board in raft-board's README lists every driver and ORM it runs.
+- Several statements in one string (`cursor.execute("INSERT …; SELECT …")`) run one after another, each
+  with its own result. A prepared (extended-protocol) statement takes one, as in PostgreSQL. On the MySQL wire the client asks for them
+  (`CLIENT_MULTI_STATEMENTS`, PyMySQL's `client_flag`).
 - The MySQL wire returns a generated id for a MySQL backend's table only (section 10).
 
 ## 5. The connection's database: the place
@@ -196,8 +199,13 @@ model to one of them; relations stay within one side, and an application joins a
 
 - Dates and timestamps come back as dates and timestamps, DECIMAL as decimal, a MySQL `TINYINT(1)` as
   boolean (any non-zero value true).
+- A PostgreSQL or ClickHouse UUID column is a UUID (`uuid` on the PostgreSQL wire, its text on the MySQL
+  wire); MySQL and MariaDB columns that hold one are text. The two do not compare: cast one side of a JOIN
+  (`CAST(p.id AS text) = m.id`). A literal and a parameter bound to a UUID column need no cast. **verified**.
 - `count(*)` is an unsigned 64-bit integer.
-- Every backend session runs in UTC; a pushed-down `now()` or `::date` is evaluated in UTC.
+- `now()`, `current_date` and a zoned literal are the client's: computed once and sent to the backend as a literal.
+  Backend sessions run in UTC, so a conversion of a column that reads the client's zone (`tz::date`) is sent only for
+  a client in UTC; in any other zone the rows are read and converted by OtterStax.
 - A pushed-down expression keeps its backend's semantics (division by zero: MySQL NULL, PostgreSQL an
   error, ClickHouse `inf`).
 - Integer JOIN keys of different widths match: a backend `INT` joins a `BIGINT` (an ORM's default
@@ -214,6 +222,7 @@ model to one of them; relations stay within one side, and an application joins a
 | Generated ids in OtterStax's own (`local`) tables | none |
 | First use of a new backend table inside a transaction | fails once; touch it in autocommit |
 | Writes to two backends in one transaction | refused |
+| Several statements in one string, in autocommit | not atomic: an error keeps what ran before it; use a transaction |
 | SQLAlchemy's psycopg 3 dialect | connects, most statements fail; use psycopg2 |
 | TLS | not supported |
 | `COPY … FROM STDIN` | not supported; use `INSERT` batches |

@@ -18,7 +18,7 @@ FROM (
     GROUP BY o.customer_id
     HAVING orders_cnt >= 3
 ) agg
-INNER JOIN pg.shop.customers c ON c.customer_id = agg.customer_id
+INNER JOIN pg.shop.customers c ON CAST(c.customer_id AS text) = agg.customer_id
 WHERE c.email NOT LIKE '%@test.%'
 ORDER BY agg.avg_check DESC
 LIMIT 20;

@@ -2,8 +2,10 @@
 // Copyright 2025-2026  OtterStax
 
 #include "sql_query_generator.hpp"
+#include "session_clock.hpp"
 #include "sql_function_generator.hpp"
 
+#include "types/uuid_text.hpp"
 #include "utility/tracy_profiler.hpp"
 
 #include <components/expressions/aggregate_expression.hpp>
@@ -74,7 +76,11 @@ namespace {
     constexpr std::string_view hidden_having_prefix = "__having_";
     constexpr std::string_view hidden_group_key_prefix = "__group_key_";
 
+    using sql_gen::detail::backend_has_client_zone;
+    using sql_gen::detail::crosses_time_zone;
+    using sql_gen::detail::session_constant;
     using sql_gen::detail::check_arity;
+    using sql_gen::detail::check_ordered_operand;
     using sql_gen::detail::check_pg_text_operand;
     using sql_gen::detail::gen_ctx_t;
     using sql_gen::detail::operand_type;
@@ -197,6 +203,8 @@ namespace {
                 return "float4";
             case logical_type::DOUBLE:
                 return "float8";
+            case logical_type::UUID:
+                return "uuid";
             case logical_type::BLOB:
             case logical_type::BIT:
             case logical_type::TEXT:
@@ -265,6 +273,8 @@ namespace {
                 return "Float32";
             case logical_type::DOUBLE:
                 return "Float64";
+            case logical_type::UUID:
+                return "UUID";
             case logical_type::BLOB:
             case logical_type::BIT:
             case logical_type::TEXT:
@@ -343,6 +353,19 @@ namespace {
 
     // ── literal values ────────────────────────────────────────────────────────
 
+    // A UUID is a typed literal on PostgreSQL and ClickHouse. MySQL has no type for one: its text. A
+    // ClickHouse VALUES row takes the text as well, which its format parses straight into the column.
+    void write_uuid_literal(std::stringstream& stream, components::types::uint128_t value, gen_ctx_t& ctx) {
+        const std::string text = otterstax::uuid_text(value);
+        if (ctx.backend == backend_type_t::PostgreSQL) {
+            stream << "UUID '" << text << "'";
+        } else if (ctx.backend == backend_type_t::ClickHouse && !ctx.values_rows) {
+            stream << "toUUID('" << text << "')";
+        } else {
+            stream << "'" << text << "'";
+        }
+    }
+
     // MySQL (default sql_mode) and ClickHouse read a backslash as an escape, so
     // there it must be doubled or the character after it is swallowed —
     // including a closing quote. PostgreSQL reads a backslash of '...' literally
@@ -379,6 +402,8 @@ namespace {
     // back to the identical float/double on the backend.
     // NaN and the infinities are PostgreSQL's quoted float literals and
     // ClickHouse's nan / inf; MySQL stores neither and has no literal for them.
+    // Always with an exponent: `2` is an integer to every backend (`i / 2` truncates on PostgreSQL)
+    // and `2.5` a DECIMAL on MySQL, whose division keeps four more fraction digits.
     template<class Float>
     void write_float_literal(std::stringstream& stream, Float value, gen_ctx_t& ctx) {
         if (!std::isfinite(value)) {
@@ -403,6 +428,9 @@ namespace {
                                           std::numeric_limits<Float>::max_digits10,
                                           static_cast<double>(value));
         stream.write(buf, written);
+        if (std::string_view(buf, static_cast<std::size_t>(written)).find('e') == std::string_view::npos) {
+            stream << "e0";
+        }
     }
 
     void write_cell(std::stringstream& stream,
@@ -700,6 +728,9 @@ namespace {
             case logical_type::TIMESTAMP_TZ:
                 write_temporal_literal(stream, leaf, index, ctx);
                 break;
+            case logical_type::UUID:
+                write_uuid_literal(stream, leaf.get_value<components::types::uint128_t>(index), ctx);
+                break;
             case logical_type::STRUCT:
                 switch (backend) {
                     case backend_type_t::PostgreSQL:
@@ -730,7 +761,7 @@ namespace {
                 }
                 break;
             default:
-                // UUID, INTERVAL, BLOB, MAP, ...: no literal is written for them. A block with such
+                // INTERVAL, BLOB, MAP, ...: no literal is written for them. A block with such
                 // a value is not taken: otterbrix runs it over the table's scan.
                 ctx.fail(core::error_code_t::unimplemented_yet,
                          "Encountered an unsupported value type during query generation");
@@ -1560,6 +1591,25 @@ namespace {
     }
 } // namespace
 
+namespace {
+    // A UUID, or a nested type with one at any depth.
+    bool holds_uuid(const complex_logical_type& type) {
+        switch (type.type()) {
+            case logical_type::UUID:
+                return true;
+            case logical_type::LIST:
+            case logical_type::ARRAY:
+                return holds_uuid(type.child_type());
+            case logical_type::STRUCT: {
+                const auto& fields = type.child_types();
+                return std::any_of(fields.begin(), fields.end(), holds_uuid);
+            }
+            default:
+                return false;
+        }
+    }
+} // namespace
+
 namespace sql_gen::detail {
     // TODO: Carry PostgreSQL column types into SQL generation before pushing down column operands.
     // The engine maps CHAR(n) and BYTEA to TEXT, but their values are translated differently on read.
@@ -1584,6 +1634,18 @@ namespace sql_gen::detail {
         ctx.fail(core::error_code_t::unimplemented_yet,
                  function,
                  " on PostgreSQL is pushed down only for text literals or bound text values");
+        return false;
+    }
+
+    bool check_ordered_operand(const param_storage& operand, gen_ctx_t& ctx) {
+        if (ctx.backend != backend_type_t::ClickHouse) {
+            return true;
+        }
+        const auto type = operand_type(operand, ctx);
+        if (!type || !holds_uuid(*type)) {
+            return true;
+        }
+        ctx.fail(core::error_code_t::unimplemented_yet, "ClickHouse orders UUID values differently from the engine");
         return false;
     }
 
@@ -1918,32 +1980,6 @@ namespace {
         return kind;
     }
 
-    // A numeric CAST of the validated tree that changes no value.
-    bool lossless_numeric_cast(const cast_expression_t& expr, gen_ctx_t& ctx) {
-        return ctx.options.validated && expr.kind() == components::casts::cast_kind::cast &&
-               numeric_type(expr.result_type().type()) &&
-               classify_numeric_cast(operand_type(expr.child(), ctx), expr.result_type()) == numeric_cast_t::lossless;
-    }
-
-    // One side of a comparison. The engine's validator puts a numeric cast wherever two numeric
-    // types meet (`amount > 5` over an INTEGER column and a BIGINT literal reads
-    // `CAST(amount AS BIGINT) > 5`), and a user's CAST is the same node (cast_kind::cast): the two
-    // cannot be told apart. A lossless cast changes no value and every dialect compares two numbers
-    // of different widths exactly, so as a comparison's operand it is written as its operand — the
-    // statement keeps the shape the client wrote and an index on the column stays usable. Anywhere
-    // else the cast is written (write_cast): `CAST(a AS BIGINT) * b` over two INTEGER columns is
-    // computed in BIGINT and must not overflow at INTEGER on PostgreSQL.
-    void write_compared_operand(std::stringstream& stream, const param_storage& operand, gen_ctx_t& ctx) {
-        if (is_expr(operand) && as_expr(operand) && as_expr(operand)->group() == expression_group::cast) {
-            const auto& cast = static_cast<const cast_expression_t&>(*as_expr(operand));
-            if (lossless_numeric_cast(cast, ctx)) {
-                write_compared_operand(stream, cast.child(), ctx);
-                return;
-            }
-        }
-        write_operand(stream, operand, ctx);
-    }
-
     // A bound DECIMAL under a CAST to FLOAT / DOUBLE on ClickHouse, as a bare literal: it is read there as
     // the nearest Float64, as the engine casts it, where a Decimal past 2^53 divided by its scale is not
     // the nearest one. False: the operand is no such value, nothing is written.
@@ -1962,6 +1998,84 @@ namespace {
         return true;
     }
 
+    // CAST(text AS uuid). A bound text is read by the engine's own parse and written as the UUID it
+    // is. Any other text is PostgreSQL's to read, by the same rules; ClickHouse's reading takes other
+    // spellings, so there (and on MySQL, which has no such type) the cast stays with the engine.
+    void write_uuid_cast(std::stringstream& stream, const cast_expression_t& expr, gen_ctx_t& ctx) {
+        const auto parameter = parameter_of(expr.child());
+        const auto* bound = parameter ? bound_value(*parameter, ctx) : nullptr;
+        if (bound != nullptr && !bound->is_null(0)) {
+            const auto cell = locate(*bound, 0);
+            const auto type = cell.leaf->type().type();
+            components::types::uint128_t value = 0;
+            if (type == logical_type::UUID) {
+                value = cell.leaf->get_value<components::types::uint128_t>(cell.index);
+            } else if ((type != logical_type::TEXT && type != logical_type::STRING_LITERAL) ||
+                       !components::types::parse_uuid(cell.leaf->get_value<std::string_view>(cell.index), &value)) {
+                ctx.fail(core::error_code_t::unimplemented_yet, "this value is no UUID: the engine refuses the cast");
+                return;
+            }
+            if (ctx.options.placeholders) {
+                stream << '?';
+            } else {
+                write_uuid_literal(stream, value, ctx);
+            }
+            return;
+        }
+        if (ctx.backend != backend_type_t::PostgreSQL) {
+            ctx.fail(core::error_code_t::unimplemented_yet, "a CAST to UUID is not supported by this backend");
+            return;
+        }
+        stream << "CAST(";
+        write_operand(stream, expr.child(), ctx);
+        stream << " AS uuid)";
+    }
+
+    bool depends_on_time_zone(const cast_expression_t& expr, gen_ctx_t& ctx) {
+        const auto target = expr.result_type().type();
+        const auto source = operand_type(expr.child(), ctx);
+        // Unknown: the target itself stands for a source without a zone.
+        return crosses_time_zone(source ? source->type() : logical_type::DATE, target);
+    }
+
+    // A cast among DATE, TIMESTAMP and TIMESTAMPTZ.
+    bool temporal_cast(const cast_expression_t& expr, gen_ctx_t& ctx) {
+        const auto temporal = [](logical_type type) {
+            return type == logical_type::DATE || type == logical_type::TIMESTAMP || type == logical_type::TIMESTAMP_TZ;
+        };
+        const auto source = operand_type(expr.child(), ctx);
+        return source && temporal(source->type()) && temporal(expr.result_type().type());
+    }
+
+    void write_temporal_cast(std::stringstream& stream, const cast_expression_t& expr, gen_ctx_t& ctx) {
+        const auto target = expr.result_type().type();
+        if (ctx.backend == backend_type_t::ClickHouse) {
+            // A DateTime of any zone is an instant there; Date32 holds the days a DateTime64 can.
+            const bool to_date = target == logical_type::DATE;
+            stream << (to_date ? "toDate32(" : "toDateTime64(");
+            write_operand(stream, expr.child(), ctx);
+            stream << (to_date ? ", 'UTC')" : ", 6, 'UTC')");
+            return;
+        }
+        const bool mysql = ctx.backend == backend_type_t::MySQL;
+        stream << "CAST(";
+        write_operand(stream, expr.child(), ctx);
+        stream << " AS "
+               << (target == logical_type::DATE        ? "date"
+                   : mysql                             ? "datetime(6)"
+                   : target == logical_type::TIMESTAMP ? "timestamp"
+                                                       : "timestamptz")
+               << ")";
+    }
+
+    // Whether the backend converts as the cast the validator inserted does, so that its operand is enough. A
+    // cast that reads the session's zone needs the client's to be the backend's, and ClickHouse told the zone:
+    // its Date compares with an instant in the server's.
+    bool converts_implicitly(const cast_expression_t& cast, gen_ctx_t& ctx) {
+        return !depends_on_time_zone(cast, ctx) || (ctx.backend != backend_type_t::ClickHouse &&
+                                                    temporal_cast(cast, ctx) && backend_has_client_zone(ctx));
+    }
+
     void write_cast(std::stringstream& stream, const cast_expression_t& expr, gen_ctx_t& ctx) {
         if (expr.kind() == components::casts::cast_kind::try_cast) {
             // TRY_CAST yields NULL instead of failing; PostgreSQL and MySQL have
@@ -1970,12 +2084,25 @@ namespace {
             return;
         }
         const auto& target = expr.result_type();
+        if (target.type() == logical_type::UUID) {
+            write_uuid_cast(stream, expr, ctx);
+            return;
+        }
+        // The text of an instant is UTC's in the engine too.
+        const bool to_text = target.type() == logical_type::TEXT || target.type() == logical_type::STRING_LITERAL;
+        if (!to_text && depends_on_time_zone(expr, ctx) && !backend_has_client_zone(ctx)) {
+            ctx.fail(core::error_code_t::unimplemented_yet,
+                     "this CAST reads the client's time zone, which the backend's session has not");
+            return;
+        }
+        if (temporal_cast(expr, ctx)) {
+            write_temporal_cast(stream, expr, ctx);
+            return;
+        }
         if (ctx.options.validated && numeric_type(target.type())) {
-            // A numeric cast of the validated tree — the validator's or the user's, the same node —
-            // is written in the dialect's syntax where its CAST does to the value what the engine's
-            // does, and refused otherwise (the federation then keeps the expression in the engine,
-            // over the storage's scan). It is never dropped here: only a comparison drops a
-            // lossless one (write_compared_operand).
+            // The client's numeric cast is written in the dialect's syntax where its CAST does to the
+            // value what the engine's does, and refused otherwise (the federation then keeps the
+            // expression in the engine, over the storage's scan).
             const auto source = operand_type(expr.child(), ctx);
             if (!source || numeric_type(source->type())) {
                 const auto spelling =
@@ -2237,6 +2364,11 @@ namespace {
         if (ctx.failed()) {
             return;
         }
+        if (const auto value = session_constant(expr, ctx)) {
+            // Written at the offer too: a value without a literal in the dialect refuses the statement there.
+            write_cell(stream, *value, 0, ctx);
+            return;
+        }
         switch (expr.group()) {
             case expression_group::scalar:
                 write_scalar(stream, static_cast<const scalar_expression_t&>(expr), ctx);
@@ -2248,8 +2380,16 @@ namespace {
                 write_function(stream, static_cast<const function_expression_t&>(expr), ctx);
                 return;
             case expression_group::cast:
-                write_cast(stream, static_cast<const cast_expression_t&>(expr), ctx);
+            {
+                const auto& cast = static_cast<const cast_expression_t&>(expr);
+                if (cast.is_inserted() && converts_implicitly(cast, ctx)) {
+                    // The validator's, not the client's: the backend converts by its own rules.
+                    write_operand(stream, cast.child(), ctx);
+                    return;
+                }
+                write_cast(stream, cast, ctx);
                 return;
+            }
             case expression_group::compare:
                 // A predicate used as a value: parenthesised, so its result never
                 // merges with the operator around it.
@@ -2415,9 +2555,13 @@ namespace {
                          expr.to_string());
                 return;
         }
-        write_compared_operand(stream, expr.left(), ctx);
+        if (expr.type() != compare_type::eq && expr.type() != compare_type::ne &&
+            (!check_ordered_operand(expr.left(), ctx) || !check_ordered_operand(expr.right(), ctx))) {
+            return;
+        }
+        write_operand(stream, expr.left(), ctx);
         stream << op;
-        write_compared_operand(stream, expr.right(), ctx);
+        write_operand(stream, expr.right(), ctx);
     }
 
     void write_predicate(std::stringstream& stream, const expression_i& expr, gen_ctx_t& ctx) {
@@ -2526,6 +2670,9 @@ namespace {
             return;
         }
         const auto& sort_key = as_key(sort->operand());
+        if (!check_ordered_operand(sort->operand(), ctx)) {
+            return;
+        }
         const bool desc = sort->order() == sort_order::desc;
         bool nulls_first = desc;
         switch (sort->null_order()) {
@@ -3734,12 +3881,11 @@ namespace {
     //    (out of range: CANNOT_CONVERT_TYPE), which the mutation's own _CAST then stores, under
     //    `if(isNull(v), NULL, …)`: accurateCast also checks the value computed under a NULL from the
     //    column's default 0 (`i + 3000000000` over a NULL row), where the engine keeps NULL. A
-    //    widening cast under it (`i + 1` over an Int32 column reads CAST(i AS Nullable(Int64)) + 1)
-    //    is Nullable (numeric_cast_target): a bare one refuses every NULL row. A DOUBLE into Float32 only for a bound value the engine
-    //    takes: ClickHouse's conversion has no range check (an overflow is ±inf, an underflow 0).
+    //    client's CAST under it is Nullable (numeric_cast_target): a bare one refuses every NULL row.
+    //    A DOUBLE into Float32 only for a bound value the engine takes: ClickHouse's conversion has no range check (an overflow is ±inf, an underflow 0).
     // A bound DOUBLE out of FLOAT's range is the engine's refusal. Anything else (a fraction into an
-    // integer — MySQL rounds a DECIMAL half away from zero, the engine to even —, a DECIMAL) is left
-    // to write_cast, which refuses it. True when the value was written (or refused) here.
+    // integer, a DECIMAL) is left to write_expr: the validator's cast is the backend's to do, a
+    // client's one write_cast writes or refuses. True when the value was written (or refused) here.
     bool write_assignment_cast(std::stringstream& stream,
                                const expression_i& value,
                                const sql_gen::remote_column_t* column,
@@ -4411,7 +4557,8 @@ namespace sql_gen {
         OTX_ZONE_N("sql_gen::generate_drop_table");
         gen_ctx_t ctx{backend, nullptr, resource};
         std::stringstream stream;
-        generate_drop_collection(stream, table, ctx);
+        stream << "DROP TABLE IF EXISTS ";
+        write_table_reference(stream, table, ctx);
         if (ctx.failed()) {
             return core::result_wrapper_t<std::string>{std::move(ctx.error)};
         }

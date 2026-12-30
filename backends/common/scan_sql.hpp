@@ -64,6 +64,8 @@ namespace otterstax::backends {
         std::uint64_t* next_block_id{nullptr};
         std::uint64_t* next_take_id{nullptr};
         table_lookup_fn lookup_table;
+        // The offered statement's (clock_of), set by offer_block.
+        components::graph_execution_context clock{};
     };
 
     [[nodiscard]] std::string container_of(const std::map<oid_t, registered_table_t>& tables,
@@ -92,7 +94,11 @@ namespace otterstax::backends {
              const components::vector::storage_parameters* parameters,
              bool placeholders,
              bool returning,
+             const components::graph_execution_context& clock,
              sql_gen::statement_needs_t* needs = nullptr);
+
+    // What the statement's messages say of the client's zone and of when its transaction and statement began.
+    [[nodiscard]] components::graph_execution_context clock_of(const services::disk::execution_context_t& ctx);
 
     [[nodiscard]] core::result_wrapper_t<std::pmr::vector<services::disk::block_take_t>>
     offer_block(const services::disk::execution_context_t& ctx,

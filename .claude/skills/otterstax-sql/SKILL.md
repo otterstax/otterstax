@@ -168,6 +168,7 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | `LIMIT` | `LIMIT <n>` (pushed down on a single-backend query) | ✅ |
 | `CASE` inside an aggregate | `SUM(CASE WHEN <pred> THEN <e> ELSE 0 END)` | ⚠️ engine path only |
 | Return a date/time column | selecting a `date` / `time` / `timestamp` / `datetime` column, local or remote | ✅ the engine's temporal types, sent as PostgreSQL's own |
+| UUID column | `WHERE id = '<uuid>'`, JOIN of two `uuid` columns | ✅ PostgreSQL `uuid` and ClickHouse `UUID` are the engine's UUID; against a text column (MySQL / MariaDB ids are text) cast one side: `CAST(p.id AS text) = m.id`, otherwise `42804` |
 | Return an `uhugeint` column | selecting a column of that type | ❌ refused `column '<col>' has type UHUGEINT (…), which the PostgreSQL wire cannot encode in text format`; leave the column out (Rule 2) |
 
 ### Types: ENUM / STRUCT / composite
@@ -258,8 +259,9 @@ Apply these to turn a `⚠️`/`❌` into a `✅`:
    statement, `CAST` included: the same cast leaves as
    `CAST("amount" AS int8)` and matches native PostgreSQL, ties included
    (`2.5 → 2` on both sides).
-6. **Send one statement per query.** Use separate `psql -c` arguments for
-   multiple statements.
+6. **Several statements in one query run one by one.** An error ends the text,
+   and what the statements before it did stays done: there is no implicit
+   transaction around them. Write `BEGIN; …; COMMIT` where all or nothing matters.
 
 ## Troubleshooting
 

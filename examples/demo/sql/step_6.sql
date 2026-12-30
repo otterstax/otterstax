@@ -11,12 +11,12 @@ FROM (
     FROM   mysql.bill.invoices
     WHERE  ts >= '2026-03-20'
 ) i
-INNER JOIN pg.shop.customers c ON c.customer_id = i.customer_id
+INNER JOIN pg.shop.customers c ON CAST(c.customer_id AS text) = i.customer_id
 LEFT  JOIN (
     SELECT user_id
     FROM   ch.ev.sessions
     WHERE  ts >= '2026-03-20'
-) s ON s.user_id = c.customer_id
+) s ON s.user_id = CAST(c.customer_id AS text)
 GROUP BY c.tier
 HAVING mrr > 1000
 ORDER BY mrr DESC;

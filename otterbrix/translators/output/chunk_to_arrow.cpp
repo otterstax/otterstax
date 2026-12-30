@@ -20,6 +20,7 @@
 
 #include <arrow/builder.h>
 #include <arrow/c/bridge.h>
+#include <arrow/extension/uuid.h>
 
 #include <exception>
 #include <string>
@@ -69,6 +70,8 @@ namespace {
                 return std::shared_ptr<arrow::DataType>{arrow::timestamp(arrow::TimeUnit::MICRO)};
             case types::logical_type::TIMESTAMP_TZ:
                 return std::shared_ptr<arrow::DataType>{arrow::timestamp(arrow::TimeUnit::MICRO, "UTC")};
+            case types::logical_type::UUID:
+                return arrow::extension::uuid();
             default:
                 break;
         }
@@ -121,10 +124,7 @@ namespace {
                 return std::shared_ptr<arrow::DataType>{arrow::list(std::move(element.value()))};
             }
             case types::physical_type::INT128:
-                // Only HUGEINT means "128-bit integer" at this width. UUID shares the physical
-                // type with a different meaning, so it falls through to the error below rather
-                // than being reinterpreted. (A DECIMAL of this width was decided above, by its
-                // logical type, and never reaches here.)
+                // HUGEINT: a DECIMAL of this width was decided above, by its logical type.
                 if (t.type() == types::logical_type::HUGEINT) {
                     return std::shared_ptr<arrow::DataType>{arrow::decimal128(hugeint_precision, 0)};
                 }
@@ -141,9 +141,9 @@ namespace {
     }
 
     // Columns otterbrix's exporter writes (one typed pass, its own malloc'd buffers): BOOLEAN, the
-    // integers, FLOAT, DOUBLE, temporal types, and STRING as large_utf8 when `large_strings`.
+    // integers, FLOAT, DOUBLE, temporal types, UUID (arrow.uuid), and STRING as large_utf8 when `large_strings`.
     // The builders keep utf8 STRING (FlightSQL advertises utf8), DECIMAL (sentinel / precision
-    // refusals), HUGEINT and UUID (the exporter throws on them) and NA (no appender).
+    // refusals), HUGEINT (the exporter's is a plain fixed-size binary) and NA (no appender).
     bool exported_natively(const types::complex_logical_type& t, bool large_strings) {
         switch (t.type()) {
             case types::logical_type::BOOLEAN:
@@ -162,6 +162,7 @@ namespace {
             case types::logical_type::TIME:
             case types::logical_type::TIMESTAMP:
             case types::logical_type::TIMESTAMP_TZ:
+            case types::logical_type::UUID:
                 return true;
             case types::logical_type::TEXT:
             case types::logical_type::STRING_LITERAL:

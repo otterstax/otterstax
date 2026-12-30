@@ -87,16 +87,22 @@ namespace tsl {
     // The csv / parquet stream form: each chunk through chunk_to_file_batch into the writer `open`
     // makes from the first batch's schema, one batch at a time, then Close() (the parquet footer).
     // `sink` stays open for the caller to commit or abort; an empty run is invalid_parameter.
+    // `to_batch` makes the batch of a chunk: chunk_to_file_batch, or a format's own form of it.
+    using file_batch_fn = core::result_wrapper_t<std::shared_ptr<arrow::RecordBatch>> (*)(
+        std::pmr::memory_resource*,
+        const components::vector::data_chunk_t&);
+
     template<typename Open>
     core::result_wrapper_t<bool> write_batches(std::pmr::memory_resource* res,
                                                std::string_view scope,
                                                const std::pmr::vector<components::vector::data_chunk_t>& chunks,
-                                               Open&& open) {
+                                               Open&& open,
+                                               file_batch_fn to_batch = &chunk_to_file_batch) {
         if (chunks.empty()) {
             return make_error(res, core::error_code_t::invalid_parameter,
                               std::string{scope} + ": no chunk to take the schema from");
         }
-        auto first = chunk_to_file_batch(res, chunks.front());
+        auto first = to_batch(res, chunks.front());
         if (first.has_error()) {
             return first.convert_error<bool>();
         }
@@ -114,7 +120,7 @@ namespace tsl {
             if (next == chunks.size()) {
                 break;
             }
-            auto converted = chunk_to_file_batch(res, chunks[next]);
+            auto converted = to_batch(res, chunks[next]);
             if (converted.has_error()) {
                 return converted.convert_error<bool>();
             }

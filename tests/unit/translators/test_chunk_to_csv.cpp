@@ -210,3 +210,29 @@ TEST_CASE("chunk_to_csv: an output path that cannot be opened is io_error") {
     REQUIRE(written.has_error());
     REQUIRE(written.error().type == core::error_code_t::io_error);
 }
+
+TEST_CASE("chunk_to_csv: a UUID is its text") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* res = &arena;
+    const std::string path = "/tmp/otterstax_test_chunk_to_csv_uuid.csv";
+    std::filesystem::remove(path);
+    const auto uuid = absl::MakeUint128(0x0123456789abcdefULL, 0xfedcba9876543210ULL);
+    std::pmr::vector<complex_logical_type> types{res};
+    types.emplace_back(logical_type::UUID, "id");
+    data_chunk_t chunk(res, types, 2);
+    chunk.set_cardinality(2);
+    chunk.set_value(0, 0, uuid);
+    chunk.data[0].set_null(1, true);
+    std::pmr::vector<data_chunk_t> chunks(res);
+    chunks.push_back(std::move(chunk));
+
+    auto written = tsl::chunk_to_csv(res, chunks, path);
+    INFO("write error: " << (written.has_error() ? written.error().what.c_str() : ""));
+    REQUIRE_FALSE(written.has_error());
+
+    const auto lines = read_lines(path);
+    REQUIRE(lines.size() == 3);
+    CHECK(lines[1] == "\"01234567-89ab-cdef-fedc-ba9876543210\"");
+    CHECK(lines[2].empty());
+    std::filesystem::remove(path);
+}

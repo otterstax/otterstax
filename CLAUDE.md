@@ -240,7 +240,7 @@ bytes: a bad-free in the core from the Spark gRPC client of `test_system`); abse
 `ABSL_HAVE_ADDRESS_SANITIZER` turns on swisstable / btree generations (`CommonFields` gains a
 generation pointer and crosses into the compiled library). `asan-deps.profile` therefore rebuilds
 with `-fsanitize=address` gRPC, abseil, protobuf and re2 (every package that compiles abseil's
-containers) and otterbrix (through its own `ENABLE_ASAN`: `libotterbrix` embeds and exports abseil +
+containers) and otterbrix (through its recipe's option, `otterbrix/*:sanitizer=address`: `libotterbrix` embeds and exports abseil +
 re2, and the executable binds its raw_hash_set calls to that copy). actor-zeta, clickhouse-cpp
 (abseil's `int128` only) and the rest stay prebuilt. The build tools come from the build context
 as in the TSAN image (`[tool_requires]` protoc / grpc_cpp_plugin, grpc `codegen=False`): an ASAN
@@ -259,7 +259,7 @@ cmake -S . -B build/asan-deps -DENABLE_ASAN=ON -DBUILD_TESTS=ON -DCMAKE_BUILD_TY
 ```
 
 The ASAN image sets `LSAN_OPTIONS=suppressions=/app/lsan.supp`. Its entries name the engine /
-actor-zeta frame of a known teardown leak: actor-zeta 2.0.1 leaves a child coroutine frame
+actor-zeta frame of a known teardown leak: actor-zeta 2.0.2 leaves a child coroutine frame
 suspended on a future when its producer never resumes it (audit finding 10 in the actor-zeta 2.0
 guideline), so a test whose engine shuts down with an operator still awaiting the dispatcher / an
 index query / storage reports that future's `shared_state` at exit — timing-dependent, on a
@@ -450,7 +450,8 @@ SELECT o.id, c.name FROM mysql.bill.orders o JOIN pg.shop.customers c ON o.custo
   `catalog::def_database`), its namespaces that database's schemas; otterbrix reads a first part that
   is a connection as that database (`lookup_database`), so nothing rewrites a name. A MySQL /
   ClickHouse connection sees every user database of its server.
-- A column is qualified by at most `uid.ns.t.col`; a table under an alias by its alias only.
+- A column is qualified as `uid.ns.t.col` (the engine also takes its own full name of the same table,
+  `uid.d.ns.t.col`, and refuses any other); a table under an alias by its alias only.
 - A quoted qualifier holding dots whose first segment is a connection or `local` is the name it spells
   (an ORM's one schema slot): `"pg.public"."items"` — and MySQL's `` `pg.public`.items `` — is
   `pg.public.items`; an alias `AS "pg.total"` and any other quoted name keep their dots
@@ -467,7 +468,7 @@ SELECT o.id, c.name FROM mysql.bill.orders o JOIN pg.shop.customers c ON o.custo
   `local` (`local.public`) or `local.ns` (`catalog::client_place`, `query_session_t::use`). At PostgreSQL
   startup an unknown connection alias gives `FATAL 3D000` and a missing namespace gives `FATAL 3F000`.
   MySQL returns `1049` in either case. The PostgreSQL StartupMessage sets the initial place.
-  A client can change it with `SET search_path = 'local.ns'` using an existing namespace.
+  A client can change it with `SET search_path = 'local.ns'` (or `"local.ns"`) using an existing namespace.
   The startup sets `ALTER SYSTEM SET search_path = ''` as the default. Short names fail while
   the session has no place.
 - Namespace DDL lands in `local`: `CREATE / DROP SCHEMA x` is `local.x` wherever the session stands;
@@ -626,27 +627,36 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   own refusal); ClickHouse refused.
 - otterbrix casts an UPDATE value to its column's type, and a literal is BIGINT / DECIMAL (DOUBLE with an exponent): `SET i = i + 1`
   (INTEGER), `SET f = 2.5` (FLOAT) narrow, range-checked. MySQL / ClickHouse have no such CAST, so the
-  backend's store does the check (otterbrix does not mark the assignment's cast): MySQL writes the value uncast, which only a
+  backend's store does the check: MySQL writes the value uncast, which only a
   session under `STRICT_TRANS_TABLES` / `STRICT_ALL_TABLES` refuses out of range (ER 1264) — a session
   without a strict `sql_mode` refuses such an UPDATE (`unimplemented_yet`); on a non-transactional
   (MyISAM) table under `STRICT_TRANS_TABLES` alone MySQL clamps after the first row, and a computed
   DOUBLE below FLOAT's smallest value is stored as 0 where the engine refuses it. ClickHouse:
   `if(isNull(x), NULL, accurateCast(x, 'Nullable(Int32)'))` for an integer (a NULL row stays NULL);
   a DOUBLE into Float32 only as a bound value
-  (`f = f + 1` is `unimplemented_yet`). A fraction into an integer column stays `unimplemented_yet`
-  on both (MySQL rounds a DECIMAL half away from zero, the engine to even).
+  (`f = f + 1` is `unimplemented_yet`). A fraction into an integer column is the
+  backend's to round and to range-check (`SET i = 2.5`: PostgreSQL and MySQL 3, ClickHouse 2, which also
+  wraps a value out of range; a MySQL session without a strict `sql_mode` clamps it).
+- A cast otterbrix's validator inserted (`cast_expression_t::is_inserted()`) is not sent: the backend
+  converts and overflows by its own rules (`i + 1` over an INTEGER at its maximum is PostgreSQL's
+  `integer out of range`, `n % 2` ClickHouse's own remainder, `coalesce(<bigint>, <double>)` and `power(<numeric>, 2)`
+  ClickHouse's refusal), and the statement fails with the backend's error rather than going back to the
+  engine. A cast between a type with a time zone and one without reads the client's zone ("Results and semantics").
+  A CAST the client wrote is sent.
 - An INSERT names only the columns the client wrote (`INSERT INTO t (id) …` is `INSERT … ("id") VALUES …`
   on the backend): an omitted column takes the backend's DEFAULT / serial / AUTO_INCREMENT. An INSERT … SELECT
   of one backend is not pushed down (its rows pass through the engine).
 - Remote DDL (`CREATE / DROP / ALTER TABLE uid.ns.t`) runs only in autocommit (otterbrix refuses it
   inside a block, `unimplemented_yet`): otterbrix's storage contract has no DDL inside a transaction. MySQL / ClickHouse DDL commits on the
   backend at once (an engine failure afterwards is compensated by a DROP); a DROP TABLE / COLUMN is
-  sent at COMMIT.
+  sent at COMMIT. A DROP TABLE is sent as `DROP TABLE IF EXISTS`: a table already gone from the backend only
+  leaves otterbrix's catalog.
 - `CREATE / DROP INDEX` on a remote table is refused by otterbrix (its storage contract has no index).
 - `CREATE EXTERNAL TABLE` into a connection's table is not atomic: CREATE and INSERT are two
   autocommit statements.
-- A backend's COMMIT that succeeded while otterbrix's own commit marker failed leaves the outcome in
-  doubt (no two-phase commit).
+- A backend commits its part in `storage_prepare` (no two-phase commit). If otterbrix's own commit marker
+  then fails, it aborts the prepared backend too: a MySQL / ClickHouse CREATE is dropped again, anything
+  else stays committed on the backend and the abort answers `transaction_finalized` (the engine logs it).
 - The count of a MySQL UPDATE is the rows it matched (read off the OK packet's info: Boost.MySQL sets
   no `CLIENT_FOUND_ROWS`); ClickHouse answers `written_rows` for an INSERT and 0 for a mutation.
 - An INSERT's generated id (the MySQL wire's `last_insert_id`, `cursor.lastrowid`) is a MySQL backend's
@@ -705,10 +715,24 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   DATE and DateTime / DateTime64 as TIMESTAMPTZ (Time stays text). Every agent session reads them in one form —
   MySQL `time_zone = '+00:00'`, PostgreSQL `DateStyle ISO`, `IntervalStyle postgres`, `TimeZone UTC`
   (`*_session_t::check_session`) — so instants are exact across backends; a value the engine's type has no room
-  for (a MySQL zero date, a TIME past a day, PostgreSQL `infinity`) refuses the read. A pushed-down expression that
-  depends on a zone (`ts::date`, `now()`) runs on the backend in UTC, not the client's TimeZone, until the agents
-  follow the session's zone (otterbrix's `time_zone_t` exposes no zone name yet). A remote column registered as
+  for (a MySQL zero date, a TIME past a day, PostgreSQL `infinity`) refuses the read. A constant that
+  reads the clock or the client's TimeZone (`now() - interval '7 days'`, `current_date`) is computed by the engine's own
+  kernels and sent as a literal (`sql_gen::detail::session_constant`), in an UPDATE / DELETE too. A conversion of a *column*
+  that reads the zone (`tz::date`, `ts > now()` over a column without one) is pushed down only for a client whose zone is
+  UTC, the backends' (`reads_as_utc`: otterbrix's `time_zone_t` exposes no zone name, so its offsets are sampled); in any
+  other zone a SELECT computes it in the engine over the rows and an UPDATE / DELETE is refused. `AT TIME ZONE '<IANA name>'`
+  of a column is pushed down to PostgreSQL. A remote column registered as
   TEXT by an earlier version is re-typed by the next startup's reconciliation.
+- A PostgreSQL `uuid` and a ClickHouse `UUID` column are the engine's UUID; MySQL has no such type and a MariaDB
+  `UUID` column is TEXT. otterbrix compares a UUID with a literal's text but with no text *column* or typed text
+  parameter (`42804`, `no type is common to every side of eq`), so a join of the two casts one side
+  (`CAST(pg_t.id AS text) = my_t.id`). A data directory of an earlier version holds these columns as TEXT until
+  the next startup's reconciliation re-types them.
+- ClickHouse orders UUIDs by their last eight bytes first, the engine and PostgreSQL by their bytes: `<`, `>`,
+  ORDER BY, `min` / `max` of a UUID run in the engine over a ClickHouse table's scan (so does `min` / `max` over
+  PostgreSQL, which has them from version 18 only); equality, IN and GROUP BY are pushed down. `CAST(text AS uuid)`
+  is pushed down to PostgreSQL only, a bound value to any backend. A remote `CREATE TABLE` with a `uuid` column is
+  refused on MySQL.
 - A MySQL / MariaDB `TINYINT(1)` (a display width of 1: `BOOLEAN`, `BOOL`, a Django BooleanField) is
   registered and read as BOOLEAN, any value but 0 true (Connector/J's `tinyInt1isBit`): a TINYINT(1) that
   stores other small integers reads them as `true`. Every other TINYINT is an integer.
@@ -727,8 +751,8 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   and an ARRAY sub-query in the SELECT list are `unimplemented_yet` (`ARRAY(SELECT ...) is supported only
   as a comparison operand`), a bare `ARRAY(SELECT …)` predicate is `sql_parse_error`
   (`unsupported subquery expression in this context`), `x IN ARRAY(SELECT …)` without parentheses is a
-  grammar error (tag rc-11:
-  `components/sql/transformer/impl/transfrom_common.cpp:680-686`, 1251-1259, `components/sql/parser/gram.y:14264`, 15309-15317).
+  grammar error (tag rc-12:
+  `components/sql/transformer/impl/transfrom_common.cpp:676-682`, 1270-1278, `components/sql/parser/gram.y:14293`, 15338-15346).
   No test pins the refusals.
 
 **Upgrading a data directory**
@@ -740,18 +764,21 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
 
 **Sessions and drivers**
 
-- MySQL `SET` of an unsupported engine setting is refused (`1149`), for example Connector/J's
-  `SQL_SELECT_LIMIT` or Rails' `sql_mode`. The PostgreSQL frontend answers `SHOW` for its client
+- MySQL `SET` of a setting the engine lacks is refused (`1149`). Of the ones drivers send, the engine takes only
+  the values that name what it does anyway: `sql_mode` with a strict mode, `SQL_SELECT_LIMIT = DEFAULT`,
+  `sql_auto_is_null = 0`. The frontend refuses the `sql_mode`s its lexer does not read by (`ANSI`,
+  `ANSI_QUOTES`, `NO_BACKSLASH_ESCAPES`), and `@@sql_mode` answers its constant after a SET. The PostgreSQL frontend answers `SHOW` for its client
   parameters, fixed protocol parameters and server facts, including `SHOW DateStyle` and
   `SHOW server_version`. It passes other `SHOW` requests to the engine, which
   answers `SHOW TimeZone`, `SHOW search_path` and `SHOW autocommit`.
   See `frontend/CLAUDE.md` for the supported settings.
 - `DISCARD ALL` is refused (outside a block by the engine; inside `25001`): otterbrix has no
-  DISCARD. A pooler's reset must arrive as separate queries — the wire takes one statement
-  per Query (`0A000` `multiple statements in one query are not supported`), so pgbouncer's
-  `server_reset_query = 'RESET ALL; DEALLOCATE ALL'` is refused whole. `RESET ALL` alone runs
-  on the engine; `DEALLOCATE ALL` alone fits a pooler that only needs its prepared statements
-  cleared.
+  DISCARD. A pooler's reset is `server_reset_query = 'RESET ALL; DEALLOCATE ALL'`.
+- Several statements in one text: the engine takes one at a time, so the frontends split the text and run
+  them in turn — a PostgreSQL `Query`, and a MySQL `COM_QUERY` of a client with `CLIENT_MULTI_STATEMENTS`.
+  An error ends the text. Unlike PostgreSQL's, the text is no implicit transaction: outside a block, what
+  the statements before the error did stays done (MySQL's own rule). A `Parse`, a `COM_STMT_PREPARE`,
+  Flight SQL and Spark take one statement (`multiple statements in one query are not supported`).
 - No `NoticeResponse` (an `application_name` cut to 63 bytes, a `SET LOCAL` outside a block warn
   nothing).
 - A client-parameter `SET` (`application_name`, …) run through Execute without BEGIN, followed by an
@@ -778,14 +805,15 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
 
 ## Critical Dependency Versions (`conanfile.py`)
 
-- otterbrix `1.0.0b2-rc-11#a5bb319ee12678d4467db4e765c60032` from `conan.otterbrix.com` (source: the
-  GitHub tag `1.0.0b2-rc-11`). The remote
+- otterbrix `1.0.0b2-rc-12#1c41e67cebc6139beb5f797dacc4e638` from `conan.otterbrix.com` (source: the
+  GitHub tag `1.0.0b2-rc-12`). The remote
   holds only a Linux x86_64 gcc 13 Release static binary; OtterStax links it shared (`otterbrix/*:shared=True`,
   `conanfile.py`), so `conan install … --build missing` builds it from the remote recipe against the abseil / re2 /
   boost overrides of `conanfile.py` (its own pins, abseil 20260107.1 / re2 20240702, cannot be taken: that
-  abseil breaks protobuf 5.27 / gRPC 1.69). One `libotterbrix.so`. The TSAN image passes `--build="otterbrix/*"
-  --build="actor-zeta/*"`, the ASAN image `--build="otterbrix/*"` (instrumentation).
-- actor-zeta `2.0.1#b72880c342fcff50f62cc8c16d460cd1` from `conan.otterbrix.com` (Linux x86_64 gcc 13
+  abseil breaks protobuf 5.27 / gRPC 1.69). One `libotterbrix.so`. The sanitizer profiles set
+  its option `sanitizer` (`address` / `thread`), part of its package id, so `--build missing` builds the
+  instrumented engine; actor-zeta has no such option and the TSAN image passes `--build="actor-zeta/*"`.
+- actor-zeta `2.0.2#c7fbda71ae61d4396976db7c372a4dfe` from `conan.otterbrix.com` (Linux x86_64 gcc 13
   binary; other configurations `--build missing`).
 - Arrow 24.0.0 (shared; s3, parquet, csv, json; snappy / brotli / zlib / lz4 / zstd)
 - Boost 1.88.0, gRPC 1.69.0 + asio-grpc 3.7.0 (`backend=boost`), libpq 15.4, clickhouse-cpp 2.6.1,

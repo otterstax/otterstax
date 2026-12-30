@@ -31,12 +31,15 @@ namespace {
     core::result_wrapper_t<file_reader_ptr> open_parquet(std::pmr::memory_resource* res,
                                                          const std::shared_ptr<arrow::io::RandomAccessFile>& input,
                                                          const parquet::ArrowReaderProperties& properties) {
+        // A column of parquet's UUID type is read as arrow.uuid, not as sixteen plain bytes.
+        auto with_uuids = properties;
+        with_uuids.set_arrow_extensions_enabled(true);
         parquet::arrow::FileReaderBuilder builder;
         if (auto opened = builder.Open(input); !opened.ok()) {
             return arrow_error(res, core::error_code_t::invalid_text_representation,
                                "parquet reader: cannot open parquet reader", opened);
         }
-        auto reader_result = builder.memory_pool(arrow_pool(res))->properties(properties)->Build();
+        auto reader_result = builder.memory_pool(arrow_pool(res))->properties(with_uuids)->Build();
         if (!reader_result.ok()) {
             return arrow_error(res, core::error_code_t::invalid_text_representation,
                                "parquet reader: cannot open parquet reader", reader_result.status());

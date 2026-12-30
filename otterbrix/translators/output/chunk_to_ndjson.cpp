@@ -7,6 +7,7 @@
 #include "writable_columns.hpp"
 #include "otterbrix/translators/error.hpp"
 
+#include "types/uuid_text.hpp"
 #include "utility/tracy_profiler.hpp"
 
 #include <components/vector/vector.hpp>
@@ -94,7 +95,7 @@ core::result_wrapper_t<bool> write_value(std::pmr::memory_resource* res,
     // A temporal value is written as otterbrix's own text for it (core::date::to_string: the
     // PostgreSQL forms, a TIMESTAMP_TZ in UTC with its "+00"), as a JSON string. Its physical
     // type is a bare count from the engine's 2000-01-01 epoch, which the switch below would
-    // write as a number no reader could take for a date.
+    // write as a number no reader could take for a date. A UUID is its text likewise.
     {
         namespace cd = core::date;
         using components::types::logical_type;
@@ -111,6 +112,9 @@ core::result_wrapper_t<bool> write_value(std::pmr::memory_resource* res,
                 break;
             case logical_type::TIMESTAMP_TZ:
                 text = cd::to_string(column.get_value<cd::timestamptz_t>(row));
+                break;
+            case logical_type::UUID:
+                text = otterstax::uuid_text(column.get_value<components::types::uint128_t>(row));
                 break;
             default:
                 break;

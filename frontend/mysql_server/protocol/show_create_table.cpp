@@ -77,6 +77,8 @@ namespace frontend::mysql {
                 return "datetime(6)";
             case LT::TIMESTAMP_TZ:
                 return "timestamp(6)";
+            case LT::UUID:
+                return "char(36)";
             case LT::ENUM: {
                 const auto* labels = static_cast<const components::types::enum_logical_type_extension*>(type.extension());
                 if (labels == nullptr || labels->entries().empty()) {

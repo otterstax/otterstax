@@ -15,10 +15,9 @@
 // Arrow schema of a column list. A column without an alias maps to an Arrow field
 // with an empty name: the schema carries exactly the information the column has,
 // and nothing is dereferenced. A column whose physical type has no Arrow mapping
-// (UINT128, BIT, UNKNOWN, and the other INT128 reading — UUID) is
-// unimplemented_yet naming the column; nothing here throws. HUGEINT is the one
-// INT128 reading that maps: Arrow has no 128-bit integer type, so it becomes
-// decimal128(38, 0), scale 0 keeping it an integer.
+// (UHUGEINT, BIT, UNKNOWN) is unimplemented_yet naming the column; nothing here
+// throws. A UUID is arrow.uuid. Arrow has no 128-bit integer type, so a HUGEINT
+// becomes decimal128(38, 0), scale 0 keeping it an integer.
 //
 // A DECIMAL is decided by its LOGICAL type, ahead of the physical switch, and
 // becomes decimal128(width, scale). Its physical type is only the width the

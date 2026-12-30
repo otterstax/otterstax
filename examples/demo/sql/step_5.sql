@@ -12,13 +12,13 @@ INNER JOIN (
     SELECT user_id, browsed_category, traffic_source, props
     FROM   ch.ev.sessions
     WHERE  ts >= '2026-04-12'
-) s ON s.user_id = c.customer_id
+) s ON s.user_id = CAST(c.customer_id AS text)
 INNER JOIN (
     SELECT customer_id, product_id
     FROM   mysql.bill.orders
     WHERE  ts >= '2026-04-12'
-) o ON o.customer_id = c.customer_id
-INNER JOIN pg.shop.products p ON p.product_id = o.product_id
+) o ON o.customer_id = CAST(c.customer_id AS text)
+INNER JOIN pg.shop.products p ON CAST(p.product_id AS text) = o.product_id
 WHERE  s.browsed_category = p.category
   AND  s.traffic_source   = 'campaign'
 ORDER BY s.browsed_category;

@@ -7,6 +7,7 @@
 #include "otterbrix/translators/input/decimal_text.hpp"
 
 #include <components/casts/kernels/string_cast.hpp>
+#include <components/types/uuid.hpp>
 #include <components/vector/vector_builders.hpp>
 #include <core/date/date_parse.hpp>
 
@@ -378,6 +379,16 @@ namespace frontend::postgres {
                 return parse_floating<double>(resource, text);
             case field_type::NUMERIC:
                 return parse_numeric_parameter(resource, engine_type, text);
+            case field_type::UUID: {
+                components::types::uint128_t value = 0;
+                if (!components::types::parse_uuid(text, &value)) {
+                    return bad_literal(resource, text);
+                }
+                return components::vector::make_scalar(
+                    resource,
+                    components::types::complex_logical_type{components::types::logical_type::UUID},
+                    value);
+            }
             case field_type::TEXT:
                 return components::vector::make_scalar(resource, std::string_view{text});
             default:

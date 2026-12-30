@@ -357,7 +357,7 @@ void require_scalar_types(const data_chunk_t& chunk) {
         {"d", logical_type::DATE},
         {"dt", logical_type::TIMESTAMP_TZ},
         {"dt64", logical_type::TIMESTAMP_TZ},
-        {"uuid", logical_type::TEXT},
+        {"uuid", logical_type::UUID},
         {"n_i32", logical_type::INTEGER},
         {"arr", logical_type::LIST},
     };
@@ -389,7 +389,8 @@ void require_scalar_values(const data_chunk_t& chunk, uint64_t row) {
             engine_instant("2024-01-02 03:04:05"));
     REQUIRE(chunk.data[14].get_value<core::date::timestamptz_t>(row).value.count() ==
             engine_instant("2024-01-02 03:04:05.123"));
-    REQUIRE(otterstax::test::cell(chunk, 15, row).value<std::string_view>() == "01234567-89ab-cdef-fedc-ba9876543210");
+    REQUIRE(chunk.data[15].get_value<components::types::uint128_t>(row) ==
+            absl::MakeUint128(0x0123456789abcdefULL, 0xfedcba9876543210ULL));
     REQUIRE(otterstax::test::cell(chunk, 16, row).value<int32_t>() == 5);
     REQUIRE(otterstax::test::cell(chunk, 17, row).child_count() == 2);
     REQUIRE(otterstax::test::cell(chunk, 17, row).child(0).value<int32_t>() == 1);

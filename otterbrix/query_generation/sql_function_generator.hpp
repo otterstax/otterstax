@@ -60,6 +60,8 @@ namespace sql_gen::detail {
         bool strict_store{false};
         bool values_rows{false};
         bool values_text_datetime{false};
+        // backend_has_client_zone, once asked.
+        std::optional<bool> client_is_utc{};
 
         bool failed() const noexcept { return error.contains_error(); }
         void fail(core::error_code_t code, std::string_view msg) {
@@ -114,6 +116,10 @@ namespace sql_gen::detail {
     bool check_pg_text_operand(const components::expressions::param_storage& operand,
                                std::string_view function,
                                gen_ctx_t& ctx);
+
+    // False, with the refusal, when the backend does not put the operand's values in the engine's order:
+    // ClickHouse compares a UUID by its last eight bytes first, the engine (and PostgreSQL) by its bytes.
+    bool check_ordered_operand(const components::expressions::param_storage& operand, gen_ctx_t& ctx);
 
     void write_function(std::stringstream& stream,
                         const components::expressions::function_expression_t& call,

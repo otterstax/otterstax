@@ -335,6 +335,13 @@ TEST_CASE("show_string: cells are spelled as Spark prints them") {
     CHECK(cell_of(ct::logical_type::TIMESTAMP, int64_t{758637296500000}, resource) ==
           one_cell_table("2024-01-15 12:34:56.5"));
 
+    CHECK(render(no_schema,
+                 one_cell(ct::complex_logical_type{ct::logical_type::UUID}, absl::MakeUint128(1, 2), resource),
+                 20,
+                 0,
+                 false,
+                 resource) == one_cell_table("00000000-0000-0001-0000-000000000002"));
+
     // Decimal.toPlainString: the scale's digits after the point, kept.
     auto decimal = ct::complex_logical_type::create_decimal(resource, 10, 2);
     REQUIRE_FALSE(decimal.has_error());
@@ -346,7 +353,7 @@ TEST_CASE("show_string: cells are spelled as Spark prints them") {
 
 TEST_CASE("show_string: a cell of a type show cannot render is unimplemented_yet") {
     std::pmr::synchronized_pool_resource pool;
-    auto chunks = one_cell(ct::complex_logical_type{ct::logical_type::UUID}, ct::int128_t{7}, &pool);
+    auto chunks = one_cell(ct::complex_logical_type{ct::logical_type::UHUGEINT}, ct::uint128_t{7}, &pool);
     auto rendered = frontend::spark::format_show_string(no_schema, chunks, 20, 20, false, &pool);
     REQUIRE(rendered.has_error());
     CHECK(rendered.error().type == core::error_code_t::unimplemented_yet);

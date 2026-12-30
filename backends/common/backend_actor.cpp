@@ -18,6 +18,9 @@ namespace otterstax::backends {
         constexpr auto k_safety_interval = std::chrono::seconds(1);
         constexpr auto k_failure_kept = std::chrono::seconds(60);
         constexpr std::uint64_t k_estimated_rows = 1000;
+        // UTC, which every backend session runs in whatever the client's zone is: a wall clock a backend
+        // answers for an instant (MySQL's DATETIME), or an instant for a wall clock (ClickHouse's DateTime64).
+        const core::date::time_zone_t backend_session_zone{};
 
         [[nodiscard]] const char* loop_name_for(backend_type_t kind) noexcept {
             switch (kind) {
@@ -201,13 +204,12 @@ namespace otterstax::backends {
     }
 
     backend_actor_t::unique_future<core::result_wrapper_t<services::disk::fetch_batch_t>>
-    backend_actor_t::storage_fetch_next_batch(session_id_t session,
+    backend_actor_t::storage_fetch_next_batch(execution_context_t ctx,
                              oid_t table_oid,
                              std::uint64_t cursor_id,
                              std::int64_t limit,
-                             std::vector<std::size_t> projected_cols,
-                             components::table::transaction_data txn) {
-        const auto statement = statement_of(txn);
+                             std::vector<std::size_t> projected_cols) {
+        const auto statement = statement_of(ctx.txn);
         {
             OTX_ZONE_N("backend_actor::storage_fetch_next_batch");
             if (cursor_id != 0) {
@@ -224,20 +226,20 @@ namespace otterstax::backends {
                 co_return failed;
             }
         }
-        auto page = co_await open_scan(session, table_oid, limit, std::move(projected_cols), std::move(txn));
+        auto page = co_await open_scan(ctx.session, table_oid, limit, std::move(projected_cols), ctx.txn);
         if (page.has_error()) {
             report_failure(statement, page.error());
         }
         co_return page;
     }
 
-    backend_actor_t::unique_future<void> backend_actor_t::storage_close_cursor(session_id_t, oid_t, std::uint64_t cursor_id) {
+    backend_actor_t::unique_future<void> backend_actor_t::storage_close_cursor(execution_context_t, oid_t, std::uint64_t cursor_id) {
         OTX_ZONE_N("backend_actor::storage_close_cursor");
         close_cursor(cursor_id);
         co_return;
     }
 
-    backend_actor_t::unique_future<core::result_wrapper_t<std::uint64_t>> backend_actor_t::storage_total_rows(session_id_t, oid_t) {
+    backend_actor_t::unique_future<core::result_wrapper_t<std::uint64_t>> backend_actor_t::storage_total_rows(execution_context_t, oid_t) {
         OTX_ZONE_N("backend_actor::storage_total_rows");
         co_return k_estimated_rows;
     }
@@ -384,7 +386,7 @@ namespace otterstax::backends {
                                           std::move(sql),
                                           {},
                                           types,
-                                          ctx.session_tz);
+                                          backend_session_zone);
                 if (rows.has_error()) {
                     co_return rows.error();
                 }
@@ -681,6 +683,7 @@ namespace otterstax::backends {
     backend_actor_t::unique_future<core::error_t> backend_actor_t::storage_prepare(execution_context_t ctx, std::pmr::set<oid_t>) {
         std::vector<step_t> steps;
         bool commits = false;
+        bool irrevocable = false;
         {
             OTX_ZONE_N("backend_actor::storage_prepare");
             auto found = transactions_.find(ctx.txn.transaction_id);
@@ -703,6 +706,7 @@ namespace otterstax::backends {
             }
             state.at_prepare.clear();
             commits = state.began;
+            irrevocable = !steps.empty() || commits;
             if (commits) {
                 steps.push_back(step_t{transaction_step_t::commit, {}, {}, true});
             }
@@ -726,8 +730,9 @@ namespace otterstax::backends {
                     state.pinned = false;
                 }
                 state.savepoints.clear();
-                state.on_abort.clear();
+                // on_abort stays: the engine may still abort what it prepared, and a CREATE can be undone.
                 state.prepared = true;
+                state.committed = irrevocable;
             }
         }
         co_return core::error_t::no_error();
@@ -764,6 +769,7 @@ namespace otterstax::backends {
                                                    components::table::revert_from_t from,
                                                    std::pmr::set<oid_t>) {
         std::vector<step_t> steps;
+        bool committed = false;
         {
             OTX_ZONE_N("backend_actor::abort_transaction");
             auto found = transactions_.find(ctx.txn.transaction_id);
@@ -779,6 +785,7 @@ namespace otterstax::backends {
                 co_return core::error_t::no_error();
             }
             if (whole) {
+                committed = state.committed;
                 end_tables(ctx.txn.transaction_id, false);
                 steps = rollback_steps(state);
                 transactions_.erase(found);
@@ -800,7 +807,13 @@ namespace otterstax::backends {
                 }
             }
         }
-        co_return co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps));
+        auto undone = co_await run_steps(ctx.txn.transaction_id, ctx.session, std::move(steps));
+        if (committed && !undone.contains_error()) {
+            co_return make_error(core::error_code_t::transaction_finalized,
+                                 "connection \"" + alias_.name +
+                                     "\" already committed its part of the transaction: the backend keeps it");
+        }
+        co_return undone;
     }
 
     backend_actor_t::unique_future<core::result_wrapper_t<std::pmr::vector<services::disk::block_take_t>>>
@@ -870,7 +883,8 @@ namespace otterstax::backends {
                                           [this](oid_t oid) { return table(oid); },
                                           &parameters,
                                           false,
-                                          node_returns_rows(*taken.node));
+                                          node_returns_rows(*taken.node),
+                                          clock_of(ctx));
                 if (generated.has_error()) {
                     refused = generated.error();
                     break;
@@ -997,6 +1011,7 @@ namespace otterstax::backends {
                                       &parameters,
                                       false,
                                       returning,
+                                      clock_of(ctx),
                                       &needs);
             if (generated.has_error()) {
                 co_return generated.error();
@@ -1032,7 +1047,7 @@ namespace otterstax::backends {
                                       std::move(sql),
                                       {},
                                       types,
-                                      ctx.session_tz);
+                                      backend_session_zone);
             if (rows.has_error()) {
                 co_return rows.error();
             }
@@ -1980,7 +1995,8 @@ namespace otterstax::backends {
                                       [this](oid_t oid) { return table(oid); },
                                       &parameters,
                                       false,
-                                      false);
+                                      false,
+                                      clock_of(ctx));
             if (generated.has_error()) {
                 co_return generated.error();
             }
@@ -2043,7 +2059,7 @@ namespace otterstax::backends {
                                                    std::move(sql),
                                                    std::move(declared),
                                                    std::move(types),
-                                                   ctx.session_tz);
+                                                   backend_session_zone);
         }
         auto rows = co_await read(transaction,
                                   ctx.session,
@@ -2051,7 +2067,7 @@ namespace otterstax::backends {
                                   std::move(sql),
                                   std::move(declared),
                                   types,
-                                  ctx.session_tz);
+                                  backend_session_zone);
         if (rows.has_error()) {
             co_return rows.error();
         }

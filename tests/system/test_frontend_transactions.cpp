@@ -2843,3 +2843,70 @@ TEST_CASE("wire cancel: KILL QUERY and CancelRequest answer a waiting statement 
         server.stop();
     }
 }
+
+TEST_CASE("wire statements: postgres several statements in one Query") {
+    otterstax::test::session_stack_owner owner(otterstax::test::unique_test_dir("otterstax_wire_multi_pg"));
+    frontend::postgres::postgres_server server(make_config<frontend::postgres::postgres_server>(owner.stack()));
+    server.start();
+    raw_client a(server.local_port());
+    raw_client b(server.local_port());
+    pg_startup(a);
+    pg_startup(b);
+    // The message types in order, a ParameterStatus aside.
+    const auto types = [](const pg_answer& answer) {
+        std::string out;
+        for (const auto& message : answer.messages) {
+            if (message.type != 'S') {
+                out += message.type;
+            }
+        }
+        return out;
+    };
+    REQUIRE(types(pg_query(a, "CREATE SCHEMA wm; CREATE TABLE wm.t (id bigint);")) == "CCZ");
+
+    SECTION("each is answered, one ReadyForQuery ends them") {
+        const auto answer = pg_query(a, "INSERT INTO wm.t (id) VALUES (1), (2); SELECT id FROM wm.t; ; SELECT 'a;b' AS x");
+        INFO(answer.error_text());
+        CHECK(types(answer) == "CTDDCTDCZ");
+        CHECK(answer.tag() == "INSERT 0 2");
+        CHECK(answer.status == 'I');
+        CHECK(pg_count(a, "wm.t", 'I') == 2); // the connection serves on
+    }
+    SECTION("the frontend's own statements among them") {
+        const auto answer = pg_query(a, "SET application_name = 'x'; SHOW application_name; DEALLOCATE ALL; SELECT 1");
+        INFO(answer.error_text());
+        CHECK(types(answer) == "CTDCCTDCZ");
+    }
+    SECTION("an error ends the text") {
+        const auto answer =
+            pg_query(a, "INSERT INTO wm.t (id) VALUES (1); SELECT * FROM wm.nowhere; INSERT INTO wm.t (id) VALUES (2)");
+        CHECK(types(answer) == "CEZ");
+        CHECK(answer.status == 'I');
+        CHECK(pg_count(b, "wm.t", 'I') == 1); // no implicit transaction around the text
+    }
+    SECTION("a text that does not parse fails at its own statement") {
+        CHECK(types(pg_query(a, "SELECT 1; SELEC 2; SELECT 3")) == "TDCEZ");
+        CHECK(types(pg_query(a, "SELECT 1; SELECT 'open; x")) == "TDCEZ");
+        CHECK(types(pg_query(a, "SELECT 1")) == "TDCZ");
+    }
+    SECTION("a block inside the text") {
+        CHECK(types(pg_query(a, "BEGIN; INSERT INTO wm.t (id) VALUES (1); COMMIT")) == "CCCZ");
+        CHECK(pg_count(b, "wm.t", 'I') == 1);
+        const auto open = pg_query(a, "BEGIN; INSERT INTO wm.t (id) VALUES (2)");
+        CHECK(open.status == 'T');
+        const auto failed = pg_query(a, "SELECT * FROM wm.nowhere; COMMIT");
+        CHECK(types(failed) == "EZ");
+        CHECK(failed.status == 'E');
+        pg_ok(a, "ROLLBACK", "ROLLBACK", 'I');
+        CHECK(pg_count(b, "wm.t", 'I') == 1);
+    }
+    SECTION("no statement is an empty query") {
+        CHECK(types(pg_query(a, " ; -- nothing")) == "IZ");
+    }
+    SECTION("Parse takes one") {
+        const auto answer = pg_extended(a, "SELECT 1; SELECT 2");
+        CHECK(answer.first('E') != nullptr);
+        CHECK(answer.first('1') == nullptr);
+    }
+    server.stop();
+}

@@ -64,23 +64,12 @@ protobuf/*:tools.build:exelinkflags=["-fsanitize=address"]
 re2/*:tools.build:cxxflags=["-fsanitize=address", "-g", "-fno-omit-frame-pointer"]
 re2/*:tools.build:sharedlinkflags=["-fsanitize=address"]
 re2/*:tools.build:exelinkflags=["-fsanitize=address"]
-# otterbrix through its own ENABLE_ASAN option (CMakeLists.txt): it adds
-# -fsanitize=address to CMAKE_CXX_FLAGS and drops -Werror, which a sanitizer
-# build would otherwise trip on (its own comment: "We do not use -Werror flag
-# with sanitizers"). The option links executables only; the shared library
-# itself needs the flag at link time as well.
-otterbrix/*:tools.cmake.cmaketoolchain:extra_variables={"ENABLE_ASAN": "ON"}
-otterbrix/*:tools.build:sharedlinkflags=["-fsanitize=address"]
-otterbrix/*:tools.build:exelinkflags=["-fsanitize=address"]
 # The flags are part of these packages' ids, so no remote binary (built without
-# ASAN) can ever stand in for them: `--build missing` builds them. (otterbrix's
-# id follows abseil's anyway — a static library embedded into a shared one is
-# full_mode — the conf keeps it explicit.)
+# ASAN) can ever stand in for them: `--build missing` builds them.
 grpc/*:tools.info.package_id:confs=["tools.build:cflags", "tools.build:cxxflags"]
 abseil/*:tools.info.package_id:confs=["tools.build:cxxflags"]
 protobuf/*:tools.info.package_id:confs=["tools.build:cflags", "tools.build:cxxflags"]
 re2/*:tools.info.package_id:confs=["tools.build:cxxflags"]
-otterbrix/*:tools.info.package_id:confs=["tools.cmake.cmaketoolchain:extra_variables"]
 
 # protoc and grpc_cpp_plugin run at build time, so they are tools of the build
 # context (the build profile, `-pr:b default`: no ASAN), not the instrumented
@@ -98,5 +87,9 @@ otterbrix/*:tools.info.package_id:confs=["tools.cmake.cmaketoolchain:extra_varia
 # grpc_cpp_plugin it has just built (ASAN) for the reflection / channelz stubs.
 # OtterStax links gRPC::grpc++ only, so the ASAN package is built without
 # codegen; gRPC::grpc_cpp_plugin resolves to the build context's plugin above.
+#
+# otterbrix has an option of its own, part of its package id: the engine's
+# ENABLE_ASAN build (no -Werror), and -fsanitize=address for its consumers.
 [options]
+otterbrix/*:sanitizer=address
 grpc/*:codegen=False

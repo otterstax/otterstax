@@ -650,8 +650,8 @@ namespace {
             {"DROP TABLE on a connection",
              "DROP TABLE pg.public.fresh;",
              {},
-             {{"pg", {R"(DROP TABLE "public"."fresh";)"}}}},
-            {"DROP TABLE on MySQL", "DROP TABLE my.shop.fresh;", {}, {{"my", {"DROP TABLE `shop`.`fresh`;"}}}},
+             {{"pg", {R"(DROP TABLE IF EXISTS "public"."fresh";)"}}}},
+            {"DROP TABLE on MySQL", "DROP TABLE my.shop.fresh;", {}, {{"my", {"DROP TABLE IF EXISTS `shop`.`fresh`;"}}}},
             {"CREATE DATABASE named as a connection is a schema of local", "CREATE DATABASE pg;", {}, {}},
         };
         return rules;
@@ -712,11 +712,9 @@ TEST_CASE("federated queries: HAVING with a scalar sub-query reads the sub-query
         INFO("connection " << d.alias);
         const auto avg = backend_sql(d, R"(SELECT AVG("amount") AS "avg" FROM {T};)");
         f.answer(d.alias, avg, {column("avg", logical_type::DOUBLE)}, {{20.0}});
-        const auto sum_type = d.quote == '"' ? "float8" : "DOUBLE";
         const auto grouped = backend_sql(d,
                                          "SELECT \"customer\" FROM {T} GROUP BY \"customer\" HAVING "
-                                         "CAST(SUM(\"amount\") AS " +
-                                             std::string{sum_type} + ") > 20;");
+                                         "SUM(\"amount\") > 20e0;");
         f.answer(d.alias, grouped, {text("customer")}, {{s("ann")}});
         CHECK(f.rows(query(d,
                            "SELECT {a}.{n}.orders.customer FROM {a}.{n}.orders GROUP BY {a}.{n}.orders.customer "

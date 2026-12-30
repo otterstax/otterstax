@@ -54,6 +54,10 @@ namespace frontend::mysql {
     // throws.
     [[nodiscard]] std::optional<std::vector<token_t>> tokenize(std::string_view sql);
 
+    // The statements of a COM_QUERY text, split at its `;` tokens, each without it; one that is blanks and comments
+    // alone is left out. Views into `sql`. A text tokenize does not take apart is one statement.
+    [[nodiscard]] std::vector<std::string_view> split_statements(std::string_view sql);
+
     // The one lower case of the MySQL frontend: ASCII letters folded, every
     // other byte (UTF-8 included) kept — how the lexer folds a word and the
     // protocol statements a name, a charset or a value they compare.

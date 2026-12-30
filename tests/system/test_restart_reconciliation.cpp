@@ -48,6 +48,7 @@ namespace {
     constexpr Oid kInt4Oid = 23;
     constexpr Oid kFloat8Oid = 701;
     constexpr Oid kVarcharOid = 1043;
+    constexpr Oid kUuidOid = 2950;
 
     // One column of a backend table: name, PostgreSQL type oid and the logical
     // type pg_to_struct / pg_to_chunk map it to.
@@ -281,6 +282,9 @@ namespace {
                 case components::types::logical_type::DOUBLE:
                     chunk.set_value(column, row, 1.5 * static_cast<double>(row + 1));
                     break;
+                case components::types::logical_type::UUID:
+                    chunk.set_value(column, row, components::types::uint128_t{row + 1});
+                    break;
                 default:
                     chunk.set_value(column, row, std::string_view{row == 0 ? "first" : "second"});
                     break;
@@ -472,6 +476,25 @@ TEST_CASE("restart reconciliation: a table whose backend schema changed is read 
     require_select_star(restarted.stack(), 9520, "orders", 3);
     require_select_star(restarted.stack(), 9521, "customers", 2);
     CHECK(take_writes().empty());
+}
+
+TEST_CASE("restart reconciliation: a column whose type changed is re-typed") {
+    data_dir_guard dir("/tmp/otterstax_restart_reconcile_retype");
+    const auto id_type = [](const server_run& run, session_hash_t id) {
+        auto payload = run_session_sql_payload(run.stack(), id, "SELECT * FROM shop.public.orders;");
+        INFO("SELECT: " << (payload.has_error() ? payload.error().what.c_str() : "ok"));
+        REQUIRE_FALSE(payload.has_error());
+        return payload.value().chunks.front().types().front().type();
+    };
+    using components::types::logical_type;
+    set_backend_tables({backend_table{"orders", {varchar("id")}}});
+    {
+        server_run first(dir.path);
+        CHECK(id_type(first, 9530) == logical_type::TEXT);
+    }
+    set_backend_tables({backend_table{"orders", {backend_column{"id", kUuidOid, logical_type::UUID}}}});
+    server_run restarted(dir.path);
+    CHECK(id_type(restarted, 9531) == logical_type::UUID);
 }
 
 TEST_CASE("restart reconciliation: a table the backend no longer has is gone after a restart") {

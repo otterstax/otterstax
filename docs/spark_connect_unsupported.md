@@ -166,9 +166,9 @@ Still refused (`unimplemented_yet`):
 - **`cast()` / `astype()`** — a cast to a `DataType` object is refused
   (`structured DataType cast is not supported`), a cast of anything but a column
   too (`Spark cast is only supported on column references`); a column cast to a
-  type name (`col.cast("int")`) is not generated for a backend (`a typed field
-  selection on a column reference is not generated`) and is untested on engine
-  tables.
+  type name (`col.cast("int")`) works in `select()`, `filter()` and `groupBy()`;
+  `orderBy()` takes a column only (`Spark sort key must be a column reference`),
+  so cast in a `select()` before it.
 - **Date and timestamp literals** in Column expressions
   (`F.lit(datetime.date(...))`) — bound as a plain day / microsecond count, not
   as a date or timestamp.
@@ -218,7 +218,7 @@ answer is one row of one STRING column, `show_string`.
   the footer); `show()` of a `spark.sql()` query runs the whole query and prints
   its first `n` rows.
 - A column of a type `show()` cannot render — LIST / ARRAY, STRUCT, MAP, BLOB,
-  UUID, INTERVAL, ENUM, … — fails the call (`INTERNAL`,
+  INTERVAL, ENUM, … — fails the call (`INTERNAL`,
   `df.show(): column '<name>' has a type show() cannot render (logical type <n>)`).
 
 ## Result types
@@ -227,6 +227,9 @@ Rows reach PySpark as Arrow batches.
 
 - Carried: BOOLEAN, TINYINT to BIGINT, FLOAT, DOUBLE, STRING, DECIMAL, DATE,
   TIMESTAMP (with or without time zone), and LIST / ARRAY / STRUCT of those.
+- UUID arrives as `string`, its 36-character text (Spark has no UUID type). It
+  compares with a string literal; to join it to a string column, cast it
+  (`F.col("id").cast("string")`).
 - Unsigned integers are re-tagged as the signed type of the same width (Spark
   has no unsigned types; `COUNT` is unsigned in the engine), so a value above
   the signed maximum reads back negative.
@@ -235,7 +238,7 @@ Rows reach PySpark as Arrow batches.
 - TIME and INTERVAL columns are not covered by the tests (the schema describes
   TIME as `string` and INTERVAL with no Spark type).
 - Refused: MAP, NA (an untyped NULL column, e.g. `SELECT NULL`), BLOB, HUGEINT,
-  UHUGEINT, UUID, ENUM (a PostgreSQL enum column, an engine enum type) and any
+  UHUGEINT, ENUM (a PostgreSQL enum column, an engine enum type) and any
   other type outside the list above, with `INTERNAL`
   `column '<name>' has a type the Spark Arrow batch cannot carry (logical type <n>)`.
 - `df.schema` reports every field as nullable. A column without a name is

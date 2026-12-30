@@ -29,6 +29,11 @@ namespace otterstax::catalog {
     // refuses the text, nothing after it is rewritten).
     [[nodiscard]] std::vector<sql_token_t> engine_tokens(std::string_view sql);
 
+    // The statements of a text that holds several, split at its `;` outside parentheses (a rule's actions), each
+    // without its `;`; one that is blanks and comments alone is left out. Views into `sql`. An unterminated literal,
+    // comment or identifier leaves the rest of the text in the last one, which the parser refuses.
+    [[nodiscard]] std::vector<std::string_view> split_statements(std::string_view sql);
+
     // A word token's text equals `word` (ASCII, any case: the engine folds an unquoted name).
     [[nodiscard]] bool word_is(std::string_view sql, const sql_token_t& token, std::string_view word);
 } // namespace otterstax::catalog

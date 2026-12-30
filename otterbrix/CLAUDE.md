@@ -55,7 +55,8 @@ The SQL OtterStax sends to a backend, in its dialect (`otterbrix/query_generatio
   default) require a `WHERE`, so a statement without a predicate gets `WHERE 1`
 
 **Literals.** A bound value is written as a literal of the dialect: numbers (a FLOAT / DOUBLE with
-`max_digits10` digits; NaN / ±infinity as PostgreSQL `'NaN'::float8` / ClickHouse `nan`, none on MySQL),
+`max_digits10` digits, always with an exponent — `2e0`: a bare `2` is an integer to every backend, `2.5` a
+DECIMAL on MySQL; NaN / ±infinity as PostgreSQL `'NaN'::float8` / ClickHouse `nan`, none on MySQL),
 a DECIMAL as its exact text (ClickHouse `toDecimal128('…', scale)`: a bare decimal literal is Float64
 there; a cast into DECIMAL of a bound integer or DECIMAL that the engine's cast leaves unchanged —
 `price > 50` over DECIMAL(10, 2), a DECIMAL whose digits the target holds — is the lossless
@@ -73,7 +74,10 @@ holds a backslash, the plain `'…'` otherwise —, which the server reads the s
 `standard_conforming_strings` on and off, ROW / ARRAY on PostgreSQL and ClickHouse, an ENUM as its label
 (a string literal: against a PostgreSQL ENUM column it takes the column's type, so it compares in the
 declaration order as the engine does; a MySQL ENUM / ClickHouse Enum column is text in the catalog,
-and the label the text the engine compares). Anything else (INTERVAL, UUID, BLOB, …) is
+and the label the text the engine compares). A UUID is `UUID '…'` on PostgreSQL,
+`toUUID('…')` on ClickHouse (its bare text in a VALUES row) and its text on MySQL; an order over UUIDs is
+refused on ClickHouse, which compares their last eight bytes first (`check_ordered_operand`). Anything else
+(INTERVAL, BLOB, …) is
 `unimplemented_yet`, so the connection actor does not take that block in its offer and the engine evaluates it:
 the offer's probe (`placeholders`) writes a bound value as `?` but writes it once more into nothing first,
 so it refuses exactly what the run with the value would (only a parameter of kind execution, unknown
@@ -112,7 +116,7 @@ Notable dialect points:
   negate), so it is written as `[NOT] LIKE` / `[NOT] ILIKE` (MySQL, which has no ILIKE, gets
   `LOWER(...) LIKE LOWER(...)` for the case-insensitive form); a mode without glob (a regular
   expression) is `unimplemented_yet`;
-- built-in SQL functions (`DEFAULT_FUNCTIONS`, otterbrix `rc-11`) are pushed down in
+- built-in SQL functions (`DEFAULT_FUNCTIONS`, otterbrix `rc-12`) are pushed down in
   `otterbrix/query_generation/sql_function_generator.cpp` through `function_spellings` and
   `dialect_specializations` (dispatched by `write_function`) where the backend dialect matches otterbrix semantics
   (NULL handling, half-away-from-zero decimal rounding, sample vs population variance, case-sensitive
@@ -121,7 +125,11 @@ Notable dialect points:
   `variance`/`stddev` → `VAR_SAMP`/`STDDEV_SAMP`, `trunc(x)` → `TRUNCATE(x, 0)`,
   `is_distinct_from` → `NOT (a <=> b)`; ClickHouse `md5` → `lower(hex(MD5(x)))`, `bit_length` →
   `(length(x) * 8)`, `array_prepend(e, a)` → `arrayPushFront(a, e)`, `boolean_test` → `IS NULL` /
-  `!= 0` predicates. Session/catalog functions, clock/timezone-dependent functions, SRFs, volatile
+  `!= 0` predicates. The clock and the zone are the client's:
+  `session_constant` (`otterbrix/query_generation/session_clock.cpp`) runs an expression of literals and stable
+  datetime functions through the engine (`generation_options_t::clock`, from the message's `execution_context_t`) and writes
+  its value; over a column, PostgreSQL gets `date_trunc` / `date_part` / `to_char` / `date_bin` of a TIMESTAMPTZ only for
+  a client in UTC, and `timezone(zone, x)` / `date_trunc(unit, x, zone)` for a zone written as an IANA name. Session/catalog functions, SRFs, volatile
   functions, PostgreSQL array-valued top-level projections (until `pg_to_chunk` decodes array OIDs as
   `LIST`; nested array arguments under scalar functions like `cardinality(ARRAY[...])` still push
   down), and dialect mismatches (such as `round(double)`, `initcap`, hyperbolic functions on
@@ -137,8 +145,12 @@ Notable dialect points:
 - `x = ANY(<list>)` / `x <> ALL(<list>)` is `x IN (…)` / `x NOT IN (…)` (an empty list FALSE / TRUE, a
   NULL list `IN (NULL)`);
 - `CAST` takes each dialect's own target-type spelling (MySQL `SIGNED` / `UNSIGNED` / `CHAR`, not a
-  column type), and `TRY_CAST` is `unimplemented_yet`. Over the validated tree a numeric CAST is never
-  dropped as such (a user's `CAST(a AS DOUBLE) / CAST(b AS DOUBLE)` must not become integer division):
+  column type), and `TRY_CAST` is `unimplemented_yet`. A cast the engine's validator inserted
+  (`cast_expression_t::is_inserted()`) is written as its operand — the backend converts by its own rules —
+  unless one side has a time zone and the other has none (`depends_on_time_zone`): it reads the session's zone, which on a
+  backend is UTC, so over a column any such cast to a temporal type is `unimplemented_yet` for a client in another zone; in UTC the
+  validator's is the bare operand on PostgreSQL and MySQL (an index still answers it) and is written on ClickHouse. Over the validated tree the client's own numeric CAST is always written
+  (`CAST(a AS DOUBLE) / CAST(b AS DOUBLE)` must not become integer division):
   it is classified as the engine runs it — lossless (an integer into one that holds its range or into a
   DECIMAL with enough integer digits, a DECIMAL into a wider one, FLOAT into DOUBLE), converting (into
   DOUBLE, an integer into FLOAT) or narrowing (range-checked, a fraction rounded ties to even) — and
@@ -150,12 +162,9 @@ Notable dialect points:
   `isNull` over it folds to 0; a target is always a scalar, never an Array / Tuple / Map). A narrowing cast there is `unimplemented_yet`
   (MySQL's CAST does not narrow and rounds ties away from zero, ClickHouse's wraps and truncates), and the
   expression stays in the engine (the offer's `placeholders` probe, which knows no parameter's type,
-  leaves a CAST of a parameter to the operator's generation with the values). A lossless cast that is a
-  comparison's operand is written as its
-  operand (`CAST(a AS BIGINT) = 5` → `a = 5`): that is the validator's cast between two widths, and
-  every dialect compares them exactly;
+  leaves a CAST of a parameter to the operator's generation with the values);
 - an UPDATE assignment's narrowing cast (`write_assignment_cast`): otterbrix wraps a SET value not of its
-  column's type in a `cast_kind::cast` to that type (unmarked, so the topmost cast
+  column's type in a `cast_kind::cast` to that type (the topmost cast
   of a SET value to the column's own type is taken as it — a user's CAST there is the same cast for a
   number). Where `numeric_cast_target` has no spelling, the store into the column range-checks:
   MySQL — an integer into a narrower integer, a DOUBLE into FLOAT — gets the value uncast and
@@ -167,7 +176,7 @@ Notable dialect points:
   before it, as the engine keeps it; `if` evaluates each branch only for its rows and is Nullable(T)), a
   DOUBLE into Float32 only a
   bound value (`CAST(v AS Float32)`; ClickHouse's conversion checks no range). A bound DOUBLE out of
-  FLOAT's range is `numeric_value_out_of_range`, a fraction into an integer stays refused;
+  FLOAT's range is `numeric_value_out_of_range`; a fraction into an integer is written as it is, the backend's to round;
 - unary minus over a negative literal is `(- -5)`: `--` opens a comment in every dialect;
 - `UPDATE ... FROM` / `DELETE ... USING` are generated when the plan's source child is a plain
   table of the same server and `target.from_name` names it (the connection actor fills it from the
@@ -189,7 +198,7 @@ Converts raw backend results or file bytes into Otterbrix `data_chunk_t`:
 | `mysql_to_struct` (same file) | `boost::mysql::results` | `result_wrapper_t<complex_logical_type>` (schema only). The STRUCT of the chunk's own types, so discovery and execute answer off ONE table: each arm of `to_local_translator` names both the engine type and the reader of its values. Every MySQL column type has an arm — DECIMAL(p, s) of at most 38 digits as the engine's DECIMAL(p, s) (p from the column definition's display length less the point and the sign, s its `decimals`; the digits read off the text the wire sends, a value past the precision `numeric_value_out_of_range`), a wider DECIMAL (MySQL takes 65) as its exact text, DATE, DATETIME, TIMESTAMP and TIME use the same engine types as `mysql_to_chunk` above, and JSON/ENUM/SET use the text MySQL prints, BINARY/VARBINARY/BLOB/GEOMETRY as their bytes, BIT as the UBIGINT the wire sends — except `column_type::unknown`, which is `unimplemented_yet` in both paths rather than a guess |
 | `pg_to_chunk` | `PGresult*` of a SELECT (a DML's count is the backend's write, never read through here) | `result_wrapper_t<data_chunk_t>` (`invalid_text_representation` on a value with no reading as its column's type, `numeric_value_out_of_range` past its range). NUMERIC(p, s) of at most 38 digits (its typmod, `PQfmod`) is the engine's DECIMAL(p, s), NaN its DECIMAL NaN; every other NUMERIC — wider, a scale outside 0..p (PostgreSQL 15), and the unconstrained NUMERIC, whose values each keep their own scale and up to 131072 digits (also what PostgreSQL answers for SUM(bigint) / AVG) — is its exact text: no DECIMAL(38, s) holds it without rounding or overflowing, and DOUBLE would round past 15 digits date / time / timetz / timestamp / timestamptz / interval are the engine's types, read off the ISO text the agent sessions answer in (DateStyle ISO, IntervalStyle postgres, TimeZone UTC); `infinity` refuses the read. An ENUM column reads with the agent's pg_enum map (`backend_agent_t::fetch_enums`, read again only after a discovery): a label the map lacks (`ALTER TYPE … ADD VALUE` since) is `invalid_text_representation` naming the enum, never NULL — the next startup's reconciliation registers it |
 | `otterbrix/translators/input/decimal_text.hpp` | — | `decimal_type(p, s, alias)` (inline: the engine's DECIMAL(p, s) when it can declare one: 1 ≤ p ≤ 38, 0 ≤ s ≤ p), shared by the dialect `chunk_converter` modules. A backend's decimal text is read with the engine's own parse, `components::casts::kernels::detail::parse_decimal(text, p, s, &out)` (`<components/casts/kernels/string_cast.hpp>`: the unscaled integer at scale s, a longer fraction rounded half away from zero, a value past p digits refused), with fallback casts handled via `backends/common/cast_fallback.cpp` |
-| `ch_to_chunk` | ClickHouse blocks of a SELECT + the declared types (`system.columns` type strings) by result position: the type of the table column each result column reads as it is (the agent passes the actor's `remote_type` of each column the statement reads: a pushed statement's columns come from several tables under names of the statement's own) | `result_wrapper_t<data_chunk_t>`. A column's type is its override's (`Nullable(T)`, `LowCardinality(T)`, `SimpleAggregateFunction(f, T)` → `T`; `Bool` → BOOLEAN; `Array(T)` → a LIST of `T` whose rows keep their own length; `Tuple` → STRUCT; Decimal(P, S) / Decimal32 / 64 / 128 of at most 38 digits → DECIMAL(P, S) holding the wire's unscaled integer, a result column of another width under a Decimal column's name keeping the wire's; Enum, IPv4/6, Int128/UInt128, Time, Map, … → STRING; Date / Date32 → DATE, DateTime / DateTime64 → TIMESTAMPTZ) when the wire column is a representation of it — the same type up to Nullable / LowCardinality / SimpleAggregateFunction, Tuple field names and `Bool` over the wire's UInt8 — and the wire type's otherwise: a result column that only reads like a table column (`AVG(x) AS x` is Float64, `toString(id) AS id` String, `count() AS x` UInt64, `x + 1 AS x` Int64) is not that column. `ch_to_struct(res, block, named_type_overrides)` gives discovery the same answer for its probe (the table's columns under their own names, the overrides keyed by name). Every value is read as that type, never handed to the engine under another (rc-3's `set_value` aborts on one): `Bool` from the wire's UInt8, and under STRING the text of any wire scalar that has one — Time / Time64 `[-]hh:mm:ss[.f]`, Int128 / UInt128 decimal, Enum the item's name, IPv4 / IPv6 via `inet_ntop`, UUID, numbers. A value with no reading as its column's type — Map, the geo types, Nothing, an Enum value outside its items, a DateTime64 outside the years 0000–9999 — is `datatype_mismatch` naming the column, not a placeholder; a NULL is NULL whatever its wire type |
+| `ch_to_chunk` | ClickHouse blocks of a SELECT + the declared types (`system.columns` type strings) by result position: the type of the table column each result column reads as it is (the agent passes the actor's `remote_type` of each column the statement reads: a pushed statement's columns come from several tables under names of the statement's own) | `result_wrapper_t<data_chunk_t>`. A column's type is its override's (`Nullable(T)`, `LowCardinality(T)`, `SimpleAggregateFunction(f, T)` → `T`; `Bool` → BOOLEAN; `UUID` → UUID; `Array(T)` → a LIST of `T` whose rows keep their own length; `Tuple` → STRUCT; Decimal(P, S) / Decimal32 / 64 / 128 of at most 38 digits → DECIMAL(P, S) holding the wire's unscaled integer, a result column of another width under a Decimal column's name keeping the wire's; Enum, IPv4/6, Int128/UInt128, Time, Map, … → STRING; Date / Date32 → DATE, DateTime / DateTime64 → TIMESTAMPTZ) when the wire column is a representation of it — the same type up to Nullable / LowCardinality / SimpleAggregateFunction, Tuple field names and `Bool` over the wire's UInt8 — and the wire type's otherwise: a result column that only reads like a table column (`AVG(x) AS x` is Float64, `toString(id) AS id` String, `count() AS x` UInt64, `x + 1 AS x` Int64) is not that column. `ch_to_struct(res, block, named_type_overrides)` gives discovery the same answer for its probe (the table's columns under their own names, the overrides keyed by name). Every value is read as that type, never handed to the engine under another (rc-3's `set_value` aborts on one): `Bool` from the wire's UInt8, and under STRING the text of any wire scalar that has one — Time / Time64 `[-]hh:mm:ss[.f]`, Int128 / UInt128 decimal, Enum the item's name, IPv4 / IPv6 via `inet_ntop`, numbers. A value with no reading as its column's type — Map, the geo types, Nothing, an Enum value outside its items, a DateTime64 outside the years 0000–9999 — is `datatype_mismatch` naming the column, not a placeholder; a NULL is NULL whatever its wire type |
 | `parquet_to_chunk` / `parquet_to_struct` | parquet file, buffer or stream | `result_wrapper_t<std::pmr::vector<data_chunk_t>>` (a run, as `arrow_to_chunk` cuts it) / `result_wrapper_t<complex_logical_type>` (via Arrow + snappy/brotli/zlib/lz4/zstd) |
 | `csv_to_chunk` | csv file, buffer or stream | `result_wrapper_t<std::pmr::vector<data_chunk_t>>` (a run) |
 | `ndjson_to_chunk` | ndjson file, buffer or stream | `result_wrapper_t<std::pmr::vector<data_chunk_t>>` (a run; TableReader; LSan note: Arrow's `BackgroundGenerator` worker thread races during teardown — suppressed in `tsan.supp`) |
@@ -263,10 +272,11 @@ deallocate sees freed memory (`tests/system/test_file_ingestion.cpp`).
 
 | File | Output |
 |------|--------|
-| `chunk_to_arrow` | `to_arrow_schema(res, types)` / `to_arrow_schema(res, struct_t)` → `result_wrapper_t<shared_ptr<arrow::Schema>>` (`unimplemented_yet` on a type without an Arrow mapping; DATE → date32, TIME → time64[us], TIMESTAMP → timestamp[us], TIMESTAMP_TZ → timestamp[us, UTC], as otterbrix's exporter writes them). `chunk_to_record_batch(res, chunk)` (frontends, FlightSQL) and `chunk_to_file_batch(res, chunk)` (the csv / parquet writers): BOOLEAN, the integers, FLOAT, DOUBLE and the temporal types are written by otterbrix's `to_arrow_array` (temporal values moved to Arrow's epoch — no builder ever writes them) and imported with `arrow::ImportRecordBatch`; `chunk_to_file_batch` writes STRING through it too, as `large_utf8`, while `chunk_to_record_batch` keeps STRING on a utf8 builder because that is what the advertised FlightSQL schema says. DECIMAL / HUGEINT (sentinel and precision refusals, `to_arrow_decimal`) and NA always stay on builders, which allocate on `arrow_pool(res)`; the exporter's buffers are otterbrix's own `malloc`'d memory, not `res` |
+| `chunk_to_arrow` | `to_arrow_schema(res, types)` / `to_arrow_schema(res, struct_t)` → `result_wrapper_t<shared_ptr<arrow::Schema>>` (`unimplemented_yet` on a type without an Arrow mapping; DATE → date32, TIME → time64[us], TIMESTAMP → timestamp[us], TIMESTAMP_TZ → timestamp[us, UTC], UUID → `arrow.uuid`, as otterbrix's exporter writes them). `chunk_to_record_batch(res, chunk)` (frontends, FlightSQL) and `chunk_to_file_batch(res, chunk)` (the csv / parquet writers): BOOLEAN, the integers, FLOAT, DOUBLE and the temporal types are written by otterbrix's `to_arrow_array` (temporal values moved to Arrow's epoch — no builder ever writes them) and imported with `arrow::ImportRecordBatch`; `chunk_to_file_batch` writes STRING through it too, as `large_utf8`, while `chunk_to_record_batch` keeps STRING on a utf8 builder because that is what the advertised FlightSQL schema says. DECIMAL / HUGEINT (sentinel and precision refusals, `to_arrow_decimal`) and NA always stay on builders, which allocate on `arrow_pool(res)`; the exporter's buffers are otterbrix's own `malloc`'d memory, not `res` |
 | `chunk_to_parquet` | `chunk_to_parquet(res, chunks, path)` → `result_wrapper_t<bool>` (snappy/brotli/zlib/lz4/zstd via Arrow) |
-| `chunk_to_csv` | `chunk_to_csv(res, chunks, path)` → `result_wrapper_t<bool>` |
-| `chunk_to_ndjson` | `chunk_to_ndjson(res, chunks, path)` → `result_wrapper_t<bool>`; DATE / TIME / TIMESTAMP / TIMESTAMP_TZ as otterbrix's own text (`core::date::to_string`, a JSON string) |
+| `chunk_to_csv` | `chunk_to_csv(res, chunks, path)` → `result_wrapper_t<bool>`; a UUID as its text |
+| `uuid_to_text` | `uuid_to_text(res, batch)` → `result_wrapper_t<shared_ptr<arrow::RecordBatch>>`: every `arrow.uuid` column, nested ones too, as utf8 (the csv writer, the Spark encoder) |
+| `chunk_to_ndjson` | `chunk_to_ndjson(res, chunks, path)` → `result_wrapper_t<bool>`; DATE / TIME / TIMESTAMP / TIMESTAMP_TZ as otterbrix's own text (`core::date::to_string`, a JSON string), UUID as its text |
 | `otterbrix/translators/output/writable_columns.hpp` | the column validation shared by the writers: only named, flat scalar columns (plus NA) can be written |
 
 The three file-format writers are the `COPY (...) TO 'path'` companion to the

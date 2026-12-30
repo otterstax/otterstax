@@ -14,11 +14,13 @@ set(OTTERBRIX_HEADERS
     translators/output/chunk_to_arrow.hpp
     translators/output/chunk_to_parquet.hpp
     translators/output/chunk_to_csv.hpp
+    translators/output/uuid_to_text.hpp
     translators/output/chunk_to_ndjson.hpp
     translators/output/writable_columns.hpp
     translators/output/file_sink.hpp
     operators/engine_requests.hpp
     parser/parser.hpp
+    query_generation/session_clock.hpp
     query_generation/sql_function_generator.hpp
     query_generation/sql_query_generator.hpp
 )
@@ -31,10 +33,12 @@ set(OTTERBRIX_SOURCES
     translators/output/chunk_to_arrow.cpp
     translators/output/chunk_to_parquet.cpp
     translators/output/chunk_to_csv.cpp
+    translators/output/uuid_to_text.cpp
     translators/output/chunk_to_ndjson.cpp
     translators/internal/doc_to_chunk.cpp
     operators/engine_requests.cpp
     parser/parser.cpp
+    query_generation/session_clock.cpp
     query_generation/sql_function_generator.cpp
     query_generation/sql_query_generator.cpp
 )

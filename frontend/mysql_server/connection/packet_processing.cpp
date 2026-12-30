@@ -10,6 +10,7 @@
 #include "utility/tracy_profiler.hpp"
 
 #include <components/casts/kernels/string_cast.hpp>
+#include <components/types/uuid.hpp>
 #include <components/vector/vector_builders.hpp>
 
 #include <optional>
@@ -82,6 +83,8 @@ namespace frontend::mysql {
                            "Client does not support authentication protocol requested by server");
                 co_return;
             }
+
+            multi_statements_ = (client_flags & CLIENT_MULTI_STATEMENTS) != 0;
 
             std::ignore = reader.read_uint32(); // all mysql clients ignore MAX_PACKET_SIZE, which is read here
 
@@ -289,6 +292,21 @@ namespace frontend::mysql {
                 // no-op
                 send_packet(build_ok(writer_, sequence_id_, 0, status_flags()));
                 break;
+            case COM_SET_OPTION: {
+                // Its two options: MYSQL_OPTION_MULTI_STATEMENTS_ON (0) and _OFF (1); answered by an EOF packet.
+                if (payload.size() < 3) {
+                    send_error(mysql_error::ER_MALFORMED_PACKET, "Malformed COM_SET_OPTION packet");
+                    break;
+                }
+                const int option = payload[1] | (payload[2] << 8);
+                if (option > 1) {
+                    send_error(mysql_error::ER_UNKNOWN_COM_ERROR, "Unknown option: " + std::to_string(option));
+                    break;
+                }
+                multi_statements_ = option == 0;
+                send_packet(build_eof(writer_, sequence_id_, 0, status_flags()));
+                break;
+            }
             default:
                 send_error(mysql_error::ER_UNKNOWN_COM_ERROR, "Unknown command: 0x" + std::to_string(cmd));
                 break;
@@ -307,7 +325,35 @@ namespace frontend::mysql {
             session_->transaction_status() != otterstax::session::query_session_t::transaction_status_t::idle) {
             flags |= static_cast<server_status_flags_t>(server_status::SERVER_STATUS_IN_TRANS);
         }
+        if (batch_ && batch_->more) {
+            flags |= static_cast<server_status_flags_t>(server_status::SERVER_MORE_RESULTS_EXISTS);
+        }
         return flags;
+    }
+
+    std::vector<std::vector<uint8_t>> mysql_connection::ok_packet(uint64_t rows, uint64_t generated_id) {
+        std::vector<std::vector<uint8_t>> packets;
+        packets.emplace_back(build_ok(writer_, sequence_id_++, rows, status_flags(), generated_id));
+        return packets;
+    }
+
+    void mysql_connection::answer_command(std::vector<std::vector<uint8_t>> packets, bool continue_reading) {
+        if (batch_) {
+            if (batch_->more) {
+                batch_->keep(std::move(packets));
+                return;
+            }
+            packets = batch_->finish(std::move(packets));
+        }
+        if (continue_reading) {
+            send_packet_merged(std::move(packets));
+            return;
+        }
+        std::vector<uint8_t> whole;
+        for (const auto& packet : packets) {
+            whole.insert(whole.end(), packet.begin(), packet.end());
+        }
+        send_packet(std::move(whole), false);
     }
 
     boost::asio::awaitable<bool> mysql_connection::serve_protocol_statement(std::string_view query) {
@@ -464,7 +510,7 @@ namespace frontend::mysql {
                 wait_timeout_ = std::chrono::seconds(*set.wait_timeout);
             }
         }
-        send_packet(build_ok(writer_, sequence_id_, 0, status_flags()));
+        answer_command(ok_packet());
     }
 
     std::chrono::milliseconds mysql_connection::idle_timeout() const {
@@ -724,11 +770,14 @@ namespace frontend::mysql {
                 send_error(mysql_error::ER_NO_SUCH_THREAD, "Unknown thread id: " + std::to_string(kill.connection_id));
                 return;
             }
-            send_packet(build_ok(writer_, sequence_id_, 0, status_flags()));
+            answer_command(ok_packet());
             return;
         }
         if (kill.connection_id == connection_id_) {
-            send_packet(build_ok(writer_, sequence_id_, 0, status_flags()), false);
+            if (batch_) {
+                batch_->stop();
+            }
+            answer_command(ok_packet(), false);
             finish();
             return;
         }
@@ -736,7 +785,7 @@ namespace frontend::mysql {
             send_error(mysql_error::ER_NO_SUCH_THREAD, "Unknown thread id: " + std::to_string(kill.connection_id));
             return;
         }
-        send_packet(build_ok(writer_, sequence_id_, 0, status_flags()));
+        answer_command(ok_packet());
     }
 
     boost::asio::awaitable<bool> mysql_connection::answer_use(std::string database, bool answer_ok) {
@@ -777,7 +826,7 @@ namespace frontend::mysql {
                        schema.error().what.c_str());
         }
         if (answer_ok) {
-            send_packet(build_ok(writer_, sequence_id_, 0, status_flags()));
+            answer_command(ok_packet());
         }
         co_return true;
     }
@@ -813,6 +862,21 @@ namespace frontend::mysql {
     }
 
     boost::asio::awaitable<void> mysql_connection::handle_query(std::string query) {
+        // Views into `query`, which lives in this frame to the end.
+        const auto statements = multi_statements_ ? split_statements(query) : std::vector<std::string_view>{};
+        if (statements.size() < 2) {
+            co_await run_query(std::move(query));
+            co_return;
+        }
+        batch_.emplace();
+        for (std::size_t i = 0; i < statements.size() && !batch_->stopped && session_ != nullptr; ++i) {
+            batch_->more = i + 1 < statements.size();
+            co_await run_query(std::string{statements[i]});
+        }
+        batch_.reset();
+    }
+
+    boost::asio::awaitable<void> mysql_connection::run_query(std::string query) {
         // Protocol statements first: their text is never written in the
         // engine's form (a SET / USE reaches the engine as its own SET, so SET
         // NAMES utf8mb4 COLLATE utf8mb4_0900_ai_ci is never refused for its
@@ -822,7 +886,7 @@ namespace frontend::mysql {
         }
         session_future fut;
         {
-            OTX_ZONE_N("mysql::handle_query");
+            OTX_ZONE_N("mysql::run_query");
             // A SELECT mixing system variables / session functions with what the engine evaluates.
             if (auto substituted = substitute_session_values(query, protocol_context())) {
                 if (auto* refusal = std::get_if<protocol_refusal_t>(&*substituted)) {
@@ -852,7 +916,7 @@ namespace frontend::mysql {
         }
         auto r = co_await otterstax::async_await_future<session_payload>(std::move(fut), resource_, otterstax::DEFAULT_TIMEOUT, &statement_cancel_);
         {
-            OTX_ZONE_N("mysql::handle_query::answer");
+            OTX_ZONE_N("mysql::run_query::answer");
             if (r.has_error()) {
                 if (!answer_await_failure(r)) {
                     send_statement_error(r.error().type, std::string{r.error().what.c_str()});
@@ -864,7 +928,7 @@ namespace frontend::mysql {
             session_payload sdata_result = std::move(r.value());
             // empty db & table in metadata (not critical, but may be improved)
             if (sdata_result.column_count() == 0) {
-                send_packet(build_ok(writer_, sequence_id_, sdata_result.reported_rows(), status_flags(), sdata_result.generated_id));
+                answer_command(ok_packet(sdata_result.reported_rows(), sdata_result.generated_id));
                 co_return;
             }
 
@@ -1262,6 +1326,22 @@ namespace frontend::mysql {
                 case field_type::MYSQL_TYPE_STRING:
                 case field_type::MYSQL_TYPE_BLOB: {
                     std::string s = reader.read_length_encoded_string();
+                    // MySQL has no UUID type: a client binds one as its text, which the engine compares
+                    // with no UUID. The described type says that a UUID is meant.
+                    if (reader.ok() && i < engine_types.size() &&
+                        engine_types[i].type() == types::logical_type::UUID) {
+                        types::uint128_t value = 0;
+                        if (!types::parse_uuid(s, &value)) {
+                            send_error(mysql_error::ER_SYNTAX_ERROR,
+                                       "parameter " + std::to_string(i + 1) + " is no UUID");
+                            return {};
+                        }
+                        param_values.push_back(
+                            components::vector::make_scalar(resource_,
+                                                            types::complex_logical_type{types::logical_type::UUID},
+                                                            value));
+                        break;
+                    }
                     param_values.push_back(components::vector::make_scalar(resource_, std::string_view{s}));
                     break;
                 }
@@ -1498,6 +1578,6 @@ namespace frontend::mysql {
     }
 
     void mysql_connection::send_resultset(mysql_resultset&& result) {
-        send_packet_merged(mysql_resultset::build_packets(std::move(result), sequence_id_, status_flags()));
+        answer_command(mysql_resultset::build_packets(std::move(result), sequence_id_, status_flags()));
     }
 } // namespace frontend::mysql

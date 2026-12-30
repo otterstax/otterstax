@@ -455,6 +455,141 @@ TEST_CASE("offer: UUID predicates and orders") {
     }
 }
 
+TEST_CASE("offer: the clock and the client's time zone") {
+    auto owned = std::make_unique<fed_stack_t>(
+        std::vector<connection_spec_t>{{"pg", backend_type_t::PostgreSQL, "shop", "public"},
+                                       {"my", backend_type_t::MySQL, "shop", ""},
+                                       {"ch", backend_type_t::ClickHouse, "shop", ""}});
+    auto& stack = *owned;
+    for (const std::string connection : {"pg", "my", "ch"}) {
+        std::vector<complex_logical_type> columns{column("n", logical_type::BIGINT),
+                                                  column("tz", logical_type::TIMESTAMP_TZ),
+                                                  column("d", logical_type::DATE)};
+        if (connection != "ch") {
+            columns.push_back(column("ts", logical_type::TIMESTAMP));
+        }
+        stack.backend(connection).add_table({"shop", connection == "pg" ? "public" : "", "t", columns, {}});
+    }
+    stack.open();
+    const auto sent = [&](const std::string& connection, const std::string& select, const std::string& tail) {
+        stack.backend(connection).clear();
+        stack.ok("SELECT " + select + " FROM " + connection + (connection == "pg" ? ".public" : ".shop") + ".t " + tail +
+                 ";");
+        const auto reads = starting_with(stack.backend(connection).log(), "scan ");
+        REQUIRE(reads.size() == 1);
+        return reads.front();
+    };
+    const auto has = [](const std::string& sql, const std::string& part) {
+        INFO(sql);
+        INFO(part);
+        CHECK(sql.find(part) != std::string::npos);
+    };
+    const auto unfiltered = [](const std::string& sql) {
+        INFO(sql);
+        CHECK(sql.find("WHERE") == std::string::npos);
+    };
+
+    SECTION("now() is the transaction's, one value for every statement and backend") {
+        stack.ok("SET TIME ZONE 'Europe/Berlin';");
+        stack.ok("BEGIN;");
+        const auto now = rows_of(stack.ok("SELECT CAST(now() AS text);")).at(0);
+        const auto wall = now.substr(0, now.size() - 3);
+        for (int statement = 0; statement < 2; ++statement) {
+            has(sent("pg", "n", "WHERE tz > now()"), "\"tz\" > TIMESTAMPTZ '" + now + "'");
+            has(sent("my", "n", "WHERE tz > now()"), "`tz` > TIMESTAMP '" + wall + "'");
+            has(sent("ch", "n", "WHERE tz > now()"), "`tz` > toDateTime64('" + wall + "', 6, 'UTC')");
+        }
+        stack.ok("ROLLBACK;");
+    }
+    SECTION("a day is the client's") {
+        for (const std::string zone : {"Pacific/Kiritimati", "Pacific/Pago_Pago"}) {
+            stack.ok("SET TIME ZONE '" + zone + "';");
+            stack.ok("BEGIN;");
+            const auto today = rows_of(stack.ok("SELECT CAST(current_date AS text);")).at(0);
+            const auto midnight = rows_of(stack.ok("SELECT CAST(date_trunc('day', now()) AS text);")).at(0);
+            has(sent("pg", "n", "WHERE d = current_date"), "\"d\" = DATE '" + today + "'");
+            has(sent("my", "n", "WHERE d = current_date"), "`d` = DATE '" + today + "'");
+            has(sent("ch", "n", "WHERE d = current_date"), "`d` = toDate('" + today + "')");
+            has(sent("pg", "n", "WHERE tz >= date_trunc('day', now())"), "\"tz\" >= TIMESTAMPTZ '" + midnight + "'");
+            stack.ok("ROLLBACK;");
+        }
+    }
+    SECTION("arithmetic over the clock is one literal") {
+        const auto sql = sent("my", "n", "WHERE tz > now() - interval '7 days'");
+        has(sql, "`tz` > TIMESTAMP '");
+        CHECK(sql.find("now") == std::string::npos);
+    }
+    SECTION("the running clock stays with the engine") {
+        unfiltered(sent("pg", "n", "WHERE tz > clock_timestamp()"));
+    }
+    SECTION("an UPDATE writes the client's clock") {
+        stack.ok("SET TIME ZONE 'Europe/Berlin';");
+        stack.ok("UPDATE pg.public.t SET tz = now(), d = current_date WHERE n = 1;");
+        const auto changes = stack.backend("pg").changes();
+        const auto update = std::ranges::find_if(changes, [](const auto& line) {
+            return line.find("UPDATE") != std::string::npos;
+        });
+        REQUIRE(update != changes.end());
+        has(*update, "\"tz\" = TIMESTAMPTZ '");
+        has(*update, "\"d\" = DATE '");
+    }
+    SECTION("a column's conversion is the backend's for a client in UTC") {
+        for (const std::string zone : {"UTC", "Etc/UTC", "+00:00"}) {
+            INFO(zone);
+            stack.ok("SET TIME ZONE '" + zone + "';");
+            has(sent("pg", "n", "WHERE CAST(tz AS date) = '2026-07-01'"), "CAST(\"tz\" AS date) = DATE '2026-07-01'");
+            has(sent("my", "n", "WHERE CAST(tz AS date) = '2026-07-01'"), "CAST(`tz` AS date) = DATE '2026-07-01'");
+            has(sent("ch", "n", "WHERE CAST(tz AS date) = '2026-07-01'"), "toDate32(`tz`, 'UTC') = toDate('2026-07-01')");
+            has(sent("pg", "n", "WHERE date_trunc('day', tz) = '2026-07-01'"), "DATE_TRUNC('day', \"tz\") = ");
+            has(sent("pg", "n", "WHERE date_part('hour', tz) = 3"), "DATE_PART('hour', \"tz\") = ");
+            // The bare column, which an index of the backend answers.
+            has(sent("pg", "n", "WHERE ts > now()"), "\"ts\" > TIMESTAMPTZ '");
+            has(sent("my", "n", "WHERE ts > now()"), "`ts` > TIMESTAMP '");
+            has(sent("ch", "n", "WHERE d < now()"), "toDateTime64(`d`, 6, 'UTC') < ");
+        }
+    }
+    SECTION("and the engine's for any other") {
+        for (const std::string zone : {"Europe/Berlin", "Europe/London", "Africa/Abidjan", "+03:00"}) {
+            INFO(zone);
+            stack.ok("SET TIME ZONE '" + zone + "';");
+            for (const std::string connection : {"pg", "my", "ch"}) {
+                unfiltered(sent(connection, "n", "WHERE CAST(tz AS date) = '2026-07-01'"));
+                unfiltered(sent(connection, "n", "WHERE d < now()"));
+            }
+            unfiltered(sent("pg", "n", "WHERE date_trunc('day', tz) = '2026-07-01'"));
+            unfiltered(sent("pg", "n", "WHERE date_part('hour', tz) = 3"));
+            unfiltered(sent("my", "n", "WHERE ts > now()"));
+            // No zone is read.
+            has(sent("my", "n", "WHERE CAST(ts AS date) = '2026-07-01'"), "CAST(`ts` AS date) = DATE '2026-07-01'");
+        }
+    }
+    SECTION("a zone the statement names is PostgreSQL's when it is an IANA name") {
+        stack.ok("SET TIME ZONE 'America/New_York';");
+        has(sent("pg", "n", "WHERE tz AT TIME ZONE 'Europe/Berlin' > '2026-07-01'"), "TIMEZONE('Europe/Berlin', \"tz\") > ");
+        has(sent("pg", "n", "WHERE date_trunc('day', tz, 'Europe/Berlin') = '2026-07-01'"),
+            "DATE_TRUNC('day', \"tz\", 'Europe/Berlin') = ");
+        unfiltered(sent("pg", "n", "WHERE tz AT TIME ZONE '+03:00' > '2026-07-01'"));
+        unfiltered(sent("my", "n", "WHERE tz AT TIME ZONE 'Europe/Berlin' > '2026-07-01'"));
+    }
+    SECTION("a wall clock a backend answers for an instant is UTC's") {
+        stack.ok("SET TIME ZONE 'Europe/Berlin';");
+        stack.backend("my").on_scan(
+            [](const std::string&, std::pmr::memory_resource* resource) -> std::optional<components::vector::data_chunk_t> {
+                std::pmr::vector<complex_logical_type> types{resource};
+                types.push_back(column("coalesce", logical_type::TIMESTAMP));
+                components::vector::data_chunk_t out(resource, types, 1);
+                out.data[0].set_value(0, core::date::timestamp_t{core::date::microseconds{0}});
+                out.set_cardinality(1);
+                return out;
+            });
+        const auto cursor = stack.ok("SELECT coalesce(tz, now()) FROM my.shop.t;");
+        REQUIRE(cursor->size() == 1);
+        const auto& answered = cursor->chunks().front().data[0];
+        REQUIRE(answered.type().type() == logical_type::TIMESTAMP_TZ);
+        CHECK(answered.get_value<core::date::timestamptz_t>(0).value.count() == 0);
+    }
+}
+
 // A ClickHouse mutation that failed on a part stays in system.mutations, retried forever, and every
 // later mutation of the table fails with its error: the agent kills the mutation ClickHouse names in
 // the table the statement wrote (its backend spelling), the client gets the mutation's own error, and

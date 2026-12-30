@@ -60,6 +60,8 @@ namespace sql_gen::detail {
         bool strict_store{false};
         bool values_rows{false};
         bool values_text_datetime{false};
+        // backend_has_client_zone, once asked.
+        std::optional<bool> client_is_utc{};
 
         bool failed() const noexcept { return error.contains_error(); }
         void fail(core::error_code_t code, std::string_view msg) {

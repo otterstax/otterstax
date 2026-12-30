@@ -3,8 +3,12 @@
 
 #include "sql_function_generator.hpp"
 
+#include "session_clock.hpp"
+
 #include <components/compute/function.hpp>
+#include <components/expressions/cast_expression.hpp>
 #include <components/expressions/compare_expression.hpp>
+#include <components/expressions/scalar_expression.hpp>
 #include <components/vector/operations/apply_quantified.hpp>
 #include <components/vector/vector.hpp>
 
@@ -823,23 +827,79 @@ namespace {
             return;
         }
         const size_t value_index = name == "to_char" ? 0 : 1;
-        const auto value_type = operand_type(args[value_index], ctx);
-        if (!value_type || value_type->type() == logical_type::TIMESTAMP_TZ) {
+        const auto reads_client_zone = [&ctx](const auto& type) {
+            return !type || (type->type() == logical_type::TIMESTAMP_TZ && !backend_has_client_zone(ctx));
+        };
+        if (reads_client_zone(operand_type(args[value_index], ctx))) {
             ctx.fail(core::error_code_t::unimplemented_yet,
-                     name + " on PostgreSQL requires a known non-timestamptz operand");
+                     name + " on PostgreSQL requires a known operand that does not read the client's time zone");
             return;
         }
         if (name == "date_bin") {
-            const auto origin_type = operand_type(args[2], ctx);
-            if (!origin_type || origin_type->type() == logical_type::TIMESTAMP_TZ) {
+            if (reads_client_zone(operand_type(args[2], ctx))) {
                 ctx.fail(core::error_code_t::unimplemented_yet,
-                         "date_bin on PostgreSQL requires a known non-timestamptz origin");
+                         "date_bin on PostgreSQL requires a known origin that does not read the client's time zone");
                 return;
             }
         }
         const std::string_view pg_name =
             name == "date_part" ? "DATE_PART" : (name == "to_char" ? "TO_CHAR" : "DATE_BIN");
         write_call(stream, pg_name, args, false, false, ctx);
+    }
+
+    // An IANA name (Europe/Berlin, UTC) means one zone everywhere; an offset ('+03:00') or an abbreviation
+    // does not: PostgreSQL reads '+03:00' west of UTC.
+    bool names_iana_zone(const param_storage& operand, gen_ctx_t& ctx) {
+        const param_storage* zone = &operand;
+        while (is_expr(*zone) && as_expr(*zone)) {
+            const auto& nested = *as_expr(*zone);
+            if (nested.group() == expression_group::cast) {
+                zone = &static_cast<const cast_expression_t&>(nested).child();
+                continue;
+            }
+            if (nested.group() != expression_group::scalar) {
+                return false;
+            }
+            const auto& scalar = static_cast<const scalar_expression_t&>(nested);
+            if (scalar.type() != scalar_type::constant || scalar.params().size() != 1) {
+                return false;
+            }
+            zone = &scalar.params().front();
+        }
+        if (!is_parameter(*zone) || ctx.parameters == nullptr) {
+            return false;
+        }
+        const auto id = as_parameter(*zone);
+        if (!ctx.parameters->is_valid(id) ||
+            ctx.parameters->kind(id) == components::vector::parameter_kind::execution || ctx.parameters->is_null(id)) {
+            return false;
+        }
+        const auto& value = ctx.parameters->at(id);
+        if (value.type().type() != logical_type::TEXT && value.type().type() != logical_type::STRING_LITERAL) {
+            return false;
+        }
+        const auto name = value.get_value<std::string_view>(0);
+        return name == "UTC" || name.find('/') != std::string_view::npos;
+    }
+
+    // timezone(zone, value), what AT TIME ZONE is, and date_trunc(unit, value [, zone]).
+    void write_pg_zoned_temporal(std::stringstream& stream, const function_expression_t& call, gen_ctx_t& ctx) {
+        const std::string& name = call.name();
+        const auto& args = call.args();
+        const bool truncates = name == "date_trunc";
+        const auto type = args.size() < 2 ? std::nullopt : operand_type(args[1], ctx);
+        const bool timestamp = type && type->type() == logical_type::TIMESTAMP;
+        const bool instant = type && type->type() == logical_type::TIMESTAMP_TZ;
+        const bool pushed = ctx.backend == backend_type_t::PostgreSQL && (timestamp || instant) &&
+                            (truncates && args.size() == 2
+                                 ? timestamp || backend_has_client_zone(ctx)
+                                 : args.size() == (truncates ? 3U : 2U) &&
+                                       names_iana_zone(args[truncates ? 2 : 0], ctx));
+        if (!pushed) {
+            ctx.fail(core::error_code_t::unimplemented_yet, name + " of this value reads a zone the backend has not");
+            return;
+        }
+        write_call(stream, truncates ? "DATE_TRUNC" : "TIMEZONE", args, false, false, ctx);
     }
 
     void write_overlaps(std::stringstream& stream, const function_expression_t& call, gen_ctx_t& ctx) {
@@ -963,6 +1023,8 @@ namespace {
                                                  {"date_part", &write_pg_non_tz_temporal},
                                                  {"to_char", &write_pg_non_tz_temporal},
                                                  {"date_bin", &write_pg_non_tz_temporal},
+                                                 {"date_trunc", &write_pg_zoned_temporal},
+                                                 {"timezone", &write_pg_zoned_temporal},
                                                  {"overlaps", &write_overlaps},
                                                  // Formatting
                                                  {components::compute::pg_size_pretty_name, &write_size_pretty},

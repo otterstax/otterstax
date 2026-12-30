@@ -200,7 +200,8 @@ namespace otterstax::backends {
                                     state.lookup_table,
                                     &parameters,
                                     true,
-                                    !returning.empty());
+                                    !returning.empty(),
+                                    state.clock);
             if (preview.has_error()) {
                 return refuse_block(state,
                                     block_id,
@@ -249,7 +250,8 @@ namespace otterstax::backends {
                                 state.lookup_table,
                                 &parameters,
                                 false,
-                                false);
+                                false,
+                                state.clock);
             if (sql.has_error()) {
                 return sql.error();
             }
@@ -293,7 +295,8 @@ namespace otterstax::backends {
                              state.lookup_table,
                              &parameters,
                              true,
-                             false)
+                             false,
+                             state.clock)
                         .has_error()) {
                     residual.push_back(static_cast<std::uint32_t>(c));
                 }
@@ -317,7 +320,8 @@ namespace otterstax::backends {
                                     state.lookup_table,
                                     &parameters,
                                     true,
-                                    false);
+                                    false,
+                                    state.clock);
             if (preview.has_error()) {
                 return false;
             }
@@ -393,6 +397,10 @@ namespace otterstax::backends {
         return sql_gen::generate_table_read(kind, target, positions, {}, nullptr, limit, resource);
     }
 
+    components::graph_execution_context clock_of(const services::disk::execution_context_t& ctx) {
+        return {ctx.session_tz, ctx.transaction_time, ctx.statement_time};
+    }
+
     core::result_wrapper_t<std::string> take_sql(std::pmr::memory_resource* resource,
                                                  backend_type_t kind,
                                                  const take_t& take,
@@ -401,11 +409,13 @@ namespace otterstax::backends {
                                                  const components::vector::storage_parameters* parameters,
                                                  bool placeholders,
                                                  bool returning,
+                                                 const components::graph_execution_context& clock,
                                                  sql_gen::statement_needs_t* needs) {
         const auto& block = *blocks.at(take.block);
         const sql_gen::generation_options_t options{.placeholders = placeholders,
                                                     .validated = true,
-                                                    .returning = returning};
+                                                    .returning = returning,
+                                                    .clock = &clock};
         block_speller_t speller{block, lookup_table, kind, {}, {}, {}};
 
         if (take.table_read) {
@@ -487,6 +497,7 @@ namespace otterstax::backends {
         if (federation::fold_identifier(block->tables.front().name.connection.t) != state.folded_name) {
             return takes;
         }
+        state.clock = clock_of(ctx);
         const auto block_id = (*state.next_block_id)++;
         state.blocks->emplace(block_id, std::move(block));
         const auto& root = *state.blocks->at(block_id)->root;
@@ -521,7 +532,8 @@ namespace otterstax::backends {
                                         state.lookup_table,
                                         &parameters,
                                         true,
-                                        false);
+                                        false,
+                                        state.clock);
                 !preview.has_error()) {
                 add_take(state,
                          takes,

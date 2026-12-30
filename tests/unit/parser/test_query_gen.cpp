@@ -2659,9 +2659,9 @@ TEST_CASE("characterization: every UPDATE SET expression kind per dialect") {
     // A name no dialect is known to spell the same way is not pushed down:
     // emitting it would call whatever the backend has under that name.
     cases.push_back({"a function the whitelist does not name",
-                     math("date_trunc"),
+                     math("initcap"),
                      generate_refuses_everywhere(unsupported,
-                                                 "function is not pushed down to the backend: date_trunc")});
+                                                 "function is not pushed down to the backend: initcap")});
 
     SECTION("each kind as the value of SET a") {
         for (const auto& c : cases) {

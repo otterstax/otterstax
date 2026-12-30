@@ -203,7 +203,9 @@ model to one of them; relations stay within one side, and an application joins a
   wire); MySQL and MariaDB columns that hold one are text. The two do not compare: cast one side of a JOIN
   (`CAST(p.id AS text) = m.id`). A literal and a parameter bound to a UUID column need no cast. **verified**.
 - `count(*)` is an unsigned 64-bit integer.
-- Every backend session runs in UTC; a pushed-down `now()` or `::date` is evaluated in UTC.
+- `now()`, `current_date` and a zoned literal are the client's: computed once and sent to the backend as a literal.
+  Backend sessions run in UTC, so a conversion of a column that reads the client's zone (`tz::date`) is sent only for
+  a client in UTC; in any other zone the rows are read and converted by OtterStax.
 - A pushed-down expression keeps its backend's semantics (division by zero: MySQL NULL, PostgreSQL an
   error, ClickHouse `inf`).
 - Integer JOIN keys of different widths match: a backend `INT` joins a `BIGINT` (an ORM's default

@@ -2,6 +2,7 @@
 // Copyright 2025-2026  OtterStax
 
 #include "sql_query_generator.hpp"
+#include "session_clock.hpp"
 #include "sql_function_generator.hpp"
 
 #include "types/uuid_text.hpp"
@@ -75,6 +76,9 @@ namespace {
     constexpr std::string_view hidden_having_prefix = "__having_";
     constexpr std::string_view hidden_group_key_prefix = "__group_key_";
 
+    using sql_gen::detail::backend_has_client_zone;
+    using sql_gen::detail::crosses_time_zone;
+    using sql_gen::detail::session_constant;
     using sql_gen::detail::check_arity;
     using sql_gen::detail::check_ordered_operand;
     using sql_gen::detail::check_pg_text_operand;
@@ -2027,18 +2031,49 @@ namespace {
         stream << " AS uuid)";
     }
 
-    // A cast between a type with a time zone and one without reads the session's zone: the client's in
-    // the engine, UTC on a backend.
     bool depends_on_time_zone(const cast_expression_t& expr, gen_ctx_t& ctx) {
-        const auto zoned = [](logical_type type) {
-            return type == logical_type::TIMESTAMP_TZ || type == logical_type::TIME_TZ;
-        };
         const auto target = expr.result_type().type();
         const auto source = operand_type(expr.child(), ctx);
-        if (!source) {
-            return zoned(target);
+        // Unknown: the target itself stands for a source without a zone.
+        return crosses_time_zone(source ? source->type() : logical_type::DATE, target);
+    }
+
+    // A cast among DATE, TIMESTAMP and TIMESTAMPTZ.
+    bool temporal_cast(const cast_expression_t& expr, gen_ctx_t& ctx) {
+        const auto temporal = [](logical_type type) {
+            return type == logical_type::DATE || type == logical_type::TIMESTAMP || type == logical_type::TIMESTAMP_TZ;
+        };
+        const auto source = operand_type(expr.child(), ctx);
+        return source && temporal(source->type()) && temporal(expr.result_type().type());
+    }
+
+    void write_temporal_cast(std::stringstream& stream, const cast_expression_t& expr, gen_ctx_t& ctx) {
+        const auto target = expr.result_type().type();
+        if (ctx.backend == backend_type_t::ClickHouse) {
+            // A DateTime of any zone is an instant there; Date32 holds the days a DateTime64 can.
+            const bool to_date = target == logical_type::DATE;
+            stream << (to_date ? "toDate32(" : "toDateTime64(");
+            write_operand(stream, expr.child(), ctx);
+            stream << (to_date ? ", 'UTC')" : ", 6, 'UTC')");
+            return;
         }
-        return source->type() != target && (zoned(target) || zoned(source->type()));
+        const bool mysql = ctx.backend == backend_type_t::MySQL;
+        stream << "CAST(";
+        write_operand(stream, expr.child(), ctx);
+        stream << " AS "
+               << (target == logical_type::DATE        ? "date"
+                   : mysql                             ? "datetime(6)"
+                   : target == logical_type::TIMESTAMP ? "timestamp"
+                                                       : "timestamptz")
+               << ")";
+    }
+
+    // Whether the backend converts as the cast the validator inserted does, so that its operand is enough. A
+    // cast that reads the session's zone needs the client's to be the backend's, and ClickHouse told the zone:
+    // its Date compares with an instant in the server's.
+    bool converts_implicitly(const cast_expression_t& cast, gen_ctx_t& ctx) {
+        return !depends_on_time_zone(cast, ctx) || (ctx.backend != backend_type_t::ClickHouse &&
+                                                    temporal_cast(cast, ctx) && backend_has_client_zone(ctx));
     }
 
     void write_cast(std::stringstream& stream, const cast_expression_t& expr, gen_ctx_t& ctx) {
@@ -2051,6 +2086,17 @@ namespace {
         const auto& target = expr.result_type();
         if (target.type() == logical_type::UUID) {
             write_uuid_cast(stream, expr, ctx);
+            return;
+        }
+        // The text of an instant is UTC's in the engine too.
+        const bool to_text = target.type() == logical_type::TEXT || target.type() == logical_type::STRING_LITERAL;
+        if (!to_text && depends_on_time_zone(expr, ctx) && !backend_has_client_zone(ctx)) {
+            ctx.fail(core::error_code_t::unimplemented_yet,
+                     "this CAST reads the client's time zone, which the backend's session has not");
+            return;
+        }
+        if (temporal_cast(expr, ctx)) {
+            write_temporal_cast(stream, expr, ctx);
             return;
         }
         if (ctx.options.validated && numeric_type(target.type())) {
@@ -2318,6 +2364,11 @@ namespace {
         if (ctx.failed()) {
             return;
         }
+        if (const auto value = session_constant(expr, ctx)) {
+            // Written at the offer too: a value without a literal in the dialect refuses the statement there.
+            write_cell(stream, *value, 0, ctx);
+            return;
+        }
         switch (expr.group()) {
             case expression_group::scalar:
                 write_scalar(stream, static_cast<const scalar_expression_t&>(expr), ctx);
@@ -2331,7 +2382,7 @@ namespace {
             case expression_group::cast:
             {
                 const auto& cast = static_cast<const cast_expression_t&>(expr);
-                if (cast.is_inserted() && !depends_on_time_zone(cast, ctx)) {
+                if (cast.is_inserted() && converts_implicitly(cast, ctx)) {
                     // The validator's, not the client's: the backend converts by its own rules.
                     write_operand(stream, cast.child(), ctx);
                     return;

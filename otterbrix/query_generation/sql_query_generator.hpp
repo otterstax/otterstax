@@ -11,6 +11,7 @@
 #include <components/logical_plan/param_storage.hpp>
 #include <components/types/types.hpp>
 #include <components/vector/data_chunk.hpp>
+#include <components/execution_context/graph_execution_context.hpp>
 #include <core/result_wrapper.hpp>
 
 #include <cstddef>
@@ -92,6 +93,9 @@ namespace sql_gen {
         // declared order) is appended. PostgreSQL and MySQL (the backend answers what it does not
         // have: MySQL, a MariaDB UPDATE); unimplemented_yet on ClickHouse.
         bool returning{false};
+        // The client's time zone and when its transaction and statement began. Without it an expression that
+        // reads them is unimplemented_yet: a backend session has a clock of its own and runs in UTC.
+        const components::graph_execution_context* clock{nullptr};
     };
 
     // What a generated statement leaves to the session that runs it.

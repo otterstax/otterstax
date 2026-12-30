@@ -125,7 +125,11 @@ Notable dialect points:
   `variance`/`stddev` → `VAR_SAMP`/`STDDEV_SAMP`, `trunc(x)` → `TRUNCATE(x, 0)`,
   `is_distinct_from` → `NOT (a <=> b)`; ClickHouse `md5` → `lower(hex(MD5(x)))`, `bit_length` →
   `(length(x) * 8)`, `array_prepend(e, a)` → `arrayPushFront(a, e)`, `boolean_test` → `IS NULL` /
-  `!= 0` predicates. Session/catalog functions, clock/timezone-dependent functions, SRFs, volatile
+  `!= 0` predicates. The clock and the zone are the client's:
+  `session_constant` (`otterbrix/query_generation/session_clock.cpp`) runs an expression of literals and stable
+  datetime functions through the engine (`generation_options_t::clock`, from the message's `execution_context_t`) and writes
+  its value; over a column, PostgreSQL gets `date_trunc` / `date_part` / `to_char` / `date_bin` of a TIMESTAMPTZ only for
+  a client in UTC, and `timezone(zone, x)` / `date_trunc(unit, x, zone)` for a zone written as an IANA name. Session/catalog functions, SRFs, volatile
   functions, PostgreSQL array-valued top-level projections (until `pg_to_chunk` decodes array OIDs as
   `LIST`; nested array arguments under scalar functions like `cardinality(ARRAY[...])` still push
   down), and dialect mismatches (such as `round(double)`, `initcap`, hyperbolic functions on
@@ -144,7 +148,8 @@ Notable dialect points:
   column type), and `TRY_CAST` is `unimplemented_yet`. A cast the engine's validator inserted
   (`cast_expression_t::is_inserted()`) is written as its operand — the backend converts by its own rules —
   unless one side has a time zone and the other has none (`depends_on_time_zone`): it reads the session's zone, which on a
-  backend is UTC, not the client's. Over the validated tree the client's own numeric CAST is always written
+  backend is UTC, so over a column any such cast to a temporal type is `unimplemented_yet` for a client in another zone; in UTC the
+  validator's is the bare operand on PostgreSQL and MySQL (an index still answers it) and is written on ClickHouse. Over the validated tree the client's own numeric CAST is always written
   (`CAST(a AS DOUBLE) / CAST(b AS DOUBLE)` must not become integer division):
   it is classified as the engine runs it — lossless (an integer into one that holds its range or into a
   DECIMAL with enough integer digits, a DECIMAL into a wider one, FLOAT into DOUBLE), converting (into

@@ -641,7 +641,8 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   converts and overflows by its own rules (`i + 1` over an INTEGER at its maximum is PostgreSQL's
   `integer out of range`, `n % 2` ClickHouse's own remainder, `coalesce(<bigint>, <double>)` and `power(<numeric>, 2)`
   ClickHouse's refusal), and the statement fails with the backend's error rather than going back to the
-  engine. Kept: a cast between a type with a time zone and one without. A CAST the client wrote is sent.
+  engine. A cast between a type with a time zone and one without reads the client's zone ("Results and semantics").
+  A CAST the client wrote is sent.
 - An INSERT names only the columns the client wrote (`INSERT INTO t (id) …` is `INSERT … ("id") VALUES …`
   on the backend): an omitted column takes the backend's DEFAULT / serial / AUTO_INCREMENT. An INSERT … SELECT
   of one backend is not pushed down (its rows pass through the engine).
@@ -714,9 +715,13 @@ embedding API uses "backend" for the per-connection storage actor (`backend_addr
   DATE and DateTime / DateTime64 as TIMESTAMPTZ (Time stays text). Every agent session reads them in one form —
   MySQL `time_zone = '+00:00'`, PostgreSQL `DateStyle ISO`, `IntervalStyle postgres`, `TimeZone UTC`
   (`*_session_t::check_session`) — so instants are exact across backends; a value the engine's type has no room
-  for (a MySQL zero date, a TIME past a day, PostgreSQL `infinity`) refuses the read. A pushed-down expression that
-  depends on a zone (`ts::date`, `now()`) runs on the backend in UTC, not the client's TimeZone, until the agents
-  follow the session's zone (otterbrix's `time_zone_t` exposes no zone name yet). A remote column registered as
+  for (a MySQL zero date, a TIME past a day, PostgreSQL `infinity`) refuses the read. A constant that
+  reads the clock or the client's TimeZone (`now() - interval '7 days'`, `current_date`) is computed by the engine's own
+  kernels and sent as a literal (`sql_gen::detail::session_constant`), in an UPDATE / DELETE too. A conversion of a *column*
+  that reads the zone (`tz::date`, `ts > now()` over a column without one) is pushed down only for a client whose zone is
+  UTC, the backends' (`reads_as_utc`: otterbrix's `time_zone_t` exposes no zone name, so its offsets are sampled); in any
+  other zone a SELECT computes it in the engine over the rows and an UPDATE / DELETE is refused. `AT TIME ZONE '<IANA name>'`
+  of a column is pushed down to PostgreSQL. A remote column registered as
   TEXT by an earlier version is re-typed by the next startup's reconciliation.
 - A PostgreSQL `uuid` and a ClickHouse `UUID` column are the engine's UUID; MySQL has no such type and a MariaDB
   `UUID` column is TEXT. otterbrix compares a UUID with a literal's text but with no text *column* or typed text

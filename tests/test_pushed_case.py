@@ -2,7 +2,7 @@
 # Copyright 2025-2026  OtterStax
 
 """A filtered metric — SUM(CASE WHEN … THEN … ELSE 0 END), FILTER (WHERE …) — is ONE aggregate statement
-of the backend (otterbrix/federation/CLAUDE.md, "Offer"), checked on ClickHouse through system.query_log:
+of the backend (the offer: backends/common/scan_sql.cpp), checked on ClickHouse through system.query_log:
 the statement OtterStax sent holds the CASE and answered one row per group, not the table's rows.
 Results equal the same metric computed by the engine (a CASE the dialect cannot say: cbrt).
 """

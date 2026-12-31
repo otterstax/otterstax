@@ -113,7 +113,7 @@ class DbtShapesTest:
         print("  insert select constant + aggregate ✓")
 
     def test_insert_select_double_to_int_matches_local(self):
-        """A DOUBLE source into an INT target converts once, in the insert, not in conform_to_result."""
+        """A DOUBLE source into an INT target converts once, in the insert, not when the read's answer is held to its planned types."""
         self.run(f"create table {SCHEMA}.d (v double)")
         self.run(f"insert into {SCHEMA}.d select budget from {REMOTE_MYSQL}")
         self.run(f"create table {SCHEMA}.i_remote (v int)")

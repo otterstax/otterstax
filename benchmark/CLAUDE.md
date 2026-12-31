@@ -534,9 +534,8 @@ Each test gets its own `.tracy` file. `tracy-capture` runs inside the
 
 **Why `ZoneScopedN` is absent from `mysql::Connector::runQuery_`:**
 The MySQL connector's statement is a Boost.Asio coroutine: a zone opened before a
-`co_await` could close on another thread ("Zone is ended twice"). The backend
-agent's own zones (`backend_agent::read` / `write` / `step`, non-coroutine, around
-the run of the agent's io_context) cover it.
+`co_await` could close on another thread ("Zone is ended twice"). The dialect
+session's own zones (`mysql_session::read` / `write` / `step`) cover it.
 
 ## Result files
 

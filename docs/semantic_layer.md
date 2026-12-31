@@ -102,8 +102,8 @@ answers one aggregate statement returning the four channel groups, not the table
 ## Limits
 
 - **One written backend per transaction.** Reads in a block may span backends; the second write in
-  one block is refused. A `pool_size` (default 4) agents stand behind each connection, and a block
-  holds one; more open blocks wait up to 60 s.
+  one block is refused. Each backend's pool holds up to `max_size` (default 4) connections, and a block
+  holds one of them to its end; more open blocks wait up to 60 s.
 - **No reflection of the backends.** The backends own their schemas; a tool's own tables
   (migrations, users, sessions) belong in an ordinary database beside OtterStax. A remote
   `CREATE TABLE` takes no keys, defaults or `serial`, and only runs in autocommit.

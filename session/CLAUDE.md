@@ -24,7 +24,7 @@ rebuilt. There is no router and no shared pipeline actor in front of it.
 |------|------|
 | `query_session.{hpp,cpp}` | The actor, `session_services_t` (everything it sends to) and `make_session_services` (builds it, refusing an empty address), `parameter_row`, `session_ptr` / `session_closer_t`; `command_payload` (a statement that ran without rows — CREATE EXTERNAL TABLE / COPY ... TO, Kafka — under its tag) and `rows_payload` (an engine cursor) anonymous in the `.cpp` |
 | `session_factory.{hpp,cpp}` | `session_factory_t`: opens sessions and holds the ones that exist (`add` / `forget` / `reap` private, `forget` called by the session as it frees itself); its destructor is the sessions' shutdown (drain, `runtime_t::stop_sessions`, reap) |
-| `explain_scans.{hpp,cpp}` | `place_tables`: the lines of an EXPLAIN with the accesses to tables completed: the reads of whole tables (`alias_actor_t::end_explain`) and the INSERT (`explain_insert`) a connection actor told of, a Kafka SOURCE's table as rows received from Kafka; an access nothing was told of fails the EXPLAIN. `query_session_t::explain` drives it and puts the statement's own columns (a describe) first; an EXPLAIN of a write to a Kafka object goes to `KafkaManager::explain_write` |
+| `explain_scans.{hpp,cpp}` | `place_tables`: the lines of an EXPLAIN with the accesses to tables completed: the reads of whole tables (`backend_actor_t::end_explain`) and the INSERT (`explain_insert`) a connection actor told of, a Kafka SOURCE's table as rows received from Kafka; an access nothing was told of fails the EXPLAIN. `query_session_t::explain` drives it and puts the statement's own columns (a describe) first; an EXPLAIN of a write to a Kafka object goes to `KafkaManager::explain_write` |
 | `plan_inspection.{hpp,cpp}` | Pure plan readers: extension root, `transaction_command`, `place_namespace_ddl` (a client's CREATE / DROP DATABASE / SCHEMA into local, or refused), `write_target` (the relation or schema a DDL / DML changes, as written), `setting_changes`, `savepoint_name`, `is_query` (what COPY exports), `statement_names` (every table name as written, for the registration of a missed table) |
 | `session/session_payload.hpp` | `transaction_command_t`; `session_payload`: schema, chunks, `parameter_count` / `engine_types`, tag, `affected_rows`, `generated_id` (an INSERT's
 storage-generated id: the MySQL wire's `last_insert_id`), `transaction`, `portal` / `has_more`, `setting_changes`, `savepoint`; `reported_rows()` |
@@ -110,7 +110,7 @@ answer the RPC awaits (`begin` … `finish`) keeps the Spark session from
 expiring until the wait ends; a release still closes it at once. A connection
 may go away in the middle of a statement:
 
-- `close()` first sends `alias_actor_t::end_session` to the connection actor of
+- `close()` first sends `backend_actor_t::end_session` to the connection actor of
   every connection (not awaited): the connection's statements waiting for a
   backend connection leave the actor's queue (`connection_closed`) and its
   transaction rolls back there on the agent it holds, which is free again at

@@ -62,7 +62,7 @@ connect). `connectWithTimeout` spawns one `async_connect` under `cancel_after(co
 runs the `io_context` on the calling thread (`run_one_for`) until it completed; `tryReconnect` makes
 three attempts 200 ms apart. A statement runs on the strand too (`runQuery_` → `runOnStrand_`) under
 `cancel_after(statement_timeout_)` (no redundant per-statement `async_ping`: liveness is checked by
-`backend_agent_t` after `check_after_idle_ms` via bounded `async_ping`); on statement timeout it sends
+the dialect session after `check_after_idle_ms`, `backends/common/scheduled_session_base.hpp`); on statement timeout it sends
 best-effort `KILL QUERY <id>` (using `CONNECTION_ID()` captured in `check_session`) and resets the
 connection. Both spawn on the connector's own `strand_`, never `conn_.get_executor()`: a reconnect replaces
 the stream that executor is read from (a TSAN race over a multi-threaded `io_context`). `close()` uses the non-throwing `close(ec, diag)` (also from the destructor; a reset socket's
@@ -159,7 +159,7 @@ These are `actor_zeta::actor_mixin` actors whose handlers run synchronously:
 1. Implement `IConnector` + a `make_*_connector` factory (follow `connectors/mysql/connector.hpp`) and a
    `connectors/<backend>/errors.hpp` mapping the server's codes.
 2. Add a descriptor + parsing section in `config/connections/` and a factory in
-   `backends::connector_factories_t`; build its agents in `backend_manager_t::open`.
-3. Teach `federation::backend_agent_t` the connector (read / write / transaction steps / discover), add
-   a `backend_type_t` value (`otterbrix/backend_type.hpp`), its input translator
-   (`otterbrix/translators/input/`) and its dialect in `sql_gen`.
+   `backends::connector_factories_t`; build its sessions in `backend_manager_t::open`.
+3. Add `backends/<backend>/`: a session over `scheduled_session_base_t`
+   (`backends/common/scheduled_session_base.hpp`: read / write / transaction steps / discover) and its
+   chunk converter, a `backend_type_t` value (`otterbrix/backend_type.hpp`) and its dialect in `sql_gen`.

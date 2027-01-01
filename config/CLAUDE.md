@@ -224,10 +224,10 @@ main.cpp
   → backend_manager_t(resource, {.runtime = &runtime}).open(connections, connection_retry)
         first the descriptors the connector can never accept (a malformed port, pool_size < 1) — a
         configuration error, checked before any connection opens, returned so main returns 1 — then each
-        backend: pool_size agents, the first connected and discovering on the startup thread — retried up
+        backend: pool_size dialect sessions, the first connected and discovering on the startup thread — retried up
         to connection_retry.max_attempts (delay_ms between tries); connections sharing a backend_key_t
-        contribute their agents to one backend_pool_t (a same-key password mismatch returns 1); after
-        every pool is frozen, one alias_actor_t per connection is spawned over its group's pool
+        contribute their sessions to one backend_pool_t (a same-key password mismatch returns 1); after
+        every pool is populated, one backend_actor_t per connection is spawned over its group's pool
   → engine_t::open(runtime, server_config.engine, remote->primitives())
   → the s3 connector / file / S3 / Kafka actors spawned (main's locals)
   → backends::register_s3_aliases(resource, s3_connector, server_config.connections)
@@ -243,16 +243,16 @@ Two failure modes, deliberately different:
   YAML) → **fail-fast**: `load` returns the error, `main` returns 1, startup
   aborts. The operator must fix the file.
 - **Backend unreachable** (valid config, DB still booting) → **best-effort**: a
-  failed connect of any of its agents or a failed discovery is retried per
+  failed connect of any of its sessions or a failed discovery is retried per
   `connection_retry`, and if it still fails the error is logged but startup
   continues (the other backends and the local engine stay usable; the connection
-  keeps its actor and agents, which connect on their first statement). What a
+  keeps its actor and sessions, which connect on their first statement). What a
   failure is, the step that failed says (`backends/connection_retry.hpp`) — never
   the error's code, which may be one the backend or the connector produced: an
   `invalid_parameter` from a backend does not abort startup. A backend that
   answered it cannot be written to (a MySQL session under `sql_mode`
-  `NO_BACKSLASH_ESCAPES`: the agent's check of every session it opens,
-  `backend_agent_t::session_refused()`) is **unusable**: not retried, and left
+  `NO_BACKSLASH_ESCAPES`: the check of every session opened,
+  `backend_session_t::session_refused()`) is **unusable**: not retried, and left
   out — no actor, not in the engine's map, a statement naming it refused.
 
 ## Where the file lives at runtime

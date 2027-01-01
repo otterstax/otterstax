@@ -1,0 +1,32 @@
+cubes:
+  - name: fct_customer_revenue
+    sql_table: local.dbt.fct_customer_revenue
+    measures:
+      - { name: revenue, sql: revenue, type: sum }
+      - { name: orders, sql: orders, type: sum }
+    dimensions:
+      - { name: customer_id, sql: customer_id, type: string, primary_key: true }
+      - { name: country, sql: country, type: string }
+      - { name: region, sql: region, type: string }
+      - { name: month, sql: month, type: time }
+
+  - name: fct_daily_events
+    sql_table: local.dbt.fct_daily_events
+    measures:
+      - { name: count, type: count }
+      - { name: events, sql: events, type: sum }
+      - { name: value, sql: value, type: sum }
+    dimensions:
+      - { name: channel, sql: channel, type: string }
+      - { name: page, sql: page, type: string }
+      - { name: event_date, sql: event_date, type: time }
+
+  - name: events
+    sql_table: web.analytics.events
+    measures:
+      - { name: count, type: count }
+      - { name: value, sql: value, type: sum }
+    dimensions:
+      - { name: channel, sql: channel, type: string }
+      - { name: page, sql: page, type: string }
+      - { name: event_ts, sql: event_ts, type: time }

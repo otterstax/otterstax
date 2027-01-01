@@ -49,6 +49,8 @@ namespace frontend::mysql {
             // it for every COM_STMT_EXECUTE until COM_STMT_CLOSE.
             otterstax::session::statement_id_t stmt_session;
             uint32_t parameter_count;
+            // The engine text the prepare stored (`?` already `$n`), for SQL_SELECT_LIMIT.
+            std::pmr::string sql;
             std::pmr::vector<uint16_t> param_wire_types;
             // The prepare's describe of the engine type of every `$n`
             // (`$<i+1>` at i); a decimal bind reads its (p, s) here. Empty for
@@ -217,7 +219,8 @@ namespace frontend::mysql {
         // protocol statement `protocol` (the frontend's answer).
         boost::asio::awaitable<void> handle_execute_stmt(otterstax::session::statement_id_t stmt_session,
                                                          std::optional<protocol_statement_t> protocol,
-                                                         std::pmr::vector<components::vector::vector_t> param_values);
+                                                         std::pmr::vector<components::vector::vector_t> param_values,
+                                                         bool apply_select_limit);
 
         void send_resultset(mysql_resultset&& result);
         void send_error(mysql_error error_code, std::string message);
@@ -245,6 +248,8 @@ namespace frontend::mysql {
         std::string time_zone_{"SYSTEM"};
         // SET wait_timeout: this connection's idle timeout; none is the server's (default_idle_timeout()).
         std::optional<std::chrono::seconds> wait_timeout_;
+        // SET SQL_SELECT_LIMIT: the cap on a top-level SELECT result with no LIMIT of its own; none is no cap.
+        std::optional<uint64_t> sql_select_limit_;
         std::optional<std::string> database_;
         connection_state state_;
         // The pieces of a command split over wire packets: every packet but

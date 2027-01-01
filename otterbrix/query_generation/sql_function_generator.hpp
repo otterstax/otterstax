@@ -115,6 +115,12 @@ namespace sql_gen::detail {
                                std::string_view function,
                                gen_ctx_t& ctx);
 
+    // date_trunc(unit, value) as the backend's time bucket, where it answers what the engine does (the
+    // units and zones write_time_bucket takes); unimplemented_yet otherwise.
+    void write_date_trunc(std::stringstream& stream,
+                          const components::expressions::function_expression_t& call,
+                          gen_ctx_t& ctx);
+
     void write_function(std::stringstream& stream,
                         const components::expressions::function_expression_t& call,
                         gen_ctx_t& ctx);

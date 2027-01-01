@@ -2628,9 +2628,12 @@ TEST_CASE("characterization: every UPDATE SET expression kind per dialect") {
     // A name no dialect is known to spell the same way is not pushed down:
     // emitting it would call whatever the backend has under that name.
     cases.push_back({"a function the whitelist does not name",
-                     math("date_trunc"),
+                     math("initcap"),
                      generate_refuses_everywhere(unsupported,
-                                                 "function is not pushed down to the backend: date_trunc")});
+                                                 "function is not pushed down to the backend: initcap")});
+    cases.push_back({"date_trunc without a unit and a time operand",
+                     math("date_trunc"),
+                     generate_refuses_everywhere(unsupported, "date_trunc is not pushed down for this operand")});
 
     SECTION("each kind as the value of SET a") {
         for (const auto& c : cases) {
@@ -3389,4 +3392,361 @@ TEST_CASE("validated: an UPDATE assignment narrowed to its column is left to the
                                       generate_refuses(core::error_code_t::unimplemented_yet, unfaithful_cast)),
                         resource);
     }
+}
+
+TEST_CASE("characterization: CASE inside an aggregate per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(
+        parser,
+        "SELECT category, SUM(CASE WHEN price > 10 THEN price ELSE 0 END) AS total "
+        "FROM mysql.bill.schema.orders GROUP BY category;",
+        {sql_is("SELECT `category`, SUM(CASE WHEN `price` > 10 THEN `price` ELSE 0 END) AS `total` "
+                "FROM `bill`.`orders` GROUP BY `category`;"),
+         sql_is("SELECT \"category\", SUM(CASE WHEN \"price\" > 10 THEN \"price\" ELSE 0 END) AS \"total\" "
+                "FROM \"schema\".\"orders\" GROUP BY \"category\";"),
+         sql_is("SELECT `category`, SUM(CASE WHEN `price` > 10 THEN `price` ELSE 0 END) AS `total` "
+                "FROM `bill`.`orders` GROUP BY `category`;")},
+        resource);
+}
+
+TEST_CASE("characterization: CASE without ELSE and with several WHEN per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(
+        parser,
+        "SELECT SUM(CASE WHEN price > 100 THEN 2 WHEN price > 10 THEN 1 END) AS s FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT SUM(CASE WHEN `price` > 100 THEN 2 WHEN `price` > 10 THEN 1 END) AS `s` FROM `bill`.`orders`;"),
+         sql_is("SELECT SUM(CASE WHEN \"price\" > 100 THEN 2 WHEN \"price\" > 10 THEN 1 END) AS \"s\" "
+                "FROM \"schema\".\"orders\";"),
+         sql_is("SELECT SUM(CASE WHEN `price` > 100 THEN 2 WHEN `price` > 10 THEN 1 END) AS `s` FROM `bill`.`orders`;")},
+        resource);
+}
+
+TEST_CASE("characterization: simple CASE arrives as equality conditions per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(
+        parser,
+        "SELECT SUM(CASE category WHEN 'a' THEN price ELSE 0 END) AS s FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT SUM(CASE WHEN `category` = 'a' THEN `price` ELSE 0 END) AS `s` FROM `bill`.`orders`;"),
+         sql_is("SELECT SUM(CASE WHEN \"category\" = 'a' THEN \"price\" ELSE 0 END) AS \"s\" FROM \"schema\".\"orders\";"),
+         sql_is("SELECT SUM(CASE WHEN `category` = 'a' THEN `price` ELSE 0 END) AS `s` FROM `bill`.`orders`;")},
+        resource);
+}
+
+TEST_CASE("characterization: an aggregate FILTER is PostgreSQL's own clause, CASE elsewhere") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(
+        parser,
+        "SELECT COUNT(*) FILTER (WHERE price > 10) AS n FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT COUNT(CASE WHEN `price` > 10 THEN 1 END) AS `n` FROM `bill`.`orders`;"),
+         sql_is("SELECT COUNT(*) FILTER (WHERE \"price\" > 10) AS \"n\" FROM \"schema\".\"orders\";"),
+         sql_is("SELECT COUNT(CASE WHEN `price` > 10 THEN 1 END) AS `n` FROM `bill`.`orders`;")},
+        resource);
+}
+
+TEST_CASE("characterization: a CASE whose condition the dialect cannot say is refused whole") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    // cbrt is not pushed down (function_spellings): the CASE around it must not be either.
+    const auto outcome = outcome_of(parser,
+                                    "SELECT SUM(CASE WHEN cbrt(price) > 2 THEN price ELSE 0 END) AS s "
+                                    "FROM mysql.bill.schema.orders;",
+                                    backend_type_t::MySQL,
+                                    resource);
+    CHECK(outcome.stage == stage_t::generate_refused);
+    CHECK(outcome.code == core::error_code_t::unimplemented_yet);
+}
+
+TEST_CASE("characterization: concat and md5 per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(
+        parser,
+        "SELECT note || 'x' FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT CONCAT(`note`, 'x') AS `textcat` FROM `bill`.`orders`;"),
+         sql_is("SELECT TEXTCAT(\"note\", 'x') AS \"textcat\" FROM \"schema\".\"orders\";"),
+         sql_is("SELECT concat(`note`, 'x') AS `textcat` FROM `bill`.`orders`;")},
+        resource);
+    check_dialects(
+        parser,
+        "SELECT concat(note, 'x') FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT CONCAT_WS('', `note`, 'x') AS `concat` FROM `bill`.`orders`;"),
+         sql_is("SELECT CONCAT(\"note\", 'x') AS \"concat\" FROM \"schema\".\"orders\";"),
+         generate_refuses(core::error_code_t::unimplemented_yet,
+                          "ClickHouse concat is pushed down over text operands only")},
+        resource);
+    check_dialects(
+        parser,
+        "SELECT md5(note) FROM mysql.bill.schema.orders;",
+        {sql_is("SELECT MD5(`note`) AS `md5` FROM `bill`.`orders`;"),
+         sql_is("SELECT MD5(\"note\") AS \"md5\" FROM \"schema\".\"orders\";"),
+         sql_is("SELECT lower(hex(MD5(`note`))) AS `md5` FROM `bill`.`orders`;")},
+        resource);
+}
+
+TEST_CASE("characterization: a CASE with mixed branch type families stays with the engine") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_dialects(parser,
+                   "SELECT CASE WHEN note = 'x' THEN 'big' ELSE 1 END FROM mysql.bill.schema.orders;",
+                   {generate_refuses_everywhere(core::error_code_t::unimplemented_yet,
+                                                "SELECT list CASE branches have different type families")},
+                   resource);
+    check_dialects(parser,
+                   "SELECT CASE WHEN note = 'x' THEN true ELSE 1 END FROM mysql.bill.schema.orders;",
+                   {generate_refuses_everywhere(core::error_code_t::unimplemented_yet,
+                                                "SELECT list CASE branches have different type families")},
+                   resource);
+}
+
+namespace {
+    outcome_t time_bucket_outcome(GreenplumParser& parser,
+                                  const std::string& sql,
+                                  backend_type_t backend,
+                                  components::types::logical_type column_type,
+                                  bool session_is_utc,
+                                  std::pmr::memory_resource* resource) {
+        auto parsed = parser.parse(sql);
+        if (parsed.has_error()) {
+            return parse_refuses(parsed.error().type, std::string{parsed.error().what.c_str()});
+        }
+        auto nodes = flat_externals(parsed.value());
+        auto slot = find_by_uid(nodes, "mysql");
+        REQUIRE(slot.node);
+        sql_gen::column_map_t columns;
+        columns.emplace("a", sql_gen::remote_column_t{"a", components::types::complex_logical_type{column_type}});
+        auto target = slot.target;
+        target.columns = &columns;
+        const auto& params = parsed.value()->plan->parameters->parameters();
+        return outcome_of_generation(sql_gen::generate_query(slot.node,
+                                                             &params,
+                                                             backend,
+                                                             target,
+                                                             resource,
+                                                             sql_gen::generation_options_t{.validated = true,
+                                                                                           .session_is_utc =
+                                                                                               session_is_utc}));
+    }
+
+    void check_time_bucket(GreenplumParser& parser,
+                           backend_type_t backend,
+                           const std::string& unit,
+                           const std::string& expected,
+                           std::pmr::memory_resource* resource) {
+        const std::string sql = "SELECT date_trunc('" + unit +
+                                "', (a::timestamptz AT TIME ZONE 'UTC')) AS d, count(*) "
+                                "FROM mysql.bill.schema.orders GROUP BY 1 ORDER BY d LIMIT 5;";
+        const auto outcome = time_bucket_outcome(parser,
+                                                 sql,
+                                                 backend,
+                                                 components::types::logical_type::TIMESTAMP_TZ,
+                                                 true,
+                                                 resource);
+        INFO(outcome.text);
+        CHECK(outcome.stage == stage_t::generated);
+        CHECK(outcome.text.find(expected) != std::string::npos);
+        CHECK(outcome.text.find("GROUP BY") != std::string::npos);
+        CHECK(outcome.text.find("ORDER BY") != std::string::npos);
+        CHECK(outcome.text.find("LIMIT 5") != std::string::npos);
+    }
+} // namespace
+
+TEST_CASE("characterization: time buckets are pushed per dialect and granularity") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "day", "date_trunc('day', \"a\" AT TIME ZONE 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "week", "date_trunc('week', \"a\" AT TIME ZONE 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "month", "date_trunc('month', \"a\" AT TIME ZONE 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "quarter", "date_trunc('quarter', \"a\" AT TIME ZONE 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "year", "date_trunc('year', \"a\" AT TIME ZONE 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::PostgreSQL, "hour", "date_trunc('hour', \"a\" AT TIME ZONE 'UTC')", resource);
+
+    check_time_bucket(parser, backend_type_t::ClickHouse, "day", "toStartOfDay(`a`, 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::ClickHouse, "week", "toDateTime(toStartOfWeek(`a`, 1, 'UTC'), 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::ClickHouse, "month", "toDateTime(toStartOfMonth(`a`, 'UTC'), 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::ClickHouse, "quarter", "toDateTime(toStartOfQuarter(`a`, 'UTC'), 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::ClickHouse, "year", "toDateTime(toStartOfYear(`a`, 'UTC'), 'UTC')", resource);
+    check_time_bucket(parser, backend_type_t::ClickHouse, "hour", "toStartOfHour(`a`, 'UTC')", resource);
+
+    check_time_bucket(parser, backend_type_t::MySQL, "day", "CAST(DATE(`a`) AS DATETIME)", resource);
+    check_time_bucket(parser, backend_type_t::MySQL, "week", "DATE_SUB(DATE(`a`), INTERVAL WEEKDAY(`a`) DAY)", resource);
+    check_time_bucket(parser, backend_type_t::MySQL, "month", "DATE_FORMAT(`a`, '%Y-%m-01')", resource);
+    check_time_bucket(parser, backend_type_t::MySQL, "quarter", "MAKEDATE(YEAR(`a`), 1) + INTERVAL (QUARTER(`a`) - 1) QUARTER", resource);
+    check_time_bucket(parser, backend_type_t::MySQL, "year", "MAKEDATE(YEAR(`a`), 1)", resource);
+    check_time_bucket(parser, backend_type_t::MySQL, "hour", "%Y-%m-%d %H:00:00", resource);
+}
+
+TEST_CASE("characterization: a zone-dependent bucket stays in a non-UTC engine") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    const auto plain = time_bucket_outcome(parser,
+                                           "SELECT date_trunc('day', a) AS d FROM mysql.bill.schema.orders;",
+                                           backend_type_t::ClickHouse,
+                                           components::types::logical_type::TIMESTAMP_TZ,
+                                           false,
+                                           resource);
+    CHECK(plain.stage == stage_t::generate_refused);
+    CHECK(plain.text.find("outside UTC") != std::string::npos);
+
+    const auto cast_timestamp = time_bucket_outcome(parser,
+                                                    "SELECT date_trunc('day', (a::timestamptz AT TIME ZONE 'UTC')) AS d "
+                                                    "FROM mysql.bill.schema.orders;",
+                                                    backend_type_t::ClickHouse,
+                                                    components::types::logical_type::TIMESTAMP,
+                                                    false,
+                                                    resource);
+    CHECK(cast_timestamp.stage == stage_t::generate_refused);
+    CHECK(cast_timestamp.text.find("outside UTC") != std::string::npos);
+}
+
+TEST_CASE("characterization: ::date is pushed per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    for (const auto& [backend, expected] :
+         {std::pair{backend_type_t::PostgreSQL, "CAST(\"a\" AS DATE)"},
+          std::pair{backend_type_t::ClickHouse, "toDate(`a`, 'UTC')"},
+          std::pair{backend_type_t::MySQL, "DATE(`a`)"}}) {
+        const auto outcome = time_bucket_outcome(parser,
+                                                 "SELECT a::date AS d FROM mysql.bill.schema.orders;",
+                                                 backend,
+                                                 components::types::logical_type::TIMESTAMP,
+                                                 true,
+                                                 resource);
+        INFO(outcome.text);
+        CHECK(outcome.stage == stage_t::generated);
+        CHECK(outcome.text.find(expected) != std::string::npos);
+    }
+}
+
+
+TEST_CASE("characterization: ordinal sorts stay exact per dialect") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+    const std::string sql = "SELECT count(*) AS c, date_trunc('day', a) AS d "
+                            "FROM mysql.bill.schema.orders GROUP BY 2 ORDER BY 2;";
+
+    for (const auto backend : {backend_type_t::PostgreSQL, backend_type_t::ClickHouse}) {
+        const auto outcome = time_bucket_outcome(parser,
+                                                 sql,
+                                                 backend,
+                                                 components::types::logical_type::TIMESTAMP_TZ,
+                                                 true,
+                                                 resource);
+        INFO(outcome.text);
+        CHECK(outcome.stage == stage_t::generated);
+        CHECK(outcome.text.find("ORDER BY 2") != std::string::npos);
+    }
+    const auto mysql = time_bucket_outcome(parser,
+                                           sql,
+                                           backend_type_t::MySQL,
+                                           components::types::logical_type::TIMESTAMP_TZ,
+                                           true,
+                                           resource);
+    CHECK(mysql.stage == stage_t::generate_refused);
+}
+
+TEST_CASE("characterization: DATE buckets follow the session zone") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    const auto date_trunc_date = time_bucket_outcome(parser,
+                                                     "SELECT date_trunc('day', a) AS d FROM mysql.bill.schema.orders;",
+                                                     backend_type_t::ClickHouse,
+                                                     components::types::logical_type::DATE,
+                                                     false,
+                                                     resource);
+    CHECK(date_trunc_date.stage == stage_t::generate_refused);
+    CHECK(date_trunc_date.text.find("outside UTC") != std::string::npos);
+
+    const auto cast_date = time_bucket_outcome(parser,
+                                               "SELECT date_trunc('day', (a::timestamptz AT TIME ZONE 'UTC')) AS d "
+                                               "FROM mysql.bill.schema.orders;",
+                                               backend_type_t::ClickHouse,
+                                               components::types::logical_type::DATE,
+                                               false,
+                                               resource);
+    CHECK(cast_date.stage == stage_t::generate_refused);
+    CHECK(cast_date.text.find("outside UTC") != std::string::npos);
+
+    const auto date_only = time_bucket_outcome(parser,
+                                               "SELECT a::date AS d FROM mysql.bill.schema.orders;",
+                                               backend_type_t::ClickHouse,
+                                               components::types::logical_type::DATE,
+                                               false,
+                                               resource);
+    CHECK(date_only.stage == stage_t::generated);
+}
+
+TEST_CASE("characterization: ClickHouse explicit UTC buckets are UTC-session only") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+
+    const auto outcome = time_bucket_outcome(parser,
+                                             "SELECT date_trunc('day', (a::timestamptz AT TIME ZONE 'UTC')) AS d "
+                                             "FROM mysql.bill.schema.orders;",
+                                             backend_type_t::ClickHouse,
+                                             components::types::logical_type::TIMESTAMP_TZ,
+                                             false,
+                                             resource);
+    CHECK(outcome.stage == stage_t::generate_refused);
+    CHECK(outcome.text.find("outside UTC") != std::string::npos);
+}
+
+
+// The engine's concat skips NULLs, ClickHouse's answers NULL for one: each argument is wrapped. Only text
+// is pushed (toString writes a number, a bool or a time its own way), and ClickHouse 23.8 refuses a
+// one-argument concat.
+TEST_CASE("characterization: ClickHouse concat is pushed over text operands only") {
+    std::pmr::monotonic_buffer_resource arena{std::pmr::new_delete_resource()};
+    auto* resource = &arena;
+    GreenplumParser parser(resource);
+    using components::types::logical_type;
+
+    const auto ch = [&](const std::string& expression, logical_type type_of_a) {
+        return time_bucket_outcome(parser,
+                                   "SELECT " + expression + " FROM mysql.bill.schema.orders;",
+                                   backend_type_t::ClickHouse,
+                                   type_of_a,
+                                   true,
+                                   resource);
+    };
+
+    const auto two = ch("concat(a, 'x')", logical_type::TEXT);
+    INFO(two.text);
+    CHECK(two.stage == stage_t::generated);
+    CHECK(two.text.find("concat(ifNull(toString(`a`), ''), ifNull(toString('x'), ''))") != std::string::npos);
+
+    const auto one = ch("concat(a)", logical_type::TEXT);
+    INFO(one.text);
+    CHECK(one.stage == stage_t::generated);
+    CHECK(one.text.find("concat(ifNull(toString(`a`), ''), '')") != std::string::npos);
+
+    CHECK(ch("concat(a, 'x')", logical_type::BIGINT).stage == stage_t::generate_refused);
+    CHECK(ch("concat(a, 1)", logical_type::TEXT).stage == stage_t::generate_refused);
 }

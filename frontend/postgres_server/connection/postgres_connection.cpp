@@ -2,6 +2,7 @@
 // Copyright 2025-2026  OtterStax
 
 #include "postgres_connection.hpp"
+#include "catalog/sql_tokens.hpp"
 #include "utility/logger.hpp"
 #include "utility/tracy_profiler.hpp"
 
@@ -60,6 +61,21 @@ namespace frontend::postgres {
         return std::chrono::milliseconds(idle_session_timeout_.current());
     }
 
+    // A text that holds no statement: no token at all, or only `;` punctuation (PostgreSQL's
+    // empty query, and what a JDBC isValid() probe sends).
+    bool postgres_connection::is_empty_statement(std::string_view sql) {
+        if (!otterstax::catalog::lexically_complete(sql)) {
+            return false; // an open literal / comment / identifier is a syntax error, not empty
+        }
+        const auto tokens = otterstax::catalog::engine_tokens(sql);
+        for (const auto& token : tokens) {
+            if (token.kind != otterstax::catalog::sql_token_t::kind_t::punct || sql[token.begin] != ';') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     postgres_connection::statement_run_t::statement_run_t(std::pmr::memory_resource* resource,
                                                           otterstax::session::statement_id_t stmt_session,
                                                           std::string_view sql,
@@ -73,6 +89,7 @@ namespace frontend::postgres {
     postgres_connection::statement_run_t::statement_run_t(const statement_run_t& other,
                                                           std::pmr::memory_resource* resource)
         : stmt_session(other.stmt_session)
+        , empty_statement(other.empty_statement)
         , sql(other.sql, resource)
         , schema(other.schema)
         , tag(other.tag)
@@ -278,7 +295,7 @@ namespace frontend::postgres {
                         co_return;
                     }
 
-                    if (query.empty()) {
+                    if (is_empty_statement(query)) {
                         std::vector<std::vector<uint8_t>> response;
                         response.emplace_back(build_empty_query_response(writer_));
                         append_ready_for_query(response);

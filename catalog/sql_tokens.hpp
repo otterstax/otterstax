@@ -29,6 +29,9 @@ namespace otterstax::catalog {
     // refuses the text, nothing after it is rewritten).
     [[nodiscard]] std::vector<sql_token_t> engine_tokens(std::string_view sql);
 
+    // False when a literal, comment or quoted identifier is left open at the end of `sql`.
+    [[nodiscard]] bool lexically_complete(std::string_view sql);
+
     // A word token's text equals `word` (ASCII, any case: the engine folds an unquoted name).
     [[nodiscard]] bool word_is(std::string_view sql, const sql_token_t& token, std::string_view word);
 } // namespace otterstax::catalog

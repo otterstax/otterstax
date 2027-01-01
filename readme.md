@@ -14,6 +14,11 @@ tables appear in its catalog and are read and written through their backends.
 - Federation: query MariaDB / MySQL, PostgreSQL and ClickHouse backends in one statement. A block
   over one backend can be pushed down whole when its dialect supports the plan. Reads can also
   combine backend scans with execution in Otterbrix.
+- A filtered metric (`SUM(CASE …) GROUP BY`) over a 1000-row ClickHouse table pulls 4 rows instead
+  of 1000 — see [docs/semantic_layer.md](docs/semantic_layer.md).
+- Semantic layers: dbt models data from several backends inside OtterStax ([docs/dbt.md](docs/dbt.md)) and Cube
+  serves metrics on top — a runnable proof of concept with an AI agent over MCP is
+  [examples/semantic_layer](examples/semantic_layer/README.md)
 - Transactions over local and remote tables (PostgreSQL / MySQL backends), SAVEPOINT included
 - **File and S3 external tables**: `CREATE EXTERNAL TABLE` loads parquet, csv or ndjson from a local
   path or an `s3://…` URI; `COPY (<select>) TO '…'` exports a query result — see

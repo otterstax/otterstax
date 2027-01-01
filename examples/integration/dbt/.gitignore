@@ -1,0 +1,6 @@
+.venv/
+dbt_packages/
+target/
+logs/
+.user.yml
+package-lock.yml

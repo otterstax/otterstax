@@ -521,8 +521,29 @@ TEST_CASE("mysql protocol over the wire: the MySQL SET forms reach the engine as
     CHECK(err_code(query(f.client, "SET NAMES latin1")) ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NOT_SUPPORTED_YET));
     CHECK(query(f.client, "SET sql_mode = 'ANSI'")[0] == ERR_HEADER);
-    CHECK(err_code(query(f.client, "SET SESSION sql_mode = concat(@@sql_mode, ',STRICT_ALL_TABLES')")) ==
+    // B6: the Rails/MariaDB CONCAT form is evaluated in the frontend.
+    query_ok(f.client, "SET SESSION sql_mode = concat(@@sql_mode, ',STRICT_ALL_TABLES')");
+    // Isolation levels up to repeatable read are accepted; SERIALIZABLE refused.
+    query_ok(f.client, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    CHECK(err_code(query(f.client, "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE")) ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_NOT_SUPPORTED_YET));
+    // SQL_SELECT_LIMIT caps a top-level SELECT result with no LIMIT of its own.
+    query_ok(f.client, "SET SQL_SELECT_LIMIT = 2");
+    CHECK(query_rows(f.client, "SELECT @@sql_select_limit").rows[0][0] == "2");
+    CHECK(query_rows(f.client, "SELECT id FROM wp.t ORDER BY id").rows.size() == 2);
+    CHECK(query_rows(f.client, "SELECT id FROM wp.t ORDER BY id LIMIT 3").rows.size() == 3);
+    CHECK(query_rows(f.client, "WITH c AS (SELECT id FROM wp.t) SELECT id FROM c ORDER BY id").rows.size() == 2);
+    CHECK(query_rows(f.client, "(SELECT id FROM wp.t ORDER BY id LIMIT 3)").rows.size() == 3);
+    CHECK(query_rows(f.client,
+                     "(SELECT id FROM wp.t ORDER BY id) UNION ALL (SELECT id FROM wp.t ORDER BY id) LIMIT 4")
+              .rows.size() == 4);
+    {
+        const auto stmt = prepare_ok(f.client, "SELECT id FROM wp.t ORDER BY id");
+        CHECK(read_bigint_rows(f.client, execute(f.client, stmt, {})).size() == 2);
+    }
+    query_ok(f.client, "SET SQL_SELECT_LIMIT = DEFAULT");
+    CHECK(query_rows(f.client, "SELECT @@sql_select_limit").rows[0][0] == "18446744073709551615");
+    CHECK(query_rows(f.client, "SELECT id FROM wp.t").rows.size() == 5);
 
     // Inside a block a SET the engine accepts keeps it open; a refused one
     // fails it, as every refusal does, and driver housekeeping (a variable
@@ -572,10 +593,11 @@ TEST_CASE("mysql protocol: a SET of several variables is one engine statement") 
     CHECK(plan.value()->sql.empty());
 
     // A variable the engine does not have refuses the statement whole.
-    auto unknown = frontend::mysql::engine_setting_plan(resource, settings_of("SET autocommit = 0, sql_mode = 'ANSI'"));
+    auto unknown =
+        frontend::mysql::engine_setting_plan(resource, settings_of("SET autocommit = 0, no_such_variable = 1"));
     REQUIRE(unknown.has_error());
     CHECK(unknown.error().type == core::error_code_t::sql_parse_error);
-    CHECK(std::string{unknown.error().what.c_str()} == "SET sql_mode is not supported");
+    CHECK(std::string{unknown.error().what.c_str()} == "SET no_such_variable is not supported");
 }
 
 // MySQL applies a SET of several variables whole or not at all: one refused
@@ -593,7 +615,7 @@ TEST_CASE("mysql protocol over the wire: a SET of several variables is applied w
     };
 
     // A variable the engine does not have, behind ones it has.
-    CHECK(refused_with("SET autocommit = 0, time_zone = 'UTC', sql_mode = 'ANSI'") ==
+    CHECK(refused_with("SET autocommit = 0, time_zone = 'UTC', no_such_variable = 1") ==
           static_cast<uint16_t>(frontend::mysql::mysql_error::ER_SYNTAX_ERROR));
     // A value the engine refuses when the statement runs, behind one it takes.
     CHECK(refused_with("SET time_zone = 'UTC', autocommit = 'maybe'") ==

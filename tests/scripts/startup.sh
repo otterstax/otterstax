@@ -130,6 +130,7 @@ run_test "Remote DML (pushed whole or refused, backend transactions)" "test_remo
 run_test "Pushed JOINs (ClickHouse Bool, shared names, DISTINCT ON)" "test_pushed_joins.py"
 # SQL functions (#898) differential pushdown & fallback across PG, MariaDB, ClickHouse
 run_test "SQL function pushdown & fallback (PG, MariaDB, ClickHouse)" "test_function_pushdown.py"
+run_test "Pushed CASE (filtered metrics)" "test_pushed_case.py"
 
 # Cross-backend JOIN tests
 run_test "Cross-backend Queries (MySQL wire)" "test_cross_backend_queries_mysql.py"
@@ -160,6 +161,9 @@ run_test "Kafka INSERT-Produce (PostgreSQL wire)" "test_kafka_insert_produce.py"
 run_test "Kafka Continuous STREAM (PostgreSQL wire)" "test_kafka_stream.py"
 run_test "Kafka STREAM Exactly-Once (PostgreSQL wire)" "test_kafka_exactly_once.py"
 run_test "Kafka STREAM Write / INSERT VALUES (PostgreSQL wire)" "test_kafka_stream_write.py"
+run_test "Semantic-layer connect (PostgreSQL wire)" "test_semantic_layer_connect.py"
+run_test "information_schema (both wires)" "test_information_schema.py"
+run_test "dbt SQL shapes (pinned)" "test_dbt_sql_shapes.py"
 # NB: test_kafka_crash_recovery.py is deliberately NOT here — it is native-only
 # (owns the server via Popen kill/restart). Its docker/CI variant is a separate task.
 

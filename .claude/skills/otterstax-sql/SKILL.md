@@ -142,6 +142,11 @@ only if registration succeeds, the statement can be rebuilt and the session is
 outside a transaction block. Inside a block a miss may register the table and
 still return an error. Run `ROLLBACK` before retrying the statement.
 
+`(current_schemas(true))[1]` is `pg_catalog` (the engine has no temporary
+schemas); `(current_schemas(false))[1]` is the first existing schema, the
+session's place. Any other subscript is refused
+`current_schemas(...)[n] is not supported yet: only [1]`.
+
 ### SELECT / read
 
 | Feature | Syntax | Status |
@@ -166,7 +171,14 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | `DISTINCT` | `SELECT DISTINCT ...` | ✅ |
 | Arithmetic expression | `<col> * <n>`, etc. | ✅ |
 | `LIMIT` | `LIMIT <n>` (pushed down on a single-backend query) | ✅ |
-| `CASE` inside an aggregate | `SUM(CASE WHEN <pred> THEN <e> ELSE 0 END)` | ⚠️ engine path only |
+| `CASE` inside an aggregate / `FILTER` | `SUM(CASE WHEN <pred> THEN <e> ELSE 0 END)`, `COUNT(*) FILTER (WHERE <pred>)` | ✅ pushed down as one statement |
+| Mixed-type `CASE` branches | `CASE WHEN … THEN 'big' ELSE 1 END`; `THEN true ELSE 1` | ❌ refused (`CASE branches have different type families`); PostgreSQL also errors on the text/integer shape. An untyped literal it could convert (`THEN '5' ELSE 1`) is a known limit and also refused |
+| String concatenation `\|\|` | `a \|\| b` (NULL when either is NULL) | ✅ pushed per dialect (MySQL `CONCAT`, ClickHouse `concat`) |
+| `concat(...)` | `concat(a, b, …)` (NULL arguments skipped) | ✅ 1–100 arguments; numbers / dates formatted as text |
+| `md5(text)` | `md5(x)` → 32 lower-case hex characters | ✅ self-contained; ClickHouse `lower(hex(MD5(x)))` |
+| Window function (`OVER`, `WINDOW`) | `rank() OVER (...)`, `row_number() OVER (...)`, `sum(x) OVER (...)` | ❌ `window function OVER is not supported yet: <name>(...) would have been computed as a plain aggregate` (not pushed; the engine has no window operator) |
+| `ORDER BY` inside an aggregate | `string_agg(x, ',' ORDER BY y DESC)`, `sum(x ORDER BY y)` | ⚠️ one ordering per `SELECT` (else `aggregates with different ORDER BY in one SELECT are not supported yet`); `array_agg(x ORDER BY y)` over a PostgreSQL table fails |
+| Ordered-set aggregate (`WITHIN GROUP`) | `percentile_cont(0.5) WITHIN GROUP (ORDER BY x)` | ❌ `WITHIN GROUP is not supported yet: the ordering would have been dropped` |
 | Return a date/time column | selecting a `date` / `time` / `timestamp` / `datetime` column, local or remote | ✅ the engine's temporal types, sent as PostgreSQL's own |
 | Return an `uhugeint` column | selecting a column of that type | ❌ refused `column '<col>' has type UHUGEINT (…), which the PostgreSQL wire cannot encode in text format`; leave the column out (Rule 2) |
 
@@ -193,6 +205,11 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | Create table (scalar + custom types) | `CREATE TABLE <tbl> (<col> <type>, ...)` | ✅ |
 | Load an external table | `CREATE EXTERNAL TABLE <tbl> WITH (location='…' [, format='csv'\|'ndjson'\|'parquet'] [, s3_alias='…'])` — a local file or an `s3://` object. Gzip-compressed CSV/NDJSON is decompressed on the fly (a `.csv.gz` name resolves to CSV); zstd/bzip2/xz/lz4 input is refused with a clear error | ✅ |
 | Reload an external table | `CREATE OR REPLACE EXTERNAL TABLE …` drops the old table and loads the new one in a single transaction; `CREATE EXTERNAL TABLE IF NOT EXISTS …` leaves a table that is already there untouched (nothing read, nothing loaded). The two clauses cannot combine | ✅ |
+| Create or replace a view | `CREATE OR REPLACE VIEW <v> AS <select>` | ✅ a dbt `view` model |
+| `CREATE TABLE AS` | `CREATE TABLE <t> AS <select>` | ❌ `CREATE TABLE AS is not supported yet (#675)`; use `CREATE TABLE` + `INSERT … SELECT` (dbt's `table` materialization) |
+| Rename a table or view | `ALTER TABLE <t> RENAME TO <name>` | ❌ `... RENAME TO ... is not implemented`; `CREATE OR REPLACE VIEW` / drop + create |
+| `MERGE` | `MERGE INTO ...` | ❌ `syntax error at or near "merge"`; delete+insert on the key |
+| `TRUNCATE` | `TRUNCATE TABLE <t>` | ❌ `TRUNCATE is not supported`; `DELETE FROM <t>` |
 | Create / drop a remote table | `CREATE TABLE <alias>.<ns>.<tbl> (...)` / `DROP TABLE <alias>.<ns>.<tbl>` | ⚠️ runs on the backend in autocommit. If the connection has `table:` set, use its configured target |
 | Create index | `CREATE INDEX <ix> ON <tbl> (<col>)` — on a local table | ✅ |
 | Create index on a **remote** table | `CREATE INDEX <ix> ON <alias>.<ns>.<tbl> (<col>)` | ❌ refused `unimplemented_yet` (`indexes and constraints are not kept`): the engine keeps no index of a connection's table |
@@ -223,6 +240,7 @@ still return an error. Run `ROLLBACK` before retrying the statement.
 | ClickHouse write inside a block | an INSERT / UPDATE / DELETE of a ClickHouse table between `BEGIN` and `COMMIT` | ❌ refused `unimplemented_yet` (ClickHouse has no transactions; autocommit writes work) |
 | Engine session settings | `SET` / `RESET` / `SHOW` of `timezone`, `autocommit`, `search_path` | ✅ |
 | Client parameters | `SET` / `RESET` / `SHOW` of `application_name`, `extra_float_digits`, `idle_session_timeout` — kept by the PostgreSQL frontend | ✅ |
+| Tolerated parameters | `SET` / `RESET` / `SHOW` of `statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout` — kept by the frontend, never sent to the engine | ✅ accepted; `statement_timeout` is **not enforced** |
 | Client encoding | `SET` / `RESET` / `SHOW` of `client_encoding` | ⚠️ Accepts `UTF8` and `SQL_ASCII` (including aliases such as `UNICODE` for UTF8), with no transcoding. Other encodings such as `LATIN1` return `22023`, including at connect. |
 | Fixed protocol parameters | `SET` / `RESET` / `SHOW` of `DateStyle` (`ISO, MDY`), `IntervalStyle` (`postgres`), `standard_conforming_strings` (`on`) | ⚠️ the frontend returns the fixed value for `SHOW` and refuses attempts to set a different value |
 | Server facts | `SHOW server_version`, `SHOW TRANSACTION ISOLATION LEVEL`, `SHOW max_identifier_length` | ✅ the frontend returns its advertised values |
@@ -248,7 +266,10 @@ Apply these to turn a `⚠️`/`❌` into a `✅`:
    pushed down whole when the backend dialect can express it with the required
    semantics. An expression the dialect cannot express, such as a struct field
    access, can run over a scan when the engine supports that expression.
-   Writes do not fall back (DML rows above).
+   String concatenation (`||`), `concat(...)` and `md5(...)` are pushed per dialect
+   (`concat` on ClickHouse only over text arguments), so `dbt_utils` surrogate keys and
+   snapshots can use them. A comparison over an aggregate in the SELECT list
+   (`count(*) != 0 AS x`) is supported. Writes do not fall back (DML rows above).
 4. **Prefer `WHERE`-side struct access on remote columns**; for projecting remote
    struct fields, mirror a known-good shape rather than improvising.
 5. **Where a `CAST` runs depends on the backend.** On rc-8, casting the quick start

@@ -193,6 +193,10 @@ namespace frontend::postgres {
                                                 std::vector<std::pair<std::string, std::string>> settings) {
         {
             OTX_ZONE_N("pg::apply_startup_settings");
+            for (std::size_t index = 0; index < tolerated_.size(); ++index) {
+                tolerated_[index].reset = std::string{tolerated_parameters()[index].reset_value};
+                tolerated_[index].session = tolerated_[index].reset;
+            }
             // The protocol's first: nothing reaches the engine unless all are true.
             // A client parameter is the client's: the last one given is kept, and
             // RESET goes back to it.
@@ -247,6 +251,16 @@ namespace frontend::postgres {
                                             error_severity::fatal());
                         co_return false;
                     }
+                } else if (const auto tolerated = find_tolerated_parameter(name)) {
+                    auto kept = tolerated_value(tolerated_parameters()[*tolerated], value);
+                    if (!kept.ok) {
+                        send_error_response(sql_state::INVALID_PARAMETER_VALUE,
+                                            std::move(kept.text),
+                                            error_severity::fatal());
+                        co_return false;
+                    }
+                    tolerated_[*tolerated].reset = std::move(kept.text);
+                    tolerated_[*tolerated].session = tolerated_[*tolerated].reset;
                 }
             }
         }
@@ -274,7 +288,8 @@ namespace frontend::postgres {
             }
         }
         for (const auto& [name, value] : settings) {
-            if (find_protocol_parameter(name) != nullptr || find_client_parameter(name)) {
+            if (find_protocol_parameter(name) != nullptr || find_client_parameter(name) ||
+                find_tolerated_parameter(name)) {
                 continue;
             }
             auto r = co_await execute_own(engine_set_statement(name, value));
@@ -642,6 +657,9 @@ namespace frontend::postgres {
                     apply(idle_session_timeout_);
                     apply(timezone_);
                     apply(search_path_);
+                    for (auto& tolerated : tolerated_) {
+                        apply(tolerated);
+                    }
                 };
                 switch (payload.transaction) {
                     case otterstax::session::transaction_command_t::savepoint:
@@ -670,6 +688,9 @@ namespace frontend::postgres {
             idle_session_timeout_.end_block(committed);
             timezone_.end_block(committed);
             search_path_.end_block(committed);
+            for (auto& tolerated : tolerated_) {
+                tolerated.end_block(committed);
+            }
         }
     }
 
@@ -680,6 +701,9 @@ namespace frontend::postgres {
         client_encoding_.set(client_encoding_.reset, false, inside_block);
         extra_float_digits_.set(extra_float_digits_.reset, false, inside_block);
         idle_session_timeout_.set(idle_session_timeout_.reset, false, inside_block);
+        for (auto& tolerated : tolerated_) {
+            tolerated.set(tolerated.reset, false, inside_block);
+        }
     }
 
     command_complete_tag postgres_connection::setting_tag(const protocol_setting_t& setting) const {
@@ -741,6 +765,9 @@ namespace frontend::postgres {
         if (setting.several_values && (setting.parameter == nullptr || !setting.parameter->list_input)) {
             send_error_response(sql_state::INVALID_PARAMETER_VALUE, "SET " + setting.name + " takes only one argument");
             return false;
+        }
+        if (setting.tolerated) {
+            return set_tolerated_parameter(setting);
         }
         if (setting.client) {
             return set_client_parameter(setting);
@@ -821,6 +848,25 @@ namespace frontend::postgres {
         return true;
     }
 
+    bool postgres_connection::set_tolerated_parameter(const protocol_setting_t& setting) {
+        OTX_ZONE_N("pg::set_tolerated_parameter");
+        // A failed block was refused before: the session is idle or in an open block.
+        const bool inside_block = session_->transaction_status() != components::session::transaction_status_t::idle;
+        auto& kept = tolerated_[*setting.tolerated];
+        std::string value = setting.current ? kept.current() : kept.reset;
+        if (setting.value) {
+            auto read = tolerated_value(tolerated_parameters()[*setting.tolerated], *setting.value);
+            if (!read.ok) {
+                // Inside a block the error fails it (send_error_response).
+                send_error_response(sql_state::INVALID_PARAMETER_VALUE, std::move(read.text));
+                return false;
+            }
+            value = std::move(read.text);
+        }
+        kept.set(std::move(value), setting.local, inside_block);
+        return true;
+    }
+
     std::vector<std::vector<uint8_t>> postgres_connection::answer_show(const shown_parameter_t& shown,
                                                                        const std::vector<result_encoding>& format,
                                                                        bool row_shape_known) {
@@ -844,6 +890,9 @@ namespace frontend::postgres {
                     value = show_milliseconds(idle_session_timeout_.current());
                     break;
             }
+        }
+        if (shown.tolerated) {
+            value = tolerated_[*shown.tolerated].current();
         }
         chunk.set_value(0, 0, std::string_view{value});
         chunk.set_cardinality(1);
@@ -1095,7 +1144,10 @@ namespace frontend::postgres {
 
             id = session_->next_statement();
             setting = protocol_setting_statement(resource_, query);
-            if (auto deallocate = deallocate_statement(resource_, query)) {
+            if (is_empty_statement(query)) {
+                kept.emplace(resource_, id, query, types::complex_logical_type{}, T_Invalid);
+                kept->empty_statement = true;
+            } else if (auto deallocate = deallocate_statement(resource_, query)) {
                 kept.emplace(resource_, id, query, types::complex_logical_type{}, T_DeallocateStmt);
                 kept->deallocate = std::move(*deallocate);
             } else if (setting && !setting->all) {
@@ -1541,6 +1593,11 @@ namespace frontend::postgres {
 
         auto& portal = it->second;
         const auto& run = portal.run;
+        if (run.empty_statement) {
+            portal.done = true;
+            send_packet(build_empty_query_response(writer_));
+            co_return;
+        }
         if (run.deallocate) {
             // run_deallocate may drop statements, never the portal this runs.
             const bool all = !run.deallocate->name.has_value();

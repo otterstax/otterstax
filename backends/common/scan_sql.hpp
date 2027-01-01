@@ -30,6 +30,17 @@ namespace sql_gen {
 } // namespace sql_gen
 
 namespace otterstax::backends {
+    // UTC-equivalence for the pushdown's zone checks: the session zone has offset
+    // zero at both 2025 solstices. A zone with a different historical offset but
+    // the same 2025 offsets is accepted (there is no zone-name accessor yet).
+    inline bool session_is_utc(const services::disk::execution_context_t& ctx) {
+        using namespace core::date;
+        const auto offset = [&](int64_t days) {
+            return ctx.session_tz.offset_at(timestamptz_t{microseconds{days * 86400LL * 1000000LL}}).count();
+        };
+        return offset(9486) == 0 && offset(9303) == 0; // 2025-12-21 and 2025-06-21
+    }
+
     // A taken block (storage_offer) kept until storage_release_block.
     struct take_t {
         std::uint64_t block{0};
@@ -64,6 +75,7 @@ namespace otterstax::backends {
         std::uint64_t* next_block_id{nullptr};
         std::uint64_t* next_take_id{nullptr};
         table_lookup_fn lookup_table;
+        bool session_utc{false}; // set by offer_block from its context
     };
 
     [[nodiscard]] std::string container_of(const std::map<oid_t, registered_table_t>& tables,
@@ -92,6 +104,7 @@ namespace otterstax::backends {
              const components::vector::storage_parameters* parameters,
              bool placeholders,
              bool returning,
+             bool session_utc,
              sql_gen::statement_needs_t* needs = nullptr);
 
     [[nodiscard]] core::result_wrapper_t<std::pmr::vector<services::disk::block_take_t>>
